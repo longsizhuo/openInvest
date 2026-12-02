@@ -55,6 +55,8 @@ def _target_pct(asset: Dict[str, Any], warnings: List[str]) -> Optional[float]:
 
 def build_rebalance_plan(
     mode: str = "hybrid", band_pct: float = 5.0, *, pm: Optional[PortfolioManager] = None,
+    target_vol: float | None = None, fee_bps: float | None = None,
+    frequency: str = "daily", shrinkage: float = 0.0,
 ) -> Dict[str, Any]:
     """算再平衡清单。mode: cash_only / sell_to_rebalance / hybrid；band_pct: 漂移带（pp，默认 5）。"""
     if mode not in MODES:
@@ -65,6 +67,8 @@ def build_rebalance_plan(
         band = -1.0
     if not 0.0 <= band <= 100.0:
         return {"status": "error", "error": f"band_pct 必须在 0~100 之间（百分点），收到 {band_pct!r}"}
+    if target_vol is None and (fee_bps is not None or frequency != "daily" or shrinkage != 0):
+        return {"status": "error", "error": "费用、收益频率和协方差收缩参数需要同时指定 target_vol"}
     if pm is None:
         try:
             pm = PortfolioManager()
@@ -84,6 +88,14 @@ def build_rebalance_plan(
                 "hint": "用 track_asset 加跟踪标的"}
 
     base = base_currency()
+    if target_vol is not None:
+        from openinvest.services.portfolio_risk import build_target_vol_plan
+
+        try:
+            return build_target_vol_plan(pm, base, target_vol, fee_bps, mode=mode, band_pct=band,
+                                         frequency=frequency, shrinkage=shrinkage)
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
     held = {str(h["symbol"]): h for h in pm.holdings if h.get("symbol")}
     managed = {str(a["symbol"]).strip(): a for a in assets}
     # 要取价的：所有在手持仓（含不在 target_assets 的，总资产要用）+ 没持仓的目标标的

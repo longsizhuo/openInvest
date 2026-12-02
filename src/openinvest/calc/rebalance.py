@@ -51,11 +51,11 @@ def infer_lot_size(symbol: str, kind: str = "", by_amount: bool = False) -> Tupl
     return 1, ""
 
 
-def _round_down(amount: float, unit: float, lot: Optional[int]) -> Tuple[float, float]:
-    """金额（基准币种）→ (向下取整后的数量, 实际金额)。lot=None 按整数金额取整。"""
+def _round_down(amount: float, unit: float, lot: Optional[int], amount_step: float) -> Tuple[float, float]:
+    """基币金额 → (数量, 实际基币金额)。金额单按指定的基币等值步长向下取整。"""
     if lot is None:
-        whole = math.floor(amount + _EPS)
-        return round(whole / unit, 4), float(whole)
+        notional = math.floor(amount / amount_step + _EPS) * amount_step
+        return notional / unit, notional
     units = math.floor(amount / (unit * lot) + _EPS) * lot
     return units, units * unit
 
@@ -97,13 +97,16 @@ def plan_rebalance(
     band_pct: float = 5.0,
     mode: str = "hybrid",
     currency: str = "CNY",
+    cash_floor: Optional[float] = None,
 ) -> Dict[str, Any]:
     """算再平衡清单。金额一律基准币种，占比 / 目标 / 权重输入为小数（0.3 = 30%），输出为 pp。
 
     positions 每项：
         symbol, value（基准币种市值，未持有 0）, target_pct（小数，None = 缺省）,
         price（报价币种现价，None = 拉不到）, fx（报价币种 → 基准币种汇率，None = 拉不到）,
-        lot_size（整手，None = 按金额）
+        lot_size（整手，None = 按金额）；金额单可传 amount_step（基币等值，默认 1）。
+        buy_fee_rate / sell_fee_rate 为成交金额的小数。
+    cash_floor 是不可用于买入的最低结算现金金额（基币），区别于只用于判断漂移的目标配置。
     返回 {"rows": [...], "totals": {...}, "warnings": [...]}；rows 按 SELL → BUY → NONE 排序。
     """
     if mode not in MODES:
@@ -133,19 +136,30 @@ def plan_rebalance(
             over[s] = drift * total
         else:
             under[s] = -drift * total
-        info[s] = {"row": row, "unit": unit, "lot": p.get("lot_size"), "value": p["value"]}
+        buy_rate, sell_rate = p.get("buy_fee_rate", 0.0), p.get("sell_fee_rate", 0.0)
+        if not (0 <= buy_rate < 1 and 0 <= sell_rate < 1):
+            raise ValueError(f"{s} 费率必须为 [0, 1) 的小数")
+        amount_step = p.get("amount_step", 1.0)
+        if not math.isfinite(amount_step) or amount_step <= 0:
+            raise ValueError(f"{s} 的金额步长须为正有限值")
+        info[s] = {"row": row, "unit": unit, "lot": p.get("lot_size"), "value": p["value"],
+                   "buy_rate": buy_rate, "sell_rate": sell_rate, "amount_step": amount_step}
 
     avail = max(cash - target_cash_pct * total, 0.0)        # 高于目标现金比例的那部分现金
-    need_total, excess_total = sum(under.values()), sum(over.values())
+    if cash_floor is not None:
+        avail = min(avail, cash - cash_floor)
+    buy_cost = {s: amount * (1 + info[s]["buy_rate"]) for s, amount in under.items()}
+    need_total = sum(buy_cost.values())
+    excess_total = sum(amount * (1 - info[s]["sell_rate"]) for s, amount in over.items())
     if mode == "cash_only":
         k = 0.0
     elif mode == "sell_to_rebalance":
         k = 1.0
     else:   # hybrid：只卖补足「买入缺口 − 可用现金」所需的那部分
-        deficit = need_total - avail
+        deficit = need_total - avail if under else 0.0
         k = min(1.0, deficit / excess_total) if deficit > 1e-6 and excess_total else 0.0   # 1e-6：浮点噪声不算缺口
 
-    proceeds = 0.0
+    proceeds = sell_fees = 0.0
     for s, ex in over.items():
         i, row = info[s], info[s]["row"]
         d = f"超配 {row['drift_pct']:+.1f}pp（目标 {row['target_pct']:.1f}%）"
@@ -153,34 +167,38 @@ def plan_rebalance(
             row["reason"] = d + ("，cash_only 模式不卖出" if mode == "cash_only"
                                  else "，hybrid 模式下现金已够买入或无需买入，不卖")
             continue
-        units, amt = _round_down(min(ex * k, i["value"]), i["unit"], i["lot"])
+        units, amt = _round_down(min(ex * k, i["value"]), i["unit"], i["lot"], i["amount_step"])
         if units <= 0:
             row["reason"] = d + f"，但取整后不足一手（拟卖 {fmt(ex * k)}，一手约 {fmt(i['unit'] * (i['lot'] or 1))}）"
             continue
         row.update(action="SELL", units=units, amount=amt,
                    reason=d + ("，卖出回到目标" if k >= 1 - _EPS
                                else f"，卖出 {k:.0%} 的超配部分以补足买入资金"))
+        row["fee"] = amt * i["sell_rate"]
+        sell_fees += row["fee"]
         proceeds += amt
 
-    budget = avail if mode == "cash_only" else avail + proceeds
+    budget = max(0.0, avail + proceeds - sell_fees)
     weight = {s: tgt[s] for s in under}
-    alloc = _fill(under, weight, budget)
-    spent = 0.0
+    alloc = _fill(buy_cost, weight, budget)
+    spent = buy_fees = 0.0
     for s, need in under.items():
         i, row = info[s], info[s]["row"]
         d = f"低配 {row['drift_pct']:+.1f}pp（目标 {row['target_pct']:.1f}%）"
-        got = alloc.get(s, 0.0)
+        got = alloc.get(s, 0.0) / (1 + i["buy_rate"])
         if got <= _EPS:
             row["reason"] = d + f"，但可用资金为 0（现金已不高于目标现金比例 {target_cash_pct:.0%}" + \
                 ("，该模式不卖出）" if mode == "cash_only" else "，且无可卖的超配）")
             continue
-        units, amt = _round_down(got, i["unit"], i["lot"])
+        units, amt = _round_down(got, i["unit"], i["lot"], i["amount_step"])
         if units <= 0:
             row["reason"] = d + f"，但取整后不足一手（拟买 {fmt(got)}，一手约 {fmt(i['unit'] * (i['lot'] or 1))}）"
             continue
         row.update(action="BUY", units=units, amount=amt,
                    reason=d + ("，买入回到目标" if got >= need - 1e-6
                                else f"，资金不足（缺口 {fmt(need)}，分到 {fmt(got)}），按目标权重分配"))
+        row["fee"] = amt * i["buy_rate"]
+        buy_fees += row["fee"]
         spent += amt
 
     rows = []
@@ -192,15 +210,19 @@ def plan_rebalance(
         rows.append(r)
     rows.sort(key=lambda r: _RANK[r["action"]])
 
-    cash_after = cash + proceeds - spent
+    fees = sell_fees + buy_fees
+    cash_after = cash + proceeds - spent - fees
+    nav_after = total - fees
+    if nav_after <= 0:
+        raise ValueError("费用已耗尽组合净资产")
     warnings: List[str] = []
     tsum = sum(tgt.values()) + target_cash_pct
     if abs(tsum - 1.0) > 0.02:
         warnings.append(f"目标合计 {tsum:.0%}（标的 {sum(tgt.values()):.0%} + 现金 {target_cash_pct:.0%}）≠ 100%，"
                         "请检查 strategy.md 的 target_pct / target_allocation_*")
-    cash_gap = (cash_after / total - target_cash_pct) * 100
+    cash_gap = (cash_after / nav_after - target_cash_pct) * 100
     if abs(cash_gap) > band_pct + _EPS:
-        warnings.append(f"计划后现金 {cash_after / total:.1%}，与目标 {target_cash_pct:.0%} 相差 {cash_gap:+.1f}pp，超出带宽"
+        warnings.append(f"计划后现金 {cash_after / nav_after:.1%}，与目标 {target_cash_pct:.0%} 相差 {cash_gap:+.1f}pp，超出带宽"
                         "（现金只当资金来源、不单独再平衡；想连现金一起拉回目标用 sell_to_rebalance）")
     n_eq = sum(1 for v in src.values() if v == "equal_split")
     if n_eq:
@@ -210,8 +232,9 @@ def plan_rebalance(
         "rows": rows,
         "totals": {
             "cash_before": round(cash, 2), "cash_after": round(cash_after, 2),
-            "cash_after_pct": round(cash_after / total * 100, 2), "target_cash_pct": round(target_cash_pct * 100, 2),
+            "cash_after_pct": round(cash_after / nav_after * 100, 2), "target_cash_pct": round(target_cash_pct * 100, 2),
             "buy_total": round(spent, 2), "sell_total": round(proceeds, 2),
+            "fees": round(fees, 2),
             "turnover": round(spent + proceeds, 2), "turnover_pct": round((spent + proceeds) / total * 100, 2),
             "n_trades": sum(1 for r in rows if r["action"] != "NONE"),
         },

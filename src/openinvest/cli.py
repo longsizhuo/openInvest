@@ -464,6 +464,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "sell_to_rebalance 超配一律卖回目标")
     p.add_argument("--band-pct", dest="band_pct", type=float, default=5.0,
                    help="漂移带（百分点，默认 5）：偏离目标不超过它就不动")
+    p.add_argument("--target-vol", type=float, default=argparse.SUPPRESS,
+                   help="按当前组合缩放至目标年化波动率（如 0.10），需传 --fee-bps")
+    p.add_argument("--fee-bps", type=float, default=argparse.SUPPRESS,
+                   help="每笔买卖的估计费率（基点，10 表示 0.1%%），已知免佣可填 0")
+    p.add_argument("--frequency", choices=["daily", "weekly"], default=argparse.SUPPRESS,
+                   help="组合风险收益区间，默认日频")
+    p.add_argument("--shrinkage", type=float, default=argparse.SUPPRESS,
+                   help="协方差向对角线收缩的比例，默认 0（样本协方差）")
     p.set_defaults(func=cmd_rebalance_plan)
 
     p = sub.add_parser(

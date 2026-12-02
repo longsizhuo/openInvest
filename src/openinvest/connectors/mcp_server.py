@@ -299,6 +299,10 @@ def what_if(
 def rebalance_plan(
     mode: Annotated[Literal["cash_only", "sell_to_rebalance", "hybrid"], Field(description="cash_only: buy underweights with cash above the target cash ratio, never sell. hybrid (default): use that cash first, sell overweights only to cover the shortfall. sell_to_rebalance: sell every overweight back to target and buy underweights with the proceeds plus spare cash.")] = "hybrid",
     band_pct: Annotated[float, Field(description="Drift band in percentage points (default 5): holdings within ±band of target are left alone.", ge=0, le=100)] = 5,
+    target_vol: Annotated[Optional[float], Field(description="Target annual volatility as a fraction (0.10 = 10%). Scales the current portfolio and requires fee_bps.", ge=0)] = None,
+    fee_bps: Annotated[Optional[float], Field(description="Estimated transaction cost per side in basis points, e.g. 10 = 0.1%.", ge=0, lt=10000)] = None,
+    frequency: Literal["daily", "weekly"] = "daily",
+    shrinkage: Annotated[float, Field(description="Fraction of sample covariance shrunk toward its diagonal.", ge=0, le=1)] = 0.0,
 ) -> Dict[str, Any]:
     """Compute a rebalance list against the target allocation in strategy.md:
     what to BUY / SELL, how much, in whole lots, and why. Only produces the
@@ -321,10 +325,16 @@ def rebalance_plan(
         action BUY|SELL|NONE / amount in base currency / units / reason),
         `totals` (cash_after, turnover, n_trades), `unmanaged` holdings,
         `warnings`; or {"status": "error", "error": ...}.
+        With target_vol, the target scales current exposures. Compare risk.theoretical
+        and risk.achievable for the annual volatility before and after projecting the
+        permitted trades, lot sizes, settlement currencies and fees. A configured
+        sell_fee_pct overrides fee_bps for that sale. The result includes the market
+        and account snapshot. Insufficient common observations return coverage details.
     """
     _check_advisory()
     from openinvest.services.rebalance_plan import build_rebalance_plan
-    return build_rebalance_plan(mode=mode, band_pct=band_pct)
+    return build_rebalance_plan(mode=mode, band_pct=band_pct, target_vol=target_vol, fee_bps=fee_bps,
+                                frequency=frequency, shrinkage=shrinkage)
 
 
 @_tool(annotations=_RO)

@@ -154,7 +154,9 @@ def cmd_rebalance_plan(args: argparse.Namespace) -> None:
     """
     from openinvest.services.rebalance_plan import build_rebalance_plan
 
-    out = build_rebalance_plan(mode=args.mode, band_pct=args.band_pct)
+    risk_options = {key: value for key, value in vars(args).items()
+                    if key in {"target_vol", "fee_bps", "frequency", "shrinkage"}}
+    out = build_rebalance_plan(mode=args.mode, band_pct=args.band_pct, **risk_options)
     _print_json(out)
-    if out.get("status") == "error":
+    if out.get("status") != "ok":
         sys.exit(1)

@@ -150,6 +150,7 @@ jobs:
           uv run python -c "from openinvest.calc.account_metrics import account_metrics, xirr, twr_windows"
           uv run python -c "from openinvest.services.account_performance import build_account_performance, render_performance_md"
           uv run python -c "from openinvest.calc.rebalance import plan_rebalance, infer_lot_size, MODES"
+          uv run python -c "from openinvest.calc.portfolio_risk import estimate_covariance, risk_contributions; from openinvest.calc.risk_budget import solve_risk_budget, scale_to_target_vol; from openinvest.services.portfolio_risk import load_return_panel, build_target_vol_plan"
           uv run python -c "from openinvest.calc.attribution import attribute"
           uv run python -c "from openinvest.services.holdings_digest import build_holdings_digest, render_digest_md"
           uv run python -c "from openinvest.services.rebalance_plan import build_rebalance_plan"
