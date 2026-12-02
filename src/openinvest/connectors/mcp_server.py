@@ -1721,6 +1721,67 @@ def _apply_scope(scope: str) -> None:
             mcp.remove_tool(t.name)
 
 
+DASHBOARD_APP_URI = "ui://openinvest/dashboard.html"
+DASHBOARD_PANE_META = {
+    "ui": {"resourceUri": DASHBOARD_APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "openInvest"},
+            {"type": "global", "title": "openInvest"},
+        ]
+    },
+}
+
+
+@mcp.resource(
+    DASHBOARD_APP_URI,
+    name="openInvest Dashboard",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": False}},
+)
+def dashboard_html() -> str:
+    """Self-contained interactive MCP App dashboard for portfolio, decisions, and ledger."""
+    from pathlib import Path
+    return Path(__file__).with_name("dashboard_app.html").read_text(encoding="utf-8")
+
+
+@_tool(name="open_dashboard", title="openInvest Dashboard", annotations=_RO, meta=DASHBOARD_PANE_META)
+def open_dashboard(days: int = 30) -> Any:
+    """Open the interactive openInvest dashboard (portfolio, recent decisions, and ledger).
+
+    Args:
+        days: Lookback window in days for recent decisions and ledger entries (default 30).
+    """
+    _check_advisory()
+    import json
+    from mcp.types import CallToolResult, TextContent
+    from openinvest.services.skill_views import build_status_view
+
+    status_data = build_status_view()
+    pm = _pm()
+    recent_decisions = pm.store.list_decisions(days=days, limit=30)
+    recent_history = pm.store.read_history(limit=30)
+
+    payload: Dict[str, Any] = {
+        "total_assets_cny": status_data.get("total_assets_cny"),
+        "cash": status_data.get("cash", {}),
+        "all_holdings": status_data.get("all_holdings", []),
+        "performance": status_data.get("performance", {}),
+        "decisions": recent_decisions,
+        "history": recent_history,
+    }
+    summary = {
+        "total_assets_cny": payload["total_assets_cny"],
+        "holdings_count": len([h for h in payload["all_holdings"] if not h.get("is_tracking_only")]),
+        "decisions_count": len(recent_decisions),
+        "history_count": len(recent_history),
+    }
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(summary, ensure_ascii=False))],
+        structuredContent=payload,
+    )
+
+
 def main() -> None:
     import argparse
     import os

@@ -9,7 +9,7 @@ import pytest
 EXPECTED_TOOLS = {
     # 健康自检：纯 MCP agent（无 Bash 权限）的第一步，与 CLI `doctor` 同源（#444）
     "doctor", "quality_status",
-    "status", "strategy", "history", "live_prices", "what_if", "discipline",
+    "status", "open_dashboard", "strategy", "history", "live_prices", "what_if", "discipline",
     "decisions", "explain_decision", "record_execution", "ingest_event",
     "buy", "sell", "deposit", "withdraw", "run_committee",
     # Agent 自己编排委员会（Coordinator）：出题 / 收卷，后端不调模型（2026-10-18 插件不持 key）
@@ -100,7 +100,7 @@ READONLY_TOOLS = {
     "source_snapshot",
     "event_history",
     "committee_review",
-    "doctor", "quality_status", "status", "strategy", "history", "live_prices", "what_if", "discipline",
+    "doctor", "quality_status", "status", "open_dashboard", "strategy", "history", "live_prices", "what_if", "discipline",
     "decisions", "explain_decision", "news_sources", "rebalance_plan",
 }
 # destructive 桶：动钱 4 件 + 账本活动 4 件（动现金 / 改持仓数量与成本）+ 场外基金两段式 3 件 + untrack_asset / remove_news_source（删配置条目，client 该弹确认）
@@ -186,7 +186,7 @@ def test_advisory_mode_blocks_non_whitelisted_tools(monkeypatch):
     from openinvest.connectors import mcp_server as m
 
     calls = {
-        "doctor": {}, "status": {}, "history": {}, "strategy": {}, "discipline": {}, "decisions": {},
+        "doctor": {}, "status": {}, "open_dashboard": {}, "history": {}, "strategy": {}, "discipline": {}, "decisions": {},
         "what_if": {"symbol": "GC=F"},
         "rebalance_plan": {},
         "buy": {"symbol": "GC=F", "units": 1, "price": 1},
@@ -251,7 +251,26 @@ CLI_ALIASES = {
     "add_news_source": ("news_sources", "--add"),
     "remove_news_source": ("news_sources", "--remove"),
     "submit_committee": ("save_committee", "--model"),   # MCP 的 model 参数 ↔ CLI --model（复盘按 provider:model 分桶）
+    "open_dashboard": ("status", None),  # 交互式 MCP App 看板，对应 CLI status 视图
 }
+
+
+def test_open_dashboard_mcp_app():
+    """open_dashboard 必须绑定 ui://openinvest/dashboard.html 资源且返回有效 HTML。"""
+    from openinvest.connectors.mcp_server import DASHBOARD_APP_URI, mcp
+
+    tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+    t = tools["open_dashboard"]
+    assert t.meta is not None
+    assert t.meta["ui"]["resourceUri"] == DASHBOARD_APP_URI
+
+    resources = {str(r.uri): r for r in asyncio.run(mcp.list_resources())}
+    assert DASHBOARD_APP_URI in resources
+    assert resources[DASHBOARD_APP_URI].mimeType == "text/html;profile=mcp-app"
+
+    contents = asyncio.run(mcp.read_resource(DASHBOARD_APP_URI))
+    html = contents[0].content
+    assert "<!DOCTYPE html>" in html and "openInvest" in html
 
 
 def test_every_mcp_tool_has_cli_equivalent():
