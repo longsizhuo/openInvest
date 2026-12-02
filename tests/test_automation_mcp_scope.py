@@ -19,7 +19,7 @@ def test_automation_scope_removes_money_preferences_and_execution_feedback(monke
     server._apply_scope('automation')
     tools={tool.name for tool in asyncio.run(server.mcp.list_tools())}
     assert tools==server.AUTOMATION_ALLOWED_TOOLS
-    assert not tools & {'buy','sell','deposit','withdraw','record_execution','set_allocations','track_asset','untrack_asset','add_news_source','remove_news_source','run_committee'}
+    assert not tools & {'buy','sell','deposit','withdraw','record_feedback','record_execution','set_allocations','track_asset','untrack_asset','add_news_source','remove_news_source','run_committee'}
     assert {'collect_news','event_history','prepare_committee','submit_committee','committee_review','quality_status'}<=tools
     with pytest.raises(Exception,match='Unknown tool'):
         asyncio.run(server.mcp.call_tool('deposit',{'currency':'CNY','amount':100}))

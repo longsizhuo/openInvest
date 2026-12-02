@@ -196,7 +196,7 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
     # 输出的 transcript_path 字段就是空字符串（Fresh Claude 端到端测试发现）
     safe_sym = safe_symbol(args.symbol)
     transcript_path = ROOT / "memory" / ".committee" / today / f"{safe_sym}.md"
-    from openinvest.core.decision_ledger import is_unclear, llm_failure_reason, parse_committee_file, parse_committee_text
+    from openinvest.core.decision_ledger import is_unclear, llm_failure_reason, parse_committee_text
     cached_text = transcript_path.read_text(encoding="utf-8") if transcript_path.exists() else None
     cached_parsed = parse_committee_text(cached_text) if cached_text is not None else None
     # CIO 没出裁决（UNCLEAR）的记录不当缓存，直接重跑；部分角色失败的照常命中但带 degraded
@@ -209,8 +209,11 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
         from openinvest.jobs.review_calc import confidence_display
         from openinvest.jobs.verdict_review import load_confidence_lookup
         parsed = cached_parsed
+        transcript_path = ROOT / "memory" / ".evidence/transcripts" / f"{parsed['input_health']['decision_id']}.md"
         _print_json({
             "status": "cached",
+            "decision_id": parsed["input_health"]["decision_id"],
+            "context_id": parsed["input_health"]["context_id"],
             "current_advice_valid":True,
             "trade_authorized":False,
             "reason": bilingual(
@@ -260,15 +263,15 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     verdict = asset_result.get("verdict", {})
-    failure = llm_failure_reason(
-        parse_committee_file(transcript_path)
-        or {"verdict": str((verdict or {}).get("verdict") or "").upper()})
+    transcript_path = (ROOT / "memory" / ".evidence/transcripts" / f"{verdict['decision_id']}.md"
+                       if verdict.get("decision_id") else None)
+    failure = llm_failure_reason({"verdict": verdict.get("verdict"), "input_health": asset_result.get("input_health")})
     if failure and str((verdict or {}).get("verdict") or "").upper() == "UNCLEAR":
         _print_json({
             "status": "error",
             "error": f"委员会没跑成：{failure}",
             "hint": "多半是 LLM 调用失败（key / 额度 / 参数），先跑 doctor；失败记录已存档但不会当缓存。",
-            "transcript_path": str(transcript_path) if transcript_path.exists() else "",
+            "transcript_path": str(transcript_path) if transcript_path else "",
         })
         sys.exit(1)
     report = asset_result.get("report")
@@ -287,7 +290,7 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
             "1) The user opens their broker or banking app and places the real order using the verdict's alloc_cny amount (in the currency named by alloc_currency, CNY if absent) and symbol "
             "(openInvest does not connect to exchanges; it only produces decisions)\n"
             "2) Come back and record the trade with the CLI `buy`/`sell` subcommands or the MCP `buy`/`sell` tools\n"
-            "3) Use `record_execution` to link the decision to the execution outcome (record rejections too, with a reason)\n\n"
+            "3) Use `record_execution` to report whether a trade occurred. Use `record_feedback` for the user's response to the recommendation.\n\n"
             "**Do not write to memory/ directly.** All state changes must go through audited entry points."
         )
     else:
@@ -301,7 +304,7 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
             "1) 用户打开自己的证券/银行 App，按 verdict 的 alloc_cny 金额（币种见 alloc_currency，缺省 CNY）+ symbol 真实下单"
             "（openInvest 不接交易所，只做决策）\n"
             "2) 回来登记这笔：CLI `buy`/`sell` 子命令或 MCP `buy`/`sell` 工具\n"
-            "3) 用 `record_execution` 关联决议（拒绝执行也记，附原因）\n\n"
+            "3) 用 `record_execution` 回报是否成交，用 `record_feedback` 记录用户对建议的表态。\n\n"
             "**不要直接写 memory/**——所有状态变更必须走带审计的入口。"
         )
 
@@ -319,6 +322,8 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
     from openinvest.jobs.verdict_review import load_confidence_lookup
     _print_json({
         "status": "ok" if qualified else "review_required",
+        "decision_id": verdict.get("decision_id"),
+        "context_id": verdict.get("context_id"),
         "current_advice_valid":qualified,
         "has_qualified_execution_amount":bool(qualified and actionable),
         "trade_authorized":False,
@@ -327,7 +332,7 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
         # 给用户看这个，不是 verdict.confidence（CIO 自报，只留档）——D10 P1
         "confidence_lookup": confidence_display(verdict, load_confidence_lookup(), with_raw=False),
         "cio_memo": cio_memo,
-        "transcript_path": str(transcript_path) if transcript_path.exists() else "",
+        "transcript_path": str(transcript_path) if transcript_path else "",
         "next_step": next_step,
         # 有角色没产出、CIO 被强制 HOLD：照给，但要让 agent 看见并转告用户
         **({"degraded": failure} if failure else {}),

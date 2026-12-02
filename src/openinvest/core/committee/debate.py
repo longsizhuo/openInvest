@@ -213,6 +213,19 @@ def run_committee(
         return call
     record_worker("macro","macro",macro_view)
 
+    def finish(verdict, meta):
+        if persist_to_memory:
+            health = _persist(report, verdict, debate_meta=meta, input_health=input_health)
+        else:
+            from openinvest.core.committee.persist import build_input_health
+            from openinvest.core.decision_evidence import enforce_input_health
+            from openinvest.core.committee.scenarios import decision_display_memo
+            health = build_input_health(report, verdict, meta, input_health)
+            enforce_input_health(verdict, health)
+            if verdict.get("scenario_validation"):
+                report.cio_memo = decision_display_memo(verdict, report.cio_memo, verdict["scenario_validation"])
+        return {"asset": sym, "verdict": verdict, "report": report, "debate": meta, "input_health": health}
+
     def provider_abort():
         failures=[call for call in worker_calls if call.get("used",True) and call.get("transport")=="failed"
                   and (call.get("http_status") in {401,402,403,404} or call.get("reason")=="agent_not_constructed")]
@@ -230,8 +243,7 @@ def run_committee(
                  "proposal_available":False,"raw_market_verdict":None,
                  "provider_failure":{"role":failures[0]["role"],"http_status":failures[0].get("http_status"),"reason":failures[0].get("reason")},
                  "reasoning_review":{"status":"unavailable","reason":"provider_unavailable"}}
-        if persist_to_memory:_persist(report,verdict,debate_meta=meta,input_health=input_health)
-        return {"asset":sym,"verdict":verdict,"report":report,"debate":meta}
+        return finish(verdict, meta)
 
     aborted=provider_abort()
     if aborted:return aborted
@@ -516,23 +528,7 @@ def run_committee(
         "worker_calls":worker_calls,
         "worker_outputs":worker_outputs,
     }
-    # Qualification is independent of persistence. Advisory/no-memory calls
-    # must not skip input-health enforcement merely because they do not write.
-    from openinvest.core.committee.persist import build_input_health
-    from openinvest.core.decision_evidence import enforce_input_health
-    final_health = build_input_health(report, cio_parsed, debate_meta, input_health)
-    enforce_input_health(cio_parsed, final_health)
-    from openinvest.core.committee.scenarios import decision_display_memo
-    report.cio_memo=decision_display_memo(cio_parsed,report.cio_memo,scenario_check)
-    if persist_to_memory:
-        _persist(report, cio_parsed, debate_meta=debate_meta, input_health=final_health)
-
-    return {
-        "asset": sym,
-        "verdict": cio_parsed,
-        "report": report,
-        "debate": debate_meta,
-    }
+    return finish(cio_parsed, debate_meta)
 
 
 __all__ = [

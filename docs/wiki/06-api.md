@@ -326,10 +326,9 @@ verdict / 建议金额 / sanity 降级 / high_confidence_buy / 第二天 Quant/R
 | GET | `/api/decisions?days=90` | 统一决策视图：决议↔规则干预↔用户执行↔事后结果 读时 join + 采纳率汇总 |
 | POST | `/api/decisions/execution` | 宿主 Agent 回写执行/拒绝+原因（`executions.jsonl` 追加账本，幂等 ADR-016）|
 
-`decision_id = "<date>/<symbol>"`（committee md 天然主键）；`trades.db` 现有 `verdict_id`
-列填同一格式即完成硬关联；无显式关联时按「决议日起 7 天内同标的同向成交」自动匹配。
-数据源全是既有账本（committee md / interventions / verdict_review / trades.db / executions），
-不物化新视图文件。CLI 等价：`decisions` / `record_execution`。CLI 和 MCP 的 `decisions` 另支持 `symbol` / `verdict` 过滤和 `limit` 截断（默认 20，0 = 全部；`count` / `summary` 按全部匹配算），REST 端点不变。
+每次建议使用独立的 UUID `decision_id`，以 `context_id` 指向该次输入。旧的 `<date>/<symbol>` 键仅在当天可唯一定位该建议时有效。
+MCP 和本机 CLI 用 `record_feedback` 记录反馈，用 `record_execution` 记录用户报告的执行情况。成交通过 `verdict_id` 或明确提供的 `trade_ids` 关联。未响应、延期和缺少成交证据各自保留。
+采纳率的分母是方向性建议中明确采纳、部分采纳或拒绝的条数，分子是其中明确采纳或部分采纳的条数。CLI 和 MCP 的 `decisions` 另支持 `symbol` / `verdict` 过滤和 `limit` 截断（默认 20，0 = 全部；`count` / `summary` 按全部匹配算），REST 端点不变。
 
 ### 数据源健康
 
@@ -462,7 +461,7 @@ claude mcp add openinvest -e INVEST_HOME=<数据目录> -- uvx openinvest-mcp
   写操作与 CLI/REST 并存安全（`with_portfolio_tx` fcntl 锁同一模型）
 - **工具集**（封闭集合，以快照测试 `tests/test_mcp_server.py` 为准）：doctor / status /
   strategy / history / live_prices / what_if / rebalance_plan / discipline / decisions /
-  explain_decision / record_execution / ingest_event / buy /
+  explain_decision / record_feedback / record_execution / ingest_event / buy /
   record_existing_position / sell / deposit / withdraw / record_dividend / record_fee /
   record_split / record_return_of_capital（ADR-027 PR2：分红·利息 / 费用·税 / 拆股 / 退回本金）/
   place_fund_order / confirm_fund_order / cancel_fund_order（ADR-027 PR3：场外基金下单扣现金记在途 / 按净值确认 / 撤销）/ set_allocations /

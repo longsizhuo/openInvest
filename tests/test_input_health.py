@@ -307,16 +307,21 @@ def test_persist_failure_before_write_keeps_previous_transcript(mem_root, monkey
     assert not (date_dir / persist.RUNS_SUBDIR).exists()
 
 
-def test_archive_tolerates_concurrent_rename(tmp_path, monkeypatch):
-    """两个进程同时跑同一标的：后到的 replace 撞 FileNotFoundError → 当没有旧件（返回 None），
-    不抛、不让四个角色的 LLM 调用白跑。"""
-    md = tmp_path / "X.md"
+def test_seal_failure_keeps_previous_daily_transcript(tmp_path, monkeypatch):
+    from openinvest.core import decision_evidence
+
+    md = tmp_path / ".committee" / "2026-10-17" / "X.md"
+    md.parent.mkdir(parents=True)
     md.write_text("old", encoding="utf-8")
 
-    def gone(self, target):
-        raise FileNotFoundError(self)
-    monkeypatch.setattr(Path, "replace", gone)
-    assert persist._archive_previous_run(md) is None
+    def fail_seal(*args):
+        raise OSError("seal write failed")
+
+    monkeypatch.setattr(decision_evidence, "_write_once", fail_seal)
+    with pytest.raises(OSError, match="seal write failed"):
+        persist.save_decision_transcript(tmp_path, "f" * 32, md, "new", archive=True)
+    assert md.read_text(encoding="utf-8") == "old"
+    assert not (md.parent / "runs").exists()
 
 
 def test_archive_same_second_gets_numeric_suffix(tmp_path):

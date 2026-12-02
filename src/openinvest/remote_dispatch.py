@@ -320,6 +320,9 @@ def _h_explain_decision(args: argparse.Namespace) -> None:
     该端点不带 path snapshot（web API 不再新增端点）→ path_snapshot 恒为 None；
     要 snapshot 用 hub 的 remote MCP explain_decision。"""
     from openinvest.core.decision_ledger import parse_committee_text, parse_decision_id
+    if "/" not in args.decision_id:
+        _die({"status": "error", "error": "The legacy REST hub only serves day/symbol transcripts.",
+              "hint": "Use explain_decision on the hub's remote MCP for a decision UUID."})
     try:
         date, symbol = parse_decision_id(args.decision_id)
     except ValueError as e:

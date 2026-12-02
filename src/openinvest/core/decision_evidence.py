@@ -373,7 +373,7 @@ def record_decision(memory_root: Path, symbol: str, raw: dict, final: dict,
     payload = {
         "decision_id": decision_id, "symbol": symbol, "recorded_at": utc_now().isoformat(),
         "origin": "synthetic" if os.getenv("INVEST_TEST_ISOLATED") == "1" else ("retrospective" if historical else "prospective"),
-        "context_id": context_id, "raw_proposal": raw, "validated_proposal": final,
+        "historical": historical, "context_id": context_id, "raw_proposal": raw, "validated_proposal": final,
         "input_health": health, "code_version": code_version(),
         "config": config_snapshot(), "execution": "unknown",
         "judgment_outcome": "unmatured", "source_validity": "pending_review",

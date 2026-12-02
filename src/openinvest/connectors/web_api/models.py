@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
+
+from openinvest.core.decision_calc import ExecutionEvidence, FeedbackStatus, FillStatus
 
 
 
@@ -724,9 +726,7 @@ class RecordTradeRequest(BaseModel):
     cost_currency: str = Field("CNY", pattern=r"^[A-Za-z]{3,5}$",
                                description="计价货币，默认 CNY")
     verdict_id: Optional[str] = Field(None, max_length=256,
-                                      description='关联决议 decision_id："<date>/<symbol>" 如 '
-                                                  '"2026-07-03/GC=F"（可选；历史 transcript '
-                                                  '路径写法仍兼容）')
+                                      description="决议 UUID 或唯一的历史日期/标的键")
     note: Optional[str] = Field(None, max_length=512, description="备注（可选）")
     intended_date: Optional[str] = Field(
         None,
@@ -769,9 +769,9 @@ class DecisionIntervention(BaseModel):
 
 
 class DecisionMatchedTrade(BaseModel):
-    """自动匹配到的成交（源 trades.db 的整数 id，或 portfolio_history.jsonl 的 "history:<行号>"）"""
+    """显式关联的成交（源 trades.db 的整数 id，或 portfolio_history.jsonl 的 "history:<行号>"）"""
     id: Union[int, str]
-    ts: str
+    ts: Optional[str] = None
     direction: str
     units: float
     price: Optional[float] = None
@@ -786,17 +786,25 @@ class DecisionOutcome(BaseModel):
 
 
 class DecisionExecution(BaseModel):
-    """用户执行/拒绝声明（源 executions.jsonl）"""
+    """用户执行声明（源 executions.jsonl）"""
     decision_id: str
-    executed: bool
+    context_id: Optional[str] = None
+    execution_evidence: Optional[ExecutionEvidence] = None
+    fill_status: Optional[FillStatus] = None
+    executed: Optional[bool]
     reason: Optional[str] = None
-    trade_ids: Optional[List[int]] = None
+    trade_ids: Optional[List[StrictInt | StrictStr]] = None
     recorded_at: Optional[str] = None
 
 
 class DecisionRecord(BaseModel):
     """统一决策视图单条（issue #133 Decision 9，读时 join 五份账本）"""
-    decision_id: str                 # "<date>/<symbol>"，同 trades.verdict_id 口径
+    decision_id: Optional[str]
+    context_id: Optional[str]
+    feedback_status: FeedbackStatus
+    feedback: Optional[dict]
+    display_confirmed: Optional[bool]
+    execution_evidence: ExecutionEvidence
     date: str
     symbol: str
     verdict: str
@@ -818,6 +826,9 @@ class DecisionsSummary(BaseModel):
     unknown: int
     overridden_by_rule: int
     with_reason: int
+    feedback_counts: Dict[FeedbackStatus, int]
+    execution_evidence_counts: Dict[ExecutionEvidence, int]
+    adoption_denominator: int
     adoption_rate: Optional[float] = None
 
 
@@ -830,11 +841,11 @@ class DecisionsResponse(BaseModel):
 
 class RecordExecutionRequest(BaseModel):
     """POST /api/decisions/execution body —— 宿主 Agent 回写执行/拒绝"""
-    decision_id: str = Field(..., max_length=256, description='"<date>/<symbol>"')
+    decision_id: str = Field(..., max_length=256, description="决议 UUID 或唯一的历史日期/标的键")
     executed: bool
     reason: Optional[str] = Field(None, max_length=2000,
                                   description="未执行原因 / 执行备注（宿主 Agent 采集）")
-    trade_ids: Optional[List[int]] = None
+    trade_ids: Optional[List[StrictInt | StrictStr]] = None
 
 
 class SkillWhatIfRequest(BaseModel):
