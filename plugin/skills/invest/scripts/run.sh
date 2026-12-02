@@ -84,7 +84,7 @@ Onboarding（首次必跑）:
   status | strategy | history [-n N] | live_prices | what_if | decisions
 
 写:
-  buy | sell | deposit | withdraw | record_execution
+  buy | sell | deposit | withdraw | record_execution | record_feedback
 
 委员会:
   prepare_committee SYM / save_committee SYM   （Coordinator，Claude Code）

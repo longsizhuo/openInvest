@@ -30,14 +30,6 @@ TODAY = "2026-10-19"   # 周一
 ACCT = "U1"
 
 
-class _FakeTradesDB:
-    def __init__(self, *a, **kw):
-        pass
-
-    def list_trades(self, limit=10000):
-        return []
-
-
 class FakeBroker:
     """_IbGateway 的同名方法（没有 convert：submit 一调就 AttributeError）。placed / whatifs 记录调用；reject=True 时 place 抛错（=盈透拒单 / 确认问题不在白名单）。"""
 
@@ -110,7 +102,7 @@ def _freeze_ledger_clock(monkeypatch):
 def home(tmp_path, monkeypatch):
     mem = tmp_path / "memory"
     monkeypatch.setattr(ms, "MEMORY_ROOT", mem)
-    monkeypatch.setattr(trades_db_mod, "TradesDB", _FakeTradesDB)
+    monkeypatch.setattr(trades_db_mod, "DB_PATH", str(tmp_path / "trades.db"))
     _freeze_ledger_clock(monkeypatch)
     monkeypatch.setattr(ia, "INVEST_ROOT", tmp_path)
     monkeypatch.setattr("openinvest.utils.fx.get_fx_rate",

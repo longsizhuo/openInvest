@@ -231,7 +231,7 @@ add `Authorization: Bearer $INVEST_API_TOKEN` when curling.
 
 **MCP users** (auto-registered once the plugin is installed; same for Claude Code / Codex): doctor / status / strategy /
 history / live_prices / what_if / rebalance_plan / discipline / decisions / explain_decision /
-record_execution / ingest_event / buy / record_existing_position / record_balance_observation / sell / deposit / withdraw /
+record_feedback / record_execution / ingest_event / buy / record_existing_position / record_balance_observation / sell / deposit / withdraw /
 record_dividend / record_fee / record_split / record_return_of_capital /
 place_fund_order / confirm_fund_order / cancel_fund_order /
 set_allocations / track_asset / untrack_asset / news_sources / add_news_source / remove_news_source /
@@ -336,13 +336,11 @@ core duty (issue #133 Decision 2).
 2. Combine with `status` (current portfolio) if needed
 3. Answer using evidence from the transcript — do not invent reasons yourself
 
-**User reacts to a recommendation with "I didn't buy / I bought / I disagree"** (Reflection):
-1. First ask one question about the reason (valuation too high? insufficient funds?
-   disagrees with the committee? forgot?) — do not skip this; the reason is the one
-   piece of information the system cannot obtain on its own
-2. `record_execution <decision_id> [--rejected] --reason "..."` to write it back (idempotent; the user may change their answer anytime)
-3. If the user actually traded → guide them to log the trade (a same-symbol,
-   same-direction fill within 7 days is also auto-matched as a fallback)
+**User responds to a recommendation**
+
+1. Use the `decision_id` returned by the committee or `decisions`. The UUID identifies one recommendation even after a same-day rerun.
+2. Use `record_feedback <decision_id> <feedback_status>` for an explicit response. Statuses are `accepted`, `partially_accepted`, `declined`, `deferred` and `no_response`. The reason is optional.
+3. Use `record_execution <decision_id>` when the user reports executing it, or `--rejected` when the user explicitly reports no execution. Link known fills with `--trade-ids`. An unlinked trade or silence leaves execution unknown.
 
 **User asks "how often did I follow the advice / is the committee reliable"**:
 `decisions --days 90` → adoption rate + the full verdict↔intervention↔execution↔outcome chain per decision

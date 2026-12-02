@@ -386,14 +386,20 @@ def review_one(
     source: 行的来源标签。None → 按目录推（含 "backtest" 的是 "backtest"，否则 "live"）；
         实验臂传 "arm:<name>"（review_arm），让臂的行在任何下游里都认得出来、不会被当成 live / 舰队。
     """
-    ctx = ctx if ctx is not None else _review_context()
-    decision_date = committee_dir.name  # YYYY-MM-DD
     path = committee_dir / f"{stem}.md"
     parsed = _parse_committee_file(path)
     if not parsed:
         return None
 
-    resolver = resolver if resolver is not None else _build_symbol_resolver()
+    return _review_transcript(
+        parsed, committee_dir.name, stem, resolver if resolver is not None else _build_symbol_resolver(),
+        ctx=ctx if ctx is not None else _review_context(), regime=regime,
+        source=source or ("backtest" if "backtest" in str(committee_dir) else "live"),
+    )
+
+
+def _review_transcript(parsed: dict, decision_date: str, stem: str, resolver: dict, *,
+                       ctx: dict, source: str, regime: bool = True) -> Optional[VerdictReview]:
     holding = resolver.get(stem)
     # 真实 symbol 优先级：文件内 **Symbol** 行 > holdings 映射 > 转义还原启发式
     real_symbol = parsed.get("symbol") or (holding.get("symbol") if holding else None)
@@ -425,7 +431,7 @@ def review_one(
         alloc_currency=str(parsed.get("alloc_currency") or "").upper(),
         benchmark_symbol=ctx.get("benchmark_symbol", ""),
         cost_rate=roundtrip_cost_rate(real_symbol),
-        source=source or ("backtest" if "backtest" in str(committee_dir) else "live"),
+        source=source,
         # 决议日落在 LLM 训练窗口 → 记忆穿越，下游分桶/Dreaming 据此剔出业绩统计。
         # ISO 日期字典序比较等价于时间序，无需 parse。
         contaminated=decision_date <= CONTAMINATION_CUTOFF,
@@ -467,8 +473,8 @@ def review_one(
 
     # 决议日 regime 标记（crash 样本留痕但下游免责）。截断到决议日，无穿越。
     rv.regime_at_decision = None
-    context_id = (parsed.get("input_health") or {}).get("context_id", "")
-    if regime and re.fullmatch(r"[a-f0-9]{32}", context_id):
+    context_id = rv.input_health.get("context_id")
+    if regime and context_id and re.fullmatch(r"[a-f0-9]{32}", context_id):
         from openinvest.core.evidence_eligibility import digest
         from openinvest.core.committee_runner import regime_label_from_text
         try:
@@ -488,30 +494,24 @@ def review_all(*, include_backtest: bool = True, include_live: bool = True) -> L
     store = MemoryStore()
     reviews: List[VerdictReview] = []
 
-    sources: List[Path] = []
-    if include_live and (store.root / ".committee").exists():
-        sources.extend(sorted((store.root / ".committee").iterdir()))
-    if include_backtest and (store.root / ".backtest").exists():
-        sources.extend(sorted((store.root / ".backtest").iterdir()))
-
-    # glob 出每个日期目录里实际存在的 *.md。stem 可能是转义名（GC_F），靠 review_one
-    # 内部用文件里的 **Symbol** 行 + holdings 映射拿回真实 symbol（GC=F）再拉行情。
-    # 旧 bug：直接拿 stem（GC_F/NDQ_AX）喂 yfinance → 全 404 → actual_returns 全空。
     resolver = _build_symbol_resolver()
     ctx = _review_context()
-    seen: set = set()  # (date, real_symbol) 去重，防同一 verdict 因转义产生双份
-    for date_dir in sources:
-        if not date_dir.is_dir():
-            continue
-        for md_file in date_dir.glob("*.md"):
-            rv = review_one(date_dir, md_file.stem, resolver, ctx=ctx)
-            if not rv:
-                continue
-            dedup_key = (rv.date, rv.asset, rv.source)
-            if dedup_key in seen:
-                continue
-            seen.add(dedup_key)
-            reviews.append(rv)
+    if include_live:
+        from openinvest.core.decision_ledger import decision_transcripts
+        symbols = [holding["symbol"] for holding in resolver.values()]
+        for row in decision_transcripts(store.root, known_symbols=symbols):
+            rv = _review_transcript(row["parsed"], row["date"], _sanitize(row["symbol"]), resolver,
+                                    ctx=ctx, source="live")
+            if rv:
+                reviews.append(rv)
+
+    if include_backtest:
+        seen = set()
+        for md_file in sorted((store.root / ".backtest").glob("*/*.md")):
+            rv = review_one(md_file.parent, md_file.stem, resolver, ctx=ctx, source="backtest")
+            if rv and (rv.date, rv.asset) not in seen:
+                seen.add((rv.date, rv.asset))
+                reviews.append(rv)
     return reviews
 
 

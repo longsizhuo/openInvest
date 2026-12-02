@@ -383,7 +383,6 @@ def run_committee_for_symbol(
         source_event_brief=effective_event_brief,
         verification_memory_root=None if _advisory else pm.store.root,
     )
-    result["input_health"] = input_health
 
     # 路径分布参考随 result 返回——entry（邮件/GUI/CLI）渲染给用户，
     # 与 CIO prompt 里看到的是同一份文本（所见即所得，防口径分叉）。
@@ -405,9 +404,9 @@ def run_committee_for_symbol(
             log.warning(f"path 快照落盘失败 graceful 跳过: {e}")
 
     # 6.6. 反事实记账：确定性规则改写了 CIO 裁决 → 落 interventions.jsonl
-    # （"如果没拦会怎样"由 jobs/intervention_review.py 事后回填）。graceful。
+    # （"如果没拦会怎样"由 jobs/intervention_review.py 事后回填）。
     # 顾问模式跳过：合成的空 target 模板没有真实拦截意义，落账只会污染 discipline 统计。
-    # 共用入口（#234-5：Coordinator save 同调这一份），graceful 在入口内。
+    # 共用入口（#234-5：Coordinator save 同调这一份）。
     if not _advisory:
         _rec = record_intervention(
             symbol, regime_label, current_price,

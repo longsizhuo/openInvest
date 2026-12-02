@@ -32,10 +32,11 @@ from inspect import iscoroutinefunction
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 import anyio
-from pydantic import Field
+from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
+from openinvest.core.decision_calc import FeedbackReason, FeedbackStatus, FillStatus
 from openinvest.utils.advisory import is_advisory_mode
 from openinvest.utils.symbols import safe_symbol
 
@@ -61,8 +62,7 @@ mcp = FastMCP(
         "This is the user's own ledger: for any question about stocks, funds, ETFs, gold, crypto, "
         "markets, macro, buying or selling, or the user's money, call status / live_prices here first "
         "(the symbol may already be a holding) and only then add web search. "
-        "When the user declines a committee recommendation, ask why in one sentence, "
-        "then call record_execution — reason capture is the host agent's job. "
+        "Use record_feedback for the user's stated decision and record_execution for reported fills. "
         "Never place real orders: this runtime is decision support only; the human executes."
     ),
 )
@@ -354,27 +354,12 @@ def decisions(
     verdict: Annotated[Optional[str], Field(description="Only this verdict, e.g. 'ACCUMULATE', 'HOLD', 'TRIM'.")] = None,
     limit: Annotated[int, Field(description="Max decisions listed, newest first; 0 = all.", ge=0)] = 20,
 ) -> Dict[str, Any]:
-    """Get the unified decision ledger: every committee verdict joined with
-    rule interventions, the user's actual executions or refusals (with
-    reasons), and post-hoc outcome data — plus an adoption-rate summary.
+    """List recommendations with their explicit user feedback, execution evidence and outcomes.
 
-    Answers "how often did I follow the advice", "which recommendations did
-    I skip", and "what did the safety rules rewrite". Read-only. Filter by
-    `symbol` / `verdict` to answer questions about one asset or one kind of
-    call; the list is capped at `limit` (newest first) so a year of history
-    doesn't flood the context — `count` and `summary` still cover every match.
-
-    Args:
-        days: Look-back window in days (default 90).
-        symbol: Only decisions on this ticker (case-insensitive).
-        verdict: Only decisions with this verdict.
-        limit: Max decisions listed (default 20; 0 = all).
-
-    Returns:
-        Object with `count` (all matches), `returned` (listed), `summary`
-        (adoption rate and aggregates over all matches), and `decisions`
-        (newest first; each entry has decision_id, verdict, confidence,
-        intervention, executed flag, matched trades, and outcome).
+    Filters apply to the full summary. The list returns the newest `limit` records
+    (0 for all). Adoption is the share of accepted or partially accepted responses
+    among directional recommendations explicitly accepted, partially accepted or
+    declined. See feedback_counts and execution_evidence_counts for every category.
     """
     _check_advisory()
     from openinvest.core.decision_ledger import decisions_view
@@ -383,7 +368,7 @@ def decisions(
 
 @_tool(annotations=_RO)
 def explain_decision(
-    decision_id: Annotated[str, Field(description="\"<date>/<symbol>\", e.g. \"2026-07-03/GC=F\" — exactly as returned by the decisions tool.")],
+    decision_id: Annotated[str, Field(description="Decision UUID from decisions, or an unambiguous legacy <date>/<symbol>.")],
 ) -> Dict[str, Any]:
     """Get the full reasoning behind one committee verdict: the complete
     4-role debate transcript with the CIO memo, plus the path-probability
@@ -393,8 +378,7 @@ def explain_decision(
     a past decision. Read-only.
 
     Args:
-        decision_id: "<date>/<symbol>", e.g. "2026-07-03/GC=F" — exactly as
-            returned in the `decisions` tool output.
+        decision_id: The identifier returned by `decisions`.
 
     Returns:
         Object with verdict, confidence (the CIO's self-reported number, kept
@@ -460,34 +444,37 @@ def event_history(hours: Annotated[int,Field(ge=1,description="Current qualified
 
 @_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
 def record_execution(
-    decision_id: Annotated[str, Field(description="\"<date>/<symbol>\" from the decisions tool output.")],
-    executed: Annotated[bool, Field(description="True if the user acted on the verdict, False if they declined.")],
-    reason: Annotated[Optional[str], Field(description="The user's stated reason (especially when declined).")] = None,
-    trade_ids: Annotated[Optional[List[int]], Field(description="Optional trade record IDs to link explicitly.")] = None,
+    decision_id: Annotated[str, Field(description="Decision UUID, or an unambiguous legacy <date>/<symbol>.")],
+    executed: Annotated[bool, Field(strict=True, description="Whether the user reports having executed this decision.")],
+    reason: Optional[str] = None,
+    trade_ids: Annotated[Optional[List[StrictInt | StrictStr]], Field(description="Explicit trades.db IDs or history:<index> references.")] = None,
+    context_id: Optional[str] = None,
+    idempotency_key: Annotated[Optional[str], Field(description="Reuse for retries of this same report.")] = None,
+    fill_status: Optional[FillStatus] = None,
 ) -> Dict[str, Any]:
-    """Record whether the user executed or declined a committee verdict, with
-    their reason. Appends to the execution ledger; idempotent — replaying the
-    same record is a no-op, so retries are safe.
-
-    Call when the user says "I bought it / I didn't buy / I disagree". When
-    they decline, ask one short question for the reason first — this closes
-    the adoption-rate loop that `decisions` reports on.
-
-    Args:
-        decision_id: "<date>/<symbol>" from the `decisions` output.
-        executed: True if the user acted on the verdict, False if declined.
-        reason: The user's stated reason (especially when declined).
-        trade_ids: Optional trade record IDs to link explicitly.
-
-    Returns:
-        The stored execution record, or {"status": "error", "error": ...}.
+    """Record an execution report. Omit fill_status when the extent of the fill is unknown.
+    The ledger derives evidence strength from linked trades. Use record_feedback for intent.
     """
     _check_advisory()
     from openinvest.core.decision_ledger import record_execution as _rec
-    try:
-        return _rec(decision_id, executed, reason=reason, trade_ids=trade_ids)
-    except ValueError as e:
-        return {"status": "error", "error": str(e)}
+    return _rec(decision_id, executed, reason=reason, trade_ids=trade_ids, context_id=context_id,
+                idempotency_key=idempotency_key, fill_status=fill_status)
+
+
+@_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
+def record_feedback(
+    decision_id: Annotated[str, Field(description="Decision UUID, or an unambiguous legacy <date>/<symbol>.")],
+    feedback_status: FeedbackStatus,
+    reason: Optional[FeedbackReason] = None,
+    context_id: Optional[str] = None,
+    display_confirmed: Annotated[Optional[StrictBool], Field(description="Whether display to the user was verified. Omit if unknown.")] = None,
+    idempotency_key: Annotated[Optional[str], Field(description="Reuse for retries. Use a new key for a correction.")] = None,
+) -> Dict[str, Any]:
+    """Record the user's response to a recommendation independently of any execution."""
+    _check_advisory()
+    from openinvest.core.decision_ledger import record_feedback as _rec
+    return _rec(decision_id, feedback_status, reason=reason, context_id=context_id,
+                display_confirmed=display_confirmed, idempotency_key=idempotency_key)
 
 
 @_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
@@ -1354,8 +1341,6 @@ def submit_committee(
         "transcript" = no recent prepare found, facts were read from your text).
     """
     _check_advisory()
-    from datetime import datetime
-
     from mcp.server.fastmcp.exceptions import ToolError
     from openinvest.core.committee_runner import save_committee_transcript
     from openinvest.core.decision_ledger import llm_failure_reason, parse_committee_file
@@ -1370,11 +1355,11 @@ def submit_committee(
     parsed = parse_committee_file(Path(res["saved"])) or {}
     reason = llm_failure_reason(parsed)
     return {
-        "decision_id": f"{res.get('decision_date') or datetime.now().strftime('%Y-%m-%d')}/{symbol}",
+        "decision_id": res["decision_id"],
         "verdict": json.loads(json.dumps(res["verdict"], default=str)),
         "saved": res["saved"],
-        "evidence_id": res.get("decision_id"),
-        "context_id": res.get("context_id"),
+        "evidence_id": res["decision_id"],
+        "context_id": res["context_id"],
         "replayed": res.get("replayed", False),
         "response_type": res.get("response_type", "new_decision"),
         "current_advice_valid": res.get("current_advice_valid", False),
@@ -1437,7 +1422,8 @@ async def run_committee(
     from openinvest.jobs.verdict_review import load_confidence_lookup
     from datetime import datetime
 
-    if not force:
+    advisory = is_advisory_mode()
+    if not force and not advisory:
         today = datetime.now().strftime("%Y-%m-%d")
         safe = safe_symbol(symbol)
         cached = MemoryStore().root / ".committee" / today / f"{safe}.md"
@@ -1448,7 +1434,8 @@ async def run_committee(
         from openinvest.utils.llm import get_llm_config_safe
         if parsed and not is_unclear(parsed) and current_decision(MemoryStore().root, parsed.get("input_health", {}), symbol,
                                                                   verdict=parsed, expected_model=get_llm_config_safe()[2], transcript=cached.read_text(encoding="utf-8")):
-            return {"cached": True, "decision_id": f"{today}/{symbol}",
+            return {"cached": True, "decision_id": parsed["input_health"]["decision_id"],
+                    "context_id": parsed["input_health"]["context_id"],
                     **{k: parsed[k] for k in ("verdict", "confidence", "alloc_cny", "alloc_currency")},
                     "confidence_lookup": confidence_display(parsed, load_confidence_lookup(),
                                                             with_raw=False),
@@ -1494,20 +1481,21 @@ async def run_committee(
             symbols=[symbol], max_debate_rounds=max_rounds, progress_callback=_on_phase))
     res = (out.get("asset_committees") or {}).get(symbol) or {}
     v = res.get("verdict") if isinstance(res, dict) else None
-    today = datetime.now().strftime("%Y-%m-%d")
-    failure = llm_failure_reason(
-        parse_committee_file(MemoryStore().root / ".committee" / today / f"{safe_symbol(symbol)}.md")
-        or ({"verdict": str(v.get("verdict") or "").upper()} if isinstance(v, dict) else None))
-    if failure and isinstance(v, dict) and str(v.get("verdict") or "").upper() == "UNCLEAR":
+    if not isinstance(v, dict):
+        raise ToolError(res.get("error") or "Committee returned no verdict")
+    failure = llm_failure_reason({"verdict": v["verdict"], "input_health": res.get("input_health")})
+    if failure and v["verdict"] == "UNCLEAR":
         # 没有裁决可给：报错而不是返回一个 UNCLEAR"结果"（2026-10-09 Codex 实测 402 时 isError=false）
         raise ToolError(f"委员会没跑成：{failure}。多半是后端 LLM 调用失败（key / 额度 / 参数），"
                         f"先跑 doctor；失败记录已存档但不会当缓存，修好后直接重跑。")
+    if not advisory and not (v.get("decision_id") and v.get("context_id")):
+        raise ToolError("Committee verdict lacks its persisted decision_id or context_id")
     return {
         "cached": False,
-        "decision_id": f"{today}/{symbol}",
-        "verdict": json.loads(json.dumps(v if v is not None else res, default=str)),
-        "confidence_lookup": (confidence_display(v, load_confidence_lookup(), with_raw=False)
-                              if isinstance(v, dict) else None),
+        "decision_id": v.get("decision_id"),
+        "context_id": v.get("context_id"),
+        "verdict": json.loads(json.dumps(v, default=str)),
+        "confidence_lookup": confidence_display(v, load_confidence_lookup(), with_raw=False),
         # 有角色没产出但 CIO 仍给了（被强制的）HOLD：照给，但必须让 agent 看见并转告用户
         **({"degraded": failure} if failure else {}),
     }

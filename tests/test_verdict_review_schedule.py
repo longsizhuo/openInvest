@@ -111,6 +111,37 @@ def test_review_all_live_path_parses_seeded_snapshots(monkeypatch, tmp_path):
     assert {r.asset for r in reviews} == {"AAPL", "MSFT", "NVDA"}
 
 
+def test_same_day_sealed_decisions_get_separate_market_outcomes(monkeypatch, tmp_path):
+    from datetime import date
+    from openinvest.core import memory_store
+    from openinvest.jobs import verdict_review as vr
+    from tests.integrity_helpers import bind_cached_transcript
+    from openinvest.core.decision_ledger import parse_committee_text
+
+    root = tmp_path / "memory"
+    monkeypatch.setattr(memory_store, "MEMORY_ROOT", root)
+    monkeypatch.setattr(vr, "_build_symbol_resolver", lambda: {})
+    monkeypatch.setattr(vr, "_review_context", lambda: {"base_ccy": "CNY", "benchmark_symbol": ""})
+    monkeypatch.setattr(vr, "_atr_pct_cached", lambda *args: 1.0)
+    monkeypatch.setattr(vr, "_window_return", lambda sym, holding, day, window: 0.01 if window == 7 else None)
+    day = date.today().isoformat()
+    ids = {}
+    for verdict in ["BUY", "SELL"]:
+        _write_committee(root, ".committee", day, "AAPL", verdict)
+        md = root / ".committee" / day / "AAPL.md"
+        text = bind_cached_transcript(root, "AAPL", f"**Date**: {day}\n" + md.read_text())
+        md.write_text(text)
+        health = parse_committee_text(text)["input_health"]
+        ids[verdict] = (health["decision_id"], health["context_id"])
+
+    rows = vr.review_all(include_backtest=False)
+    assert len(rows) == 2
+    for row in rows:
+        assert (row.input_health["decision_id"], row.input_health["context_id"]) == ids[row.verdict]
+        assert row.actual_returns == {"7d": 0.01}
+        assert row.hits == {"7d": row.verdict == "BUY"}
+
+
 # ---------- e. 开火形态：cron run() 只复盘 live + 只读行情库、零网络（2026-10 D4） ----------
 
 def test_run_is_live_only_and_never_touches_network(monkeypatch, tmp_path):

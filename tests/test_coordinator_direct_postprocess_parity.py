@@ -73,7 +73,6 @@ def world(tmp_path, monkeypatch):
     import openinvest.core.regime_probability as rp
     monkeypatch.setattr(rp, "get_regime_forward_summary", lambda *a, **k: None)
     monkeypatch.setattr(rp, "build_reentry_reference", lambda *a, **k: ("", None))
-    monkeypatch.setattr("openinvest.core.committee.debate._persist", lambda *a, **k: None)
 
     from openinvest.core.regime import format_regime_brief
     from openinvest.utils.market_metrics import compute_metrics
@@ -162,7 +161,14 @@ def test_coordinator_matches_direct_postprocess(world, monkeypatch, memo, sentim
         if 'context_id' in value:assert context_ref==value['context_id']
         return result
     assert without_receipt_metadata(v_coord) == without_receipt_metadata(v_direct)
-    assert rows_coord == rows_direct
+    assert v_direct["decision_id"] != v_coord["decision_id"]
+    assert v_direct["context_id"] != v_coord["context_id"]
+    for verdict, (row,) in [(v_direct, rows_direct), (v_coord, rows_coord)]:
+        assert row["decision_id"] == verdict["decision_id"]
+        assert row["context_id"] == verdict["context_id"]
+    assert {k: v for k, v in rows_coord[0].items() if k not in receipt_fields} == {
+        k: v for k, v in rows_direct[0].items() if k not in receipt_fields}
+
 
 
 def test_coordinator_catches_worker_failure_outside_cio_section(world):

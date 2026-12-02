@@ -79,7 +79,7 @@ history 记 `funding_source: external_funding`、`source: skill_cli:existing_pos
 你：这次我不买了。
 agent：好的，方便说下原因吗？（估值 / 资金 / 不同意？）
 你：现金留着交房租。
-agent → record_execution("2026-07-02/AAPL", rejected, reason="现金留给房租")
+agent → record_feedback(decision_id, "declined", reason="liquidity")
 ```
 
 之后随时问：
@@ -88,7 +88,7 @@ agent → record_execution("2026-07-02/AAPL", rejected, reason="现金留给房�
 - **"哪些建议我没执行、后来怎么样？"** → 同上，`outcome` 字段有事后 1d/7d/30d 收益
 - **"防御规则在省钱还是费钱？"** → `discipline` 反事实账本
 
-不声明也有兜底：7 天内同标的同向成交会被自动匹配为"已执行"。
+用委员会返回的 UUID 指明是哪次建议。用户确认成交时可用 `record_execution` 记录，并关联具体成交。缺少反馈时为 `no_response`，缺少执行证据时为 `unknown`，这两个字段独立。
 
 ## 5. 其他 agent（Codex / Hermes / OpenClaw / 任意 MCP client）
 

@@ -186,6 +186,8 @@ def test_fleet_rows_join_lookup_offline(monkeypatch, tmp_path):
     monkeypatch.setattr(vr, "ROOT", tmp_path)
     monkeypatch.setattr(mstore, "DB_PATH", str(tmp_path / "market_data.db"))
     monkeypatch.setattr(vr, "_STORE", None)
+    monkeypatch.setattr(vr, "_CLOSES_CACHE", {})
+    monkeypatch.setattr(vr, "_ATR_CACHE", {})
     _write_md(mem, ".committee", "2026-08-03", "AAPL", "HOLD")                     # live
     _write_md(mem, ".backtest", "2026-08-03", "AAPL", "HOLD")                      # 舰队 ✓
     _write_md(mem, ".backtest", "2026-08-04", "MSFT", "ACCUMULATE",

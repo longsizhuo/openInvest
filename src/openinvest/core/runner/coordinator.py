@@ -13,13 +13,13 @@ from openinvest.utils.base_currency import alloc_ceiling, base_currency, single_
 from openinvest.utils.symbols import safe_symbol
 from openinvest.core.committee import (
     CommitteeReport,
-    _archive_previous_run,
     atr_defense_from_text,  # save_committee_transcript 提 ATR 防御腿
     build_input_health,
     parse_cio_memo,
     single_invest_cap_note,
     regime_label_from_text,
 )
+from openinvest.core.committee.persist import save_decision_transcript
 from openinvest.core.regime import classify_regime, format_regime_brief
 from openinvest.utils.market_metrics import METRICS_PERIOD, compute_metrics
 
@@ -508,6 +508,7 @@ def _save_committee_transcript_once(
     from openinvest.core.committee.scenarios import decision_display_memo
     cio_text=decision_display_memo(verdict,cio_text,scenario_check)
     if 'CIO' in sections:sections['CIO']=cio_text
+    verdict["decision_date"] = today
     evidence = record_decision(store.root, symbol, {"transcript": raw}, verdict, health,
                                context_id=context_id)
     health.update(evidence)
@@ -554,17 +555,7 @@ def _save_committee_transcript_once(
     if not sections:
         lines.append(f"\n### RAW (未分段)\n\n{raw}\n")
 
-    # 同日重跑：旧 transcript 归档到 <date>/runs/（与 _persist 同一入口），写盘前一行才挪
-    archived = _archive_previous_run(path)
-    if archived is not None:
-        log.info("save_committee: 同日重跑，旧 transcript 归档到 %s", archived)
-    path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
-    immutable_path = store.root / ".evidence/transcripts" / f"{evidence['decision_id']}.md"
-    immutable_path.parent.mkdir(parents=True, exist_ok=True)
-    with immutable_path.open("x", encoding="utf-8", newline="\n") as immutable:
-        immutable.write("\n".join(lines))
-    from openinvest.core.decision_evidence import _write_once
-    _write_once(immutable_path.with_suffix(".json"), {"text": "\n".join(lines)})
+    immutable_path = save_decision_transcript(store.root, evidence["decision_id"], path, "\n".join(lines), archive=True)
     from openinvest.services.agent_queue import acknowledge_context_decision
     acknowledge_context_decision(store.root,context_id,evidence["decision_id"])
     # 路径预测快照（path_review 闭环），与 Direct session 6.5 同一入口；顾问模式同样跳过

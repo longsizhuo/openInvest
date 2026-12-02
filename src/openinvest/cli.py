@@ -42,7 +42,7 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, get_args
 
 from openinvest.paths import INVEST_ROOT  # noqa: E402
 
@@ -133,6 +133,8 @@ def _add_idempotency_key(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     """全部子命令的 argparse 定义（tests/test_mcp_server.py 的 CLI↔MCP 对等测试也读它）。"""
+    from openinvest.core.decision_calc import FeedbackReason, FeedbackStatus, FillStatus
+
     parser = _JsonArgumentParser(prog="skill")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -158,16 +160,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("explain_decision",
         help="单条决议完整回放：4 角色辩论全文 + CIO memo + path snapshot（等价 MCP explain_decision）")
-    p.add_argument("decision_id", help='形如 "2026-07-03/GC=F"（decisions 输出里的 decision_id）')
+    p.add_argument("decision_id", help='decisions 返回的 UUID，也接受能唯一定位的旧日期/标的键')
     p.set_defaults(func=cmd_explain_decision)
 
     p = sub.add_parser("record_execution",
-        help="记录你对某条决议的执行/拒绝 + 原因（等价 POST /api/decisions/execution）")
-    p.add_argument("decision_id", help='形如 "2026-07-03/GC=F"（decisions 输出里的 decision_id）')
+        help="记录某条决议的实际执行声明和原因（等价 POST /api/decisions/execution）")
+    p.add_argument("decision_id", help='decisions 返回的 UUID，也接受能唯一定位的旧日期/标的键')
     p.add_argument("--rejected", action="store_true", help="标记为未执行（默认=已执行）")
     p.add_argument("--reason", help="原因（估值过高/资金不足/不同意委员会/...），宿主 Agent 采集")
-    p.add_argument("--trade-ids", dest="trade_ids", help="关联 trades.db id，逗号分隔（可选）")
+    p.add_argument("--trade-ids", help="逗号分隔的 trades.db 整数 ID 或 history:<序号>")
+    p.add_argument("--fill-status", choices=get_args(FillStatus))
+    p.add_argument("--context-id")
+    p.add_argument("--idempotency-key")
     p.set_defaults(func=cmd_record_execution)
+    p = sub.add_parser("record_feedback", help="记录用户对建议的反馈")
+    p.add_argument("decision_id", help="decisions 返回的决议 ID")
+    p.add_argument("feedback_status", choices=get_args(FeedbackStatus))
+    p.add_argument("--reason", choices=get_args(FeedbackReason))
+    p.add_argument("--display-confirmed", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--context-id")
+    p.add_argument("--idempotency-key")
+    p.set_defaults(func=cmd_record_feedback)
     sub.add_parser("doctor").set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("init")
