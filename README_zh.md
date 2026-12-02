@@ -12,7 +12,7 @@
 [![Stars](https://img.shields.io/github/stars/longsizhuo/openInvest?style=social)](https://github.com/longsizhuo/openInvest)
 [![Glama MCP server](https://glama.ai/mcp/servers/longsizhuo/openInvest/badges/score.svg)](https://glama.ai/mcp/servers/longsizhuo/openInvest)
 
-[架构 Wiki](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/README.md) · [快速上手](docs/QUICK_START.md) · [English](README.md)
+[官方网站](https://openinvest.involutionhell.com/) · [架构 Wiki](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/README.md) · [文档仓库](https://github.com/longsizhuo/openInvest-docs) · [快速上手](docs/QUICK_START.md) · [English](README.md)
 
 </div>
 
