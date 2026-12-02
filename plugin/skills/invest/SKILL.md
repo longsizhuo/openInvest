@@ -229,7 +229,7 @@ add `Authorization: Bearer $INVEST_API_TOKEN` when curling.
 
 ## Tool lookup (MCP first; long tail in references/tools.md)
 
-**MCP users** (auto-registered once the plugin is installed; same for Claude Code / Codex): doctor / status / strategy /
+**MCP users** (auto-registered once the plugin is installed; same for Claude Code / Codex): doctor / status / open_dashboard / strategy /
 history / live_prices / what_if / rebalance_plan / discipline / decisions / explain_decision /
 record_execution / ingest_event / buy / record_existing_position / record_balance_observation / sell / deposit / withdraw /
 record_dividend / record_fee / record_split / record_return_of_capital /
