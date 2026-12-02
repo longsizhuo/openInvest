@@ -5,6 +5,35 @@ from datetime import datetime
 import json
 
 
+def research_for_symbol(view: dict | None, symbol: str) -> dict | None:
+    """Seal precisely the signed metadata and qualified parameters for this asset."""
+    if view is None:
+        return None
+    if view["use"] != "advice":
+        raise ValueError("committee requires an advice research view")
+    values = view["assets"].get(symbol, {})
+    return {
+        **{key: view[key] for key in (
+            "bundle_ref", "as_of", "status", "use", "parent_hashes", "protocol_sha256",
+            "currency", "price_basis", "feature_version", "universe_version", "training_cutoff",
+            "data_available_at", "first_available_at", "effective_at", "expires_at", "rollback_version",
+        )},
+        **({"reason": view["reason"]} if "reason" in view else {}),
+        "symbol": symbol,
+        "parameters": {key: {"value": value, **view["fields"][key]} for key, value in values.items()},
+    }
+
+
+def research_context(research: dict | None) -> str:
+    if not research or not research["parameters"]:
+        return ""
+    return ("\n\n=== QUALIFIED PUBLIC RESEARCH PARAMETERS ===\n"
+            "Market research only. Apply account constraints and execution authority separately.\n"
+            "Interpret values in the stated currency and price basis. Keep them separate from native quotes "
+            "and differently adjusted local series. Unqualified required market data yields UNCLEAR/DATA_UNTRUSTED.\n"
+            + json.dumps(research, ensure_ascii=False, sort_keys=True, allow_nan=False))
+
+
 def execution_constraints_context(single_invest_cap=None,resolved=None):
     """Expose the same effective input used by the execution guard, with its semantics."""
     from openinvest.utils.base_currency import base_currency

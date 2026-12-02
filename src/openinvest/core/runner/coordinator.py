@@ -27,7 +27,8 @@ log = logging.getLogger(__name__)
 
 from openinvest.core.runner.event_brief import resolve_event_brief_multi
 from openinvest.core.runner.loaders import (
-    append_event_stance_line, load_market_reference, load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief,
+    append_event_stance_line, load_committee_research, load_market_reference, load_position_facts,
+    load_prior_insights, load_sentiment_brief, load_valuation_brief,
 )
 
 # ============================================================================
@@ -92,7 +93,8 @@ def _load_brief_facts(symbol: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str = "") -> Dict[str, Any]:
+def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str = "",
+                            research_bundle_ref: dict | None = None, research_as_of: datetime | None = None) -> Dict[str, Any]:
     """输出 Investment Committee brief — 含项目原生 prompt + 用户上下文，给 Claude 扮演 4 角色
 
     返回自包含 dict（brief + 6 段 prompt 全内联），coordinator 的 4 个 subagent
@@ -110,6 +112,9 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     from openinvest.core.decision_evidence import preparation_state, market_snapshot
     from openinvest.core.memory_store import MemoryStore
 
+    from openinvest.core.committee.evidence import research_for_symbol, research_context
+    research = research_for_symbol(load_committee_research(research_bundle_ref, as_of=research_as_of), symbol)
+    research_block = research_context(research)
     prepared_state = preparation_state(MemoryStore().root)
     pm = PortfolioManager()
     target = next(
@@ -240,6 +245,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
                                         macro_data=str(macro_data), event_brief=event_brief,historical_qualification=historical_qualification)
     facts = {
         "analysis_as_of": analysis_as_of, "cio_source_context": source_context,
+        "research_view": research,
         "regime_brief": regime_brief, "sentiment_brief": sentiment_brief,
         "path_profile": path_profile, "atr_pct": metrics.get("atr_pct"),
         "historical_qualification":historical_qualification,"historical_reference_audit":historical_audit,
@@ -278,11 +284,11 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     citation_context='\n\n=== MARKET CITATION CATALOG ===\n'+json.dumps({'sources':citation_sources},ensure_ascii=False,sort_keys=True)
     prompts = {
         "macro_strategist": build_macro_strategist_prompt()+f"\n\nANALYSIS_AS_OF: {analysis_as_of}",
-        "quant_round1": build_quant_prompt(target, "opening"),
-        "risk_round1": build_risk_officer_prompt(target, "opening")+"\n\n"+constraints+"\n\n"+position_context,
-        "quant_round2_after_risk": build_quant_prompt(target, "rebuttal"),
-        "risk_round2_after_quant": build_risk_officer_prompt(target, "rebuttal")+"\n\n"+constraints+"\n\n"+position_context,
-        "cio": build_cio_prompt(target) + "\n\n" + source_context+"\n\n"+constraints+"\n\n"+position_context+citation_context,
+        "quant_round1": build_quant_prompt(target, "opening") + research_block,
+        "risk_round1": build_risk_officer_prompt(target, "opening")+"\n\n"+constraints+"\n\n"+position_context + research_block,
+        "quant_round2_after_risk": build_quant_prompt(target, "rebuttal") + research_block,
+        "risk_round2_after_quant": build_risk_officer_prompt(target, "rebuttal")+"\n\n"+constraints+"\n\n"+position_context + research_block,
+        "cio": build_cio_prompt(target) + "\n\n" + source_context+"\n\n"+constraints+"\n\n"+position_context+citation_context + research_block,
     }
     context = prepare_context(pm.store.root, symbol, {**facts, "prompts": prompts, "provider": provider},
                               model=model or "unknown", expected_state=prepared_state)
@@ -298,6 +304,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         "portfolio_summary": portfolio_summary,
         "position_facts": facts['position_facts'],
         "market_reference": facts['market_reference'],
+        "research_view": research,
         "market_citation_sources": citation_sources,
         "macro_data": macro_data,
         # 事件层 RAG 召回（Macro 专用，与 Direct run_macro_view(event_brief=) 同口径）
@@ -503,6 +510,8 @@ def _save_committee_transcript_once(
          # prepare = 防御/regime 用后端存的事实；transcript = 没有可用快照，退回解析 agent 文字
          "facts_source": "prepare" if facts else "transcript"},
     )
+    if facts.get("research_view") is not None:
+        health["research_view"] = facts["research_view"]
     from openinvest.core.decision_evidence import enforce_input_health, advice_qualified
     enforce_input_health(verdict, health)
     from openinvest.core.committee.scenarios import decision_display_memo
@@ -635,6 +644,7 @@ def save_committee_transcript(symbol: str, raw: str, *, provider: str = "claude"
             if prior.get("signature") != signature:
                 raise ValueError("context_id already submitted with different content; prepare a new request")
             if prior.get("state")=="awaiting_verification" and reasoning_review_json is None:
+                load_context(store.root, context_id, symbol)
                 return {**prior["response"],"replayed":True}
             if prior.get("state")=="awaiting_verification":
                 pass

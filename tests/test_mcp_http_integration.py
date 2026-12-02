@@ -110,7 +110,7 @@ def test_slow_status_does_not_block_second_client(http_server, monkeypatch):
 def test_http_committee_progress_arrives_before_completion(http_server, monkeypatch):
     release = threading.Event()
 
-    def slow_committee(*, symbols, max_debate_rounds, progress_callback):
+    def slow_committee(*, symbols, max_debate_rounds, progress_callback, research_bundle_ref=None):
         progress_callback({"phase": "round_1_start"})
         assert release.wait(8), "test did not release committee"
         progress_callback({"phase": "cio_done"})

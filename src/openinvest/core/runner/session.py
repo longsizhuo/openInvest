@@ -9,6 +9,7 @@ from openinvest.core.committee import (
     run_committee,
     run_macro_view,
 )
+from openinvest.core.committee.evidence import research_for_symbol
 from openinvest.core.portfolio_manager import PortfolioManager
 from openinvest.core.regime import classify_regime, format_regime_brief
 from openinvest.core.regime_probability import (
@@ -27,7 +28,7 @@ from openinvest.utils.market_metrics import METRICS_PERIOD, compute_metrics
 log = logging.getLogger(__name__)
 
 from openinvest.core.runner.event_brief import _get_event_store, _resolve_event_brief, format_event_brief, resolve_event_brief_multi
-from openinvest.core.runner.loaders import _build_default_portfolio_summary, append_event_stance_line, load_market_reference, load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief
+from openinvest.core.runner.loaders import _build_default_portfolio_summary, append_event_stance_line, load_committee_research, load_market_reference, load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief
 from openinvest.core.runner.intervention import _extract_regime_label, _save_path_snapshot, gold_defense_dca_plan, record_intervention
 
 PORTFOLIO_SUMMARY_STUB_MARKER = "portfolio_summary 完整版构建失败"  # loaders._build_default_portfolio_summary 兜底文案
@@ -84,6 +85,7 @@ def run_committee_for_symbol(
     valuation_brief_override: Optional[str] = None,
     probability_table: Optional[Dict[tuple, RegimeProbability]] = None,
     shared_input_health: Optional[Dict[str, Any]] = None,
+    _resolved_research: dict | None = None,
 ) -> Dict[str, Any]:
     """端到端跑单资产 committee
 
@@ -318,6 +320,7 @@ def run_committee_for_symbol(
         portfolio_summary=portfolio_summary,
     ))
     market_reference = load_market_reference(symbol, df, current_price)
+    research = research_for_symbol(_resolved_research, symbol)
     position_facts = None
     if not _advisory:
         from openinvest.services.ledger_evidence import account_source_status
@@ -343,8 +346,11 @@ def run_committee_for_symbol(
             "ledger_evidence":input_health['ledger_evidence'],
             "position_facts":position_facts,
             "market_reference":market_reference,
+            "research_view": research,
             "trigger_requests":bind_context_requests(pm.store.root,symbol,effective_event_brief,utc_now().isoformat()),
         }, model=get_llm_config_safe()[2] or "unknown", expected_state=prepared_state)
+        if research is not None:
+            input_health["research_view"] = research
         input_health = {**input_health, "context_id": context["context_id"],
                         "prepared_at": context["prepared_at"], "code_version": context["code_version"],
                         "config_sha256": context["config_sha256"]}
@@ -374,6 +380,7 @@ def run_committee_for_symbol(
         execution_constraint_facts=cap_facts,
         position_facts=position_facts,
         market_reference=market_reference,
+        research_view=research,
         historical_qualification=historical_qualification,
         max_debate_rounds=max_debate_rounds,
         progress_callback=progress_callback,
@@ -384,6 +391,8 @@ def run_committee_for_symbol(
         verification_memory_root=None if _advisory else pm.store.root,
     )
     result["input_health"] = input_health
+    if research is not None:
+        result["research_view"] = research
 
     # 路径分布参考随 result 返回——entry（邮件/GUI/CLI）渲染给用户，
     # 与 CIO prompt 里看到的是同一份文本（所见即所得，防口径分叉）。
@@ -460,6 +469,8 @@ def run_committee_session(
     event_brief_override: Optional[str] = None,
     event_ids: Optional[List[str]] = None,
     event_as_of: Optional[datetime] = None,
+    research_bundle_ref: dict | None = None,
+    research_as_of: datetime | None = None,
     macro_view_override: Optional[str] = None,
     portfolio_summary_override: Optional[str] = None,
     sentiment_brief_override: Optional[str] = None,
@@ -477,7 +488,9 @@ def run_committee_session(
             互斥（override 优先）
         event_as_of: issue #196 回测 as-of-D 零前视——只截断 multi_recall 路径（召回
             created_at <= D 的事件；override / event_ids 是 caller 显式指定，不截）。
-            None = 生产现行为。只管事件层，行情 / macro 等其他输入不按 D 截
+            同时限定可选研究包的最晚时点。行情 / macro 不按 D 截。
+        research_bundle_ref: 端侧缓存的公共投资范围、版本和包哈希。
+        research_as_of: 研究参数资格的截止时点，默认跟随 event_as_of 或分析时钟。
         macro_view_override: 测试桩用，跳过 run_macro_view
         portfolio_summary_override: cron daily_report 拼了含 total_assets_cny 的
             完整版，传进来让 Risk Officer 看见。其他路径不传走 service 默认精简版
@@ -511,6 +524,7 @@ def run_committee_session(
 
     # ---- Step 1: 解析 symbols（None / 空 → strategy.target_assets）----
     _advisory = is_advisory_mode()
+    research = load_committee_research(research_bundle_ref, as_of=research_as_of, event_as_of=event_as_of)
     pm = PortfolioManager()
     if not symbols:
         if _advisory:
@@ -630,6 +644,7 @@ def run_committee_session(
             sentiment_brief=sentiment_brief,  # 市场级共享，避免每资产各拉 VIX/CNN
             probability_table=prob_table,
             shared_input_health=shared_health,
+            _resolved_research=research,
             # prior_insights_override 不传 → service 内 load_prior_insights(sym)
             # 每个资产 insights 不同，session 不预加载
             # valuation_brief_override 不传 → service 内 load_valuation_brief(sym)

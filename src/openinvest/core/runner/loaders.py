@@ -6,9 +6,28 @@ import math
 from typing import Any, Dict, Optional
 
 from openinvest.core.portfolio_manager import PortfolioManager
+from openinvest.utils.advisory import require_research_account
 from openinvest.utils.exchange_fee import get_history_data
 
 log = logging.getLogger(__name__)
+
+def load_committee_research(bundle_ref, *, as_of=None, event_as_of=None):
+    """Resolve the whole public bundle once, against the local decision clock."""
+    require_research_account(bundle_ref)
+    if bundle_ref is None:
+        return None
+    from openinvest.core.decision_evidence import utc_now
+    from openinvest.core.memory_store import MemoryStore
+    from openinvest.services.research_bundle import resolve_research_view
+
+    now = utc_now()
+    cutoff = as_of or event_as_of or now
+    if cutoff.utcoffset() is None or (event_as_of is not None and event_as_of.utcoffset() is None):
+        raise ValueError("committee research requires a timezone-aware cutoff")
+    if cutoff > now or (event_as_of is not None and cutoff > event_as_of):
+        raise ValueError("research cutoff is later than the committee analysis")
+    return resolve_research_view(bundle_ref, cutoff, "advice", root=MemoryStore().data_root)
+
 
 def load_position_facts(symbol, pm, ledger_evidence, frame, current_price, *, advisory=False):
     """Use already loaded account/market inputs; never fetch or parse prose."""

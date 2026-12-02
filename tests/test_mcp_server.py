@@ -289,10 +289,15 @@ def test_run_committee_reports_progress_over_real_mcp_session(monkeypatch):
 
     from openinvest.connectors.mcp_server import mcp
 
-    def fake_session(*, symbols, max_debate_rounds, progress_callback):
+    reference = {"universe_id": "public-us", "version": "v1", "sha256": "a" * 64}
+
+    receipt = {"context_id": "original-context", "research_view": {"bundle_ref": reference, "parameters": {}}}
+
+    def fake_session(*, symbols, max_debate_rounds, progress_callback, research_bundle_ref):
+        assert research_bundle_ref == reference
         for phase in ("round_1_start", "round_1_done", "cio_start", "cio_done"):
             progress_callback({"phase": phase})
-        return {"asset_committees": {symbols[0]: {"verdict": {"verdict": "HOLD", "confidence": 0.5}}}}
+        return {"asset_committees": {symbols[0]: {"input_health": receipt, "verdict": {"verdict": "HOLD", "confidence": 0.5}}}}
 
     monkeypatch.setattr("openinvest.core.committee_runner.run_committee_session", fake_session)
     monkeypatch.setattr("openinvest.jobs.verdict_review.load_confidence_lookup", lambda: {})
@@ -305,11 +310,12 @@ def test_run_committee_reports_progress_over_real_mcp_session(monkeypatch):
     async def go():
         async with create_connected_server_and_client_session(mcp) as client:
             return await client.call_tool(
-                "run_committee", {"symbol": "AAPL", "force": True},
+                "run_committee", {"symbol": "AAPL", "force": True, "research_bundle_ref": reference},
                 progress_callback=on_progress)
 
     res = asyncio.run(go())
     assert not res.isError
+    assert {key: res.structuredContent["result"][key] for key in receipt} == receipt
     assert got == [(1, "round_1_start"), (2, "round_1_done"), (3, "cio_start"), (4, "cio_done")]
 
 

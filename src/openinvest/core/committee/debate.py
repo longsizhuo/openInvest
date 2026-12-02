@@ -73,15 +73,16 @@ class CommitteeReport:
     position_facts: Dict[str,Any] = field(default_factory=dict)
     market_reference: Dict[str,Any] = field(default_factory=dict)
     cio_model_memo: str = ""
+    research_view: dict | None = None
 
     def to_cio_brief(self) -> str:
         """组装给 CIO 看的输入 - 含 cross-challenge round 后的调整"""
-        from openinvest.core.committee.evidence import cio_source_context
+        from openinvest.core.committee.evidence import cio_source_context, research_context
         lines = [
             f"=== ASSET: {self.asset.get('display_name', self.asset.get('symbol'))} ===",
             cio_source_context(self.market_data, self.regime_brief, self.analysis_as_of,
                                macro_data=self.source_macro_data, event_brief=self.source_event_brief,
-                               historical_qualification=self.historical_qualification),
+                               historical_qualification=self.historical_qualification) + research_context(self.research_view),
             f"\n=== MACRO STRATEGIST (跨资产共享) ===\n{self.macro_view}",
         ]
         if self.position_facts:
@@ -143,6 +144,7 @@ def run_committee(
     input_health: Optional[Dict[str, Any]] = None,
     source_macro_data: str = "",
     source_event_brief: str = "",
+    research_view: dict | None = None,
     verification_memory_root=None,
     execution_constraint_facts=None,
     historical_qualification=None,
@@ -203,6 +205,7 @@ def run_committee(
         historical_qualification=historical_qualification or {},
         position_facts=position_facts or {},
         market_reference=market_reference or {},
+        research_view=research_view,
     )
     from openinvest.core.committee.agent_io import worker_output_status
     worker_calls=[];worker_outputs=[]
@@ -238,7 +241,8 @@ def run_committee(
 
     quant_history: List[str] = []   # Round 1, 2, ..., N
     risk_history: List[str] = []
-    from openinvest.core.committee.evidence import historical_reference_context
+    from openinvest.core.committee.evidence import historical_reference_context, research_context
+    research_block = research_context(research_view)
     regime_section = (
         f"# 市场 Regime (规则分类结果，不代表风险正常):\n{historical_reference_context(regime_brief,qualification=historical_qualification,kind='regime')}\n\n"
         if regime_brief else ""
@@ -261,13 +265,14 @@ def run_committee(
         f"# 市场数据 (技术指标 + 多周期):\n{market_data}\n\n"
         f"{valuation_section}"
         f"{sentiment_section}"
-        f"请按 Quant Analyst 格式输出技术信号。"
+        f"请按 Quant Analyst 格式输出技术信号。{research_block}"
     )
     from openinvest.core.committee.evidence import execution_constraints_context, risk_opening_context, risk_rebuttal_context
     constraint_context=execution_constraints_context(single_invest_cap,execution_constraint_facts)
     risk_input_r1=risk_opening_context(asset,market_data,portfolio_summary,prior_insights=prior_insights,
         regime_brief=regime_brief,sentiment_brief=sentiment_brief,historical_qualification=historical_qualification,
         single_invest_cap=single_invest_cap,execution_constraint_facts=execution_constraint_facts,position_facts=position_facts)
+    risk_input_r1 += research_block
     if market_reference:
         from openinvest.services.position_facts import market_reference_context
         risk_input_r1 += '\n\n' + market_reference_context(market_reference)
@@ -489,6 +494,7 @@ def run_committee(
         "path_reference":reentry_reference,"valuation_brief":valuation_brief,"sentiment_brief":sentiment_brief,
         "single_invest_cap":single_invest_cap,"execution_constraint_facts":execution_constraint_facts,"analysis_as_of":report.analysis_as_of,
         "historical_qualification":historical_qualification,"position_facts":position_facts,"market_reference":market_reference,
+        "research_view":research_view,
         "context_id":(input_health or {}).get("context_id")},
         analyst_sections),
         proposal={"fields":cio_parsed.get("_raw_proposal") or {},"memo":report.cio_memo,"wire":report.cio_raw_response},

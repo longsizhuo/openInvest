@@ -90,11 +90,13 @@ def make_request(*,sources:dict,proposal:dict,model:str="unknown") -> dict:
 
 def proposal_sources(facts:dict,sections:dict) -> dict:
     """Keep generated plans and analyst judgments out of user/market authority."""
-    from openinvest.core.committee.evidence import execution_constraints_context
+    from openinvest.core.committee.evidence import execution_constraints_context, research_context
     from openinvest.core.committee.scenarios import market_citation_catalog
     sources={name:{'kind':kind,'text':'not_provided'} for name,kind in (
         ('market','market_input'),('macro','macro_input'),('events','normalized_reports_not_verified_truth'))}
     sources.update(market_citation_catalog(facts))
+    if research := research_context(facts.get("research_view")):
+        sources["research"] = {"kind": "qualified_public_research_parameters", "text": research}
     for name,key,kind in [("regime","regime_brief","rule_classification_and_historical_reference"),
                           ("terminal","path_reference","terminal_statistics_not_first_touch"),
                           ("valuation","valuation_brief","valuation_input"),("sentiment","sentiment_brief","sentiment_input")]:

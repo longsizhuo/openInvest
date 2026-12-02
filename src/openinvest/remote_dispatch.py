@@ -29,7 +29,7 @@ from openinvest.utils.symbols import safe_symbol
 
 # 纯本地命令：远端模式下照常本地跑。live_prices / correlate 不碰 memory/；
 # maintenance 是 operator 清理本机数据目录（不实例化 MemoryStore，目录不存在就报 0、不创建）
-LOCAL_WHITELIST = {"live_prices", "correlate", "maintenance"}
+LOCAL_WHITELIST = {"live_prices", "correlate", "maintenance", "research_bundle"}
 
 # 远端禁用命令 → (error, hint)
 DISABLED = {
@@ -370,19 +370,25 @@ def _h_run_committee(args: argparse.Namespace) -> None:
             timeout=15, ok_404=True,
         )
         if r.status_code == 200:
-            from openinvest.capabilities.committee.i18n import bilingual
-            _print_json({
-                "status": "cached",
-                "reason": bilingual(
-                    "今天已经跑过这个资产了；用 --force 重跑",
-                    "This asset already ran today; pass --force to rerun.",
-                ),
-                "transcript_path": f"(hub) memory/.committee/{today}/{safe_sym}.md",
-                "transcript_md": r.json().get("content", ""),
-                # 与 fresh 路径 / 本地 CLI 同款；旧 hub 没这个字段 → None
-                "confidence_lookup": r.json().get("confidence_lookup"),
-            })
-            return
+            from openinvest.core.decision_ledger import parse_input_health
+
+            body = r.json()
+            text = body.get("content", "")
+            health = parse_input_health(text)
+            if "## Input Health" not in text or (health and health.get("research_view") is None):
+                from openinvest.capabilities.committee.i18n import bilingual
+                _print_json({
+                    "status": "cached",
+                    "reason": bilingual(
+                        "今天已经跑过这个资产了；用 --force 重跑",
+                        "This asset already ran today; pass --force to rerun.",
+                    ),
+                    "transcript_path": f"(hub) memory/.committee/{today}/{safe_sym}.md",
+                    "transcript_md": text,
+                    # 与 fresh 路径 / 本地 CLI 同款；旧 hub 没这个字段 → None
+                    "confidence_lookup": body.get("confidence_lookup"),
+                })
+                return
 
     # 触发
     r = _request("POST", "/api/committee/run", json_body={
@@ -504,6 +510,9 @@ def maybe_dispatch_remote(args: argparse.Namespace) -> bool:
     cmd = getattr(args, "cmd", None) or ""
     if cmd in LOCAL_WHITELIST:
         return False
+    if getattr(args, "research_bundle_ref", None) is not None:
+        _die({"status": "error", "error": "旧版 REST 转发不支持本地研究包引用",
+              "hint": "在缓存研究包的实例运行 CLI，或将该实例的研究包引用传给其 MCP 委员会工具。"})
     if cmd in DISABLED:
         err, hint = DISABLED[cmd]
         _die({"status": "error", "error": err, "hint": hint})

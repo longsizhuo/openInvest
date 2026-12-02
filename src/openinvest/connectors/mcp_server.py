@@ -36,7 +36,7 @@ from pydantic import Field
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
-from openinvest.utils.advisory import is_advisory_mode
+from openinvest.utils.advisory import is_advisory_mode, require_research_account
 from openinvest.utils.symbols import safe_symbol
 
 # client（Claude Code 等）靠这些 hint 决定要不要弹确认：
@@ -51,6 +51,9 @@ _IDEM_FIELD = Field(description=(
     "calls return {\"status\": \"duplicate\"} without touching cash or holdings. Only the key "
     "is compared, not the arguments — a different order (other symbol/units/price/amount) "
     "needs a new key, or it is silently treated as the retry."))
+_ResearchRef = Annotated[dict[str, str] | None, Field(
+    description="Optional cached reference from research_bundle get with universe_id, version and sha256."
+)]
 
 mcp = FastMCP(
     "openinvest",
@@ -1306,6 +1309,7 @@ def prepare_committee(
     symbol: Annotated[str, Field(description="A symbol already in strategy target_assets, e.g. 'GC=F', 'NDQ.AX'.")],
     provider: Annotated[str, Field(description="Actual reasoning host, needed to scope learned evidence.")] = "agent",
     model: Annotated[str, Field(description="Actual model or fixed role-model composition; unknown disables model-specific prior insights.")] = "",
+    research_bundle_ref: _ResearchRef = None,
 ) -> Dict[str, Any]:
     """Step 1 of the agent-run committee (Coordinator path): get everything YOU
     need to play the 4 roles yourself — no backend LLM key involved.
@@ -1324,7 +1328,8 @@ def prepare_committee(
     _check_advisory()
     from mcp.server.fastmcp.exceptions import ToolError
     from openinvest.core.committee_runner import prepare_committee_brief
-    out = prepare_committee_brief(symbol, provider=provider, model=model) if model else prepare_committee_brief(symbol)
+    out = prepare_committee_brief(symbol, provider=provider if model else "agent", model=model,
+                                  research_bundle_ref=research_bundle_ref)
     if out.get("status") == "error":
         raise ToolError(f"{out.get('error')} {out.get('hint', '')}".strip())
     return json.loads(json.dumps(out, ensure_ascii=False, default=str))
@@ -1395,6 +1400,7 @@ async def run_committee(
     force: Annotated[bool, Field(description="Re-run even if a verdict already exists for today.")] = False,
     max_rounds: Annotated[int, Field(description="Cross-challenge debate rounds.", ge=1)] = 1,
     ctx: Optional[Context] = None,
+    research_bundle_ref: _ResearchRef = None,
 ) -> Dict[str, Any]:
     """Run the 4-role LLM investment committee on a symbol (Direct path):
     Macro Strategist, Quant Analyst, and Risk Officer debate from isolated
@@ -1431,29 +1437,40 @@ async def run_committee(
     """
     import json
     from mcp.server.fastmcp.exceptions import ToolError
-    from openinvest.core.decision_ledger import is_unclear, llm_failure_reason, parse_committee_file
+    from openinvest.core.decision_ledger import (
+        is_unclear, llm_failure_reason, parse_committee_file, parse_committee_text, research_receipt,
+    )
     from openinvest.core.memory_store import MemoryStore
     from openinvest.jobs.review_calc import confidence_display
     from openinvest.jobs.verdict_review import load_confidence_lookup
     from datetime import datetime
 
+    try:
+        require_research_account(research_bundle_ref)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
     if not force:
         today = datetime.now().strftime("%Y-%m-%d")
         safe = safe_symbol(symbol)
         cached = MemoryStore().root / ".committee" / today / f"{safe}.md"
-        parsed = parse_committee_file(cached)
+        cached_text = cached.read_text(encoding="utf-8") if cached.exists() else None
+        parsed = parse_committee_text(cached_text) if cached_text is not None else None
         # CIO 没出裁决（UNCLEAR）的记录不当缓存，直接重跑；部分角色失败的照常命中但带 degraded
         # （单个角色持续失败时不至于每次调用都重跑整轮委员会）
         from openinvest.core.decision_evidence import current_decision
         from openinvest.utils.llm import get_llm_config_safe
-        if parsed and not is_unclear(parsed) and current_decision(MemoryStore().root, parsed.get("input_health", {}), symbol,
-                                                                  verdict=parsed, expected_model=get_llm_config_safe()[2], transcript=cached.read_text(encoding="utf-8")):
+        if parsed and not is_unclear(parsed) and current_decision(
+            MemoryStore().root, parsed.get("input_health", {}), symbol, verdict=parsed,
+            expected_model=get_llm_config_safe()[2], transcript=cached_text,
+            expected_research_bundle_ref=research_bundle_ref,
+        ):
             return {"cached": True, "decision_id": f"{today}/{symbol}",
                     **{k: parsed[k] for k in ("verdict", "confidence", "alloc_cny", "alloc_currency")},
                     "confidence_lookup": confidence_display(parsed, load_confidence_lookup(),
                                                             with_raw=False),
                     # 与 CLI 同款：缓存命中也带 memo 与 Input Health，agent 不必再 explain_decision
                     "cio_memo": parsed["cio_memo"], "input_health": parsed["input_health"],
+                    **research_receipt(parsed["input_health"]),
                     **({"degraded": llm_failure_reason(parsed)} if llm_failure_reason(parsed) else {})}
 
     from openinvest.core.committee_runner import run_committee_session
@@ -1491,7 +1508,8 @@ async def run_committee(
     # 隐式串行，去掉它会暴露并发写，同 #233-3）；要并行再换成按 symbol 分锁
     async with _COMMITTEE_LOCK:
         out = await anyio.to_thread.run_sync(lambda: run_committee_session(
-            symbols=[symbol], max_debate_rounds=max_rounds, progress_callback=_on_phase))
+            symbols=[symbol], max_debate_rounds=max_rounds, progress_callback=_on_phase,
+            research_bundle_ref=research_bundle_ref))
     res = (out.get("asset_committees") or {}).get(symbol) or {}
     v = res.get("verdict") if isinstance(res, dict) else None
     today = datetime.now().strftime("%Y-%m-%d")
@@ -1505,6 +1523,7 @@ async def run_committee(
     return {
         "cached": False,
         "decision_id": f"{today}/{symbol}",
+        **research_receipt(res.get("input_health", {})),
         "verdict": json.loads(json.dumps(v if v is not None else res, default=str)),
         "confidence_lookup": (confidence_display(v, load_confidence_lookup(), with_raw=False)
                               if isinstance(v, dict) else None),

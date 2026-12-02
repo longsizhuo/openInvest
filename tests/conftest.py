@@ -141,3 +141,60 @@ def _no_digest_calendar_network(monkeypatch):
     测试默认当取不到（→ "无数据源"），任何经 daily_report.run 的测试都不会真发请求；
     要测日历的测试显式给 build_holdings_digest 传 calendar_fn。"""
     monkeypatch.setattr("openinvest.services.holdings_digest._yf_calendar", lambda symbol: {})
+
+
+@pytest.fixture
+def research_publication(tmp_path):
+    """Publish a signed synthetic universe to a static origin and download through the public API."""
+    import json
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from openinvest.core.evidence_eligibility import digest
+    from openinvest.services.research_bundle import get_research_bundle
+
+    key = Ed25519PrivateKey.generate()
+    origin = tmp_path / 'public-origin'
+
+    def publish(root, *, version='v1', fields=None, approved=('annualized_volatility', 'target_weight'), **changes):
+        payload = {
+            'schema_version': 1, 'universe_id': 'public-us', 'version': version, 'author': 'research-publisher',
+            'feature_version': 'f1', 'universe_version': 'u1', 'currency': 'USD', 'price_basis': 'adjusted_close',
+            'training_cutoff': '2025-01-01T00:00:00Z', 'data_available_at': '2025-01-02T00:00:00Z',
+            'first_available_at': '2025-01-03T00:00:00Z', 'effective_at': '2025-01-04T00:00:00Z',
+            'expires_at': '2035-01-04T00:00:00Z', 'rollback_version': None,
+            'protocol_sha256': digest('test-protocol'), 'parent_hashes': {'test:dataset': digest('test-dataset')},
+            'fields': fields if fields is not None else {
+                'annualized_volatility': {'kind': 'descriptive_risk', 'unit': 'fraction_per_sqrt_year',
+                                          'values': {'AAA': 0.3, 'BBB': 0.2}},
+                'target_weight': {'kind': 'predictive', 'unit': 'fraction', 'values': {'AAA': 0.6, 'BBB': 0.3}},
+                'factor_score': {'kind': 'predictive', 'unit': 'normalized_score', 'values': {'AAA': 0.77}},
+            }, **changes,
+        }
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+        released = origin / payload['universe_id'] / f'{version}.json'
+        released.parent.mkdir(parents=True, exist_ok=True)
+        released.write_text(json.dumps({'payload': payload, 'signature': key.sign(raw).hex()}))
+        config = root / 'integrity/research_authority.json'
+        config.parent.mkdir(parents=True, exist_ok=True)
+        authority = json.loads(config.read_text()) if config.exists() else {
+            'origin': str(origin), 'public_key': key.public_key().public_bytes_raw().hex(),
+            'universes': {'public-us': 'u1'}, 'feature_version': 'f1', 'revoked_sha256': [], 'approvals': {},
+        }
+        reviewers = {'engineering': 'engineer', 'data': 'data-reviewer', 'statistics': 'statistician'}
+        authority['approvals'][digest(payload)] = {
+            name: {'reviewed_at': payload['first_available_at'], 'reviewers': dict(reviewers)} for name in approved
+        }
+        config.write_text(json.dumps(authority))
+        registry = config.with_name('eligibility.json')
+        records = json.loads(registry.read_text()) if registry.exists() else {'schema': 1, 'artifacts': {}}
+        for name, content_hash in {f'research_protocol:{payload["protocol_sha256"]}': payload['protocol_sha256'],
+                                   **payload['parent_hashes']}.items():
+            records['artifacts'][name] = {
+                'sha256': content_hash, 'origin': 'verified_point_in_time', 'source_validity': 'valid',
+                'allowed_uses': ['advice', 'evaluate'], 'review_id': 'test-source-review',
+                'reviewed_at': payload['first_available_at'], 'parents': [],
+            }
+        registry.write_text(json.dumps(records))
+        config.with_name('exclusions.jsonl').touch()
+        return get_research_bundle(payload['universe_id'], payload['first_available_at'], version, root=root)
+
+    return publish

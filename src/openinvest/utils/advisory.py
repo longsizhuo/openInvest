@@ -12,3 +12,9 @@ import os
 
 def is_advisory_mode() -> bool:
     return os.environ.get("INVEST_ADVISORY_MODE", "").strip().lower() in ("1", "true")
+
+
+def require_research_account(bundle_ref) -> None:
+    """An explicit research binding needs the owner's local committee context."""
+    if bundle_ref is not None and is_advisory_mode():
+        raise ValueError("committee research requires a local account context")
