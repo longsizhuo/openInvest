@@ -102,13 +102,16 @@ def main() -> None:
     # _print_json 用 sys.__stdout__ 写真正的 JSON。
     sys.stdout = sys.stderr
 
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
 
     # 远端模式（hub-and-spoke）：INVEST_API_BASE 设置时子命令转发给远端 hub。
     # 必须在 args.func（任何 MemoryStore()/PortfolioManager() 实例化）之前分发——
     # MemoryStore.__init__ 会 mkdir memory/，客户端机器不应产生这个目录。
     import os
     if os.getenv("INVEST_API_BASE", "").strip():
+        if args.cmd == "prepare_committee" and args.jawz_as_of is not None:
+            parser.error("--jawz-as-of requires local prepare_committee; the remote hub API does not accept it")
         from openinvest.remote_dispatch import maybe_dispatch_remote
         if maybe_dispatch_remote(args):
             return
@@ -242,6 +245,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--provider", default="agent")
     p.add_argument("--model", default="")
     p.add_argument("--research-bundle-ref", type=Path, help="本机 research_bundle get 输出的 JSON 引用文件")
+    p.add_argument("--jawz-as-of", metavar="YYYY-MM-DD",
+                   help="本地准备委员会时附上指定日期的 Jawz 宏观状态。委员会行情仍取当前原生数据源")
     p.set_defaults(func=cmd_prepare_committee)
 
     p = sub.add_parser("save_committee")

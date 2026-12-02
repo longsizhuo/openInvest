@@ -178,10 +178,14 @@ def cmd_prepare_committee(args: argparse.Namespace) -> None:
     from openinvest.core.committee_runner import prepare_committee_brief
     path = getattr(args, "research_bundle_ref", None)
     model = getattr(args, "model", "")
-    _print_json(prepare_committee_brief(
-        args.symbol, provider=getattr(args, "provider", "agent") if model else "agent", model=model,
-        research_bundle_ref=_read_json_object(path) if path else None,
-    ))
+    options: dict[str, Any] = {
+        "provider": getattr(args, "provider", "agent") if model else "agent",
+        "model": model,
+        "research_bundle_ref": _read_json_object(path) if path else None,
+    }
+    if getattr(args, "jawz_as_of", None) is not None:
+        options["jawz_as_of"] = args.jawz_as_of
+    _print_json(prepare_committee_brief(args.symbol, **options))
 
 
 # ---------- run_committee (Direct path — 给非 Claude agent 用) ----------
