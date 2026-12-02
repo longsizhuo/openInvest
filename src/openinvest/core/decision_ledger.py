@@ -62,6 +62,25 @@ def is_unclear(parsed: Optional[Dict[str, Any]]) -> bool:
                              or bool((parsed.get("input_health") or {}).get("cio_unclear")))
 
 
+def parse_input_health(text: str) -> dict:
+    """Read the deterministic metadata section, including transcripts without a verdict."""
+    match = re.search(r"## Input Health.*?```json\n(.*?)\n```", text, re.DOTALL)
+    if not match:
+        return {}
+    try:
+        health = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return {}
+    return health if isinstance(health, dict) else {}
+
+
+def research_receipt(health: dict) -> dict:
+    """The single-asset view displayed in the decision and its bound context."""
+    if health.get("research_view") is None:
+        return {}
+    return {"context_id": health["context_id"], "research_view": health["research_view"]}
+
+
 def parse_committee_text(text: str) -> Optional[Dict[str, Any]]:
     """parse_committee_file 的文本版——远端模式拿到的是 hub 回传的 md 正文。"""
     verdict_m = re.search(r"\*\*Verdict\*\*:\s*(\w+)\s*\(confidence\s+([\d.]+)\)", text)
@@ -102,7 +121,7 @@ def parse_committee_text(text: str) -> Optional[Dict[str, Any]]:
         "symbol": sym_m.group(1) if sym_m else None,
         "alloc_cny": alloc,
         "alloc_currency": alloc_m.group(1) if alloc_m else None,
-        "input_health": health,
+        "input_health": parse_input_health(text),
         "provider": prov_m.group(1).lower() if prov_m else None,
         "run_at": run_m.group(1) if run_m else None,
         "cio_memo": memo_m.group(1).strip() if memo_m else None,

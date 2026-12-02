@@ -246,6 +246,8 @@ Claude API 抖？Direct 路径不受影响，自动化照跑。
 
 ## 下一步
 
+→ [公共研究包](research-bundles.md) — 两条入口如何使用同一份经本地审核的研究参数，以及如何预览账户可行方案。
+
 → [adr/001-dual-execution-paths.md](adr/001-dual-execution-paths.md) — 为什么这个决定不是 tech debt
 
 → [adr/002-no-claude-agent-sdk.md](adr/002-no-claude-agent-sdk.md) — 不升级 Claude Agent SDK 的具体原因

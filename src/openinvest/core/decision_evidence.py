@@ -321,8 +321,12 @@ def _eligibility_version(owner: Path) -> dict:
             for name in ("eligibility.json", "exclusions.jsonl")}
 
 
+_ANY_RESEARCH_BUNDLE = object()
+
+
 def load_context(memory_root: Path, context_id: str, symbol: str, *,
-                 now: datetime | None = None, max_age: timedelta = timedelta(hours=6)) -> dict:
+                 now: datetime | None = None, max_age: timedelta = timedelta(hours=6),
+                 expected_research_bundle_ref=_ANY_RESEARCH_BUNDLE) -> dict:
     if not re.fullmatch(r"[a-f0-9]{32}", context_id or ""):
         raise ValueError("missing or invalid context_id; prepare the committee first")
     path = Path(memory_root) / ".evidence/contexts" / f"{context_id}.json"
@@ -330,7 +334,8 @@ def load_context(memory_root: Path, context_id: str, symbol: str, *,
     payload = record["payload"]
     if record.get("sha256") != digest(payload):
         raise ValueError("context integrity check failed")
-    age = (now or utc_now()) - datetime.fromisoformat(payload["prepared_at"])
+    now = now or utc_now()
+    age = now - datetime.fromisoformat(payload["prepared_at"])
     if (payload["context_id"] != context_id or payload["symbol"] != symbol
             or age < timedelta(0) or age > max_age):
         raise ValueError("context expired or belongs to another request")
@@ -339,6 +344,27 @@ def load_context(memory_root: Path, context_id: str, symbol: str, *,
     if payload["code_version"] != code_version():
         raise ValueError("decision code changed after prepare; prepare again")
     owner = memory_root.parent if memory_root.name == "memory" else memory_root
+    research = payload["inputs"].get("research_view")
+    expected_ref_supplied = expected_research_bundle_ref is not _ANY_RESEARCH_BUNDLE
+    if expected_ref_supplied and expected_research_bundle_ref != (research or {}).get("bundle_ref"):
+        raise ValueError("research bundle does not match the requested context")
+    if research is not None and (research["parameters"] or expected_ref_supplied):
+        from openinvest.core.committee.evidence import research_for_symbol
+        from openinvest.services.research_bundle import resolve_research_view
+        # Latest authority must still qualify the original point in time and the
+        # submission. A corrected review date cannot retroactively justify a prompt.
+        cutoffs = [now]
+        prepared_as_of = datetime.fromisoformat(research["as_of"])
+        if research["parameters"] and prepared_as_of != now:
+            cutoffs.insert(0, prepared_as_of)
+        for cutoff in cutoffs:
+            current = research_for_symbol(resolve_research_view(research["bundle_ref"], cutoff, "advice", root=owner), symbol)
+            if any(current["parameters"].get(key) != field for key, field in research["parameters"].items()):
+                raise ValueError("research parameters expired or lost eligibility after prepare")
+        # A fresh request also needs any newly qualified fields.
+        if expected_ref_supplied and any(current.get(key) != research.get(key)
+                                         for key in ("parameters", "status", "reason")):
+            raise ValueError("research view changed since the cached decision")
     if 'context_authority' in payload:
         from openinvest.core.evidence_eligibility import context_authority_snapshot
         if payload['context_authority'] != context_authority_snapshot(owner):
@@ -386,7 +412,7 @@ def record_decision(memory_root: Path, symbol: str, raw: dict, final: dict,
 
 def current_decision(memory_root: Path, health: dict, symbol: str, *, verdict: dict | None = None,
                      expected_model: str | None = None, transcript: str | None = None,
-                     allow_pending_requests: bool = False) -> bool:
+                     allow_pending_requests: bool = False, expected_research_bundle_ref=_ANY_RESEARCH_BUNDLE) -> bool:
     """A historical record is readable, but only bound current inputs qualify as a cache."""
     try:
         decision_id = health.get("decision_id", "")
@@ -415,7 +441,8 @@ def current_decision(memory_root: Path, health: dict, symbol: str, *, verdict: d
             from openinvest.core.decision_ledger import parse_committee_text
             if verdict["cio_memo"] != parse_committee_text(canonical_text).get("cio_memo"):
                 return False
-        context = load_context(memory_root, payload["context_id"], symbol)
+        context = load_context(memory_root, payload["context_id"], symbol,
+                               expected_research_bundle_ref=expected_research_bundle_ref)
         if not allow_pending_requests:
             from openinvest.services.agent_queue import pending_committee_items
             covered={r["request_id"] for r in context["inputs"].get("trigger_requests",[])}

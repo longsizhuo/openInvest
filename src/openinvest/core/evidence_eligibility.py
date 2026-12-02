@@ -11,8 +11,9 @@ import json
 from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Collection, Iterable, Mapping
 
 USES = frozenset({"advice", "learn", "evaluate", "publish"})
 _MODEL_SCOPE = ContextVar("evidence_model_scope", default=None)
@@ -136,13 +137,24 @@ class Eligibility:
     def allows(self, artifact_id: str, payload: Any, use: str) -> bool:
         if use == "audit":
             return True
+        try:
+            expected_hash = digest(payload)
+        except (ValueError, TypeError, RecursionError):
+            return False
+        return self.allows_digests([(artifact_id, expected_hash)], use)
+
+    def allows_digests(self, references: Iterable[tuple[str, str]], use: str, *, as_of: datetime | None = None,
+                       excluded_hashes: Collection[str] = ()) -> bool:
+        """Qualify content references and ancestors against the same current registry and exclusions."""
+        if use == "audit":
+            return True
         if use not in USES:
             return False
         try:
             artifacts, revoked = self._state()
 
-            def check(key: str, expected_hash: str | None, visiting: set[str]) -> bool:
-                if key in revoked or key in visiting:
+            def check(key: str, expected_hash: str, visiting: set[str]) -> bool:
+                if key in revoked or expected_hash in revoked or key in visiting or expected_hash in excluded_hashes:
                     return False
                 record = artifacts.get(key)
                 if not isinstance(record, dict):
@@ -162,7 +174,9 @@ class Eligibility:
                     return False
                 if record.get("hosted") and (self.consent_checker is None or not self.consent_checker(record)):
                     return False
-                if expected_hash is not None and record["sha256"] != expected_hash:
+                if as_of is not None and datetime.fromisoformat(record["reviewed_at"]) > as_of:
+                    return False
+                if record["sha256"] != expected_hash:
                     return False
                 if use == "advice" and (key.startswith("insight:") or key == "derived:confidence_lookup" or record.get("scope")):
                     current_scope=runtime_scope()
@@ -184,7 +198,7 @@ class Eligibility:
                 return all(isinstance(parent, str) and check(parent, hashes.get(parent), visiting | {key})
                            for parent in parents)
 
-            return check(artifact_id, digest(payload), set())
+            return all(check(key, expected_hash, set()) for key, expected_hash in references)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             return False
 

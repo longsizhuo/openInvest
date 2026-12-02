@@ -134,7 +134,8 @@ def test_persist_roundtrip_cio_memo_verbatim(mem_root):
     assert got["verdict"] == "ACCUMULATE" and got["input_health"]["schema"] == 1   # 别的块没被吞
 
 
-def test_coordinator_roundtrip_cio_memo_verbatim(mem_root):
+@pytest.mark.parametrize("with_research", [False, True])
+def test_coordinator_roundtrip_cio_memo_verbatim(mem_root, research_publication, with_research):
     """同上，走 Coordinator 落盘（save_committee_transcript 的 `### CIO` 版式，后面还有 QUANT / RISK 小节）。"""
     from pathlib import Path
 
@@ -143,11 +144,22 @@ def test_coordinator_roundtrip_cio_memo_verbatim(mem_root):
            "=== RISK_R1 ===\nSIGNAL: concerned\nSTRENGTH: 5\nMARKET_RISK: elevated\nLIQUIDITY: available\n\n"
            f"=== CIO ===\n{_MEMO}\n\n"
            "=== QUANT ===\nSIGNAL: bullish\n\n=== RISK ===\nSIGNAL: concerned\n")
-    saved = save_committee_transcript("TESTSYM", raw, provider="hermes", context_id=context_id("TESTSYM"))["saved"]
+    facts = {}
+    if with_research:
+        from openinvest.core.committee.evidence import research_for_symbol
+        from openinvest.core.decision_evidence import utc_now
+        from openinvest.services.research_bundle import resolve_research_view
+
+        ref = research_publication(mem_root.parent, expires_at="2025-05-01T00:00:00Z")
+        facts["research_view"] = research_for_symbol(resolve_research_view(ref, utc_now(), "advice", root=mem_root.parent), "TESTSYM")
+    ident = context_id("TESTSYM", **facts)
+    saved = save_committee_transcript("TESTSYM", raw, provider="hermes", context_id=ident)["saved"]
     text = Path(saved).read_text(encoding="utf-8")
     assert "### QUANT\n" in text and "### RISK\n" in text      # CIO 后面确有别的小节
     got = parse_committee_text(text)
     assert got["cio_memo"] == _MEMO
+    assert got["input_health"]["context_id"] == ident
+    assert got["input_health"].get("research_view") == facts.get("research_view")
     assert "SIGNAL: bullish" not in got["cio_memo"]              # 没吞后面的小节
 
 

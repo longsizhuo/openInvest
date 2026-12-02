@@ -220,10 +220,28 @@ def build_parser() -> argparse.ArgumentParser:
                    help="可选：调 DeepSeek 给一句话中文总结（需要 DEEPSEEK_API_KEY）")
     p.set_defaults(func=cmd_correlate)
 
+    p = sub.add_parser("research_bundle", help="获取公共研究整包，在本地验签、查看或预览账户方案")
+    bundle = p.add_subparsers(dest="operation", required=True)
+    fetch = bundle.add_parser("get", help="下载指定投资范围和版本的整包，输出不可变引用")
+    fetch.add_argument("universe_id")
+    fetch.add_argument("version")
+    resolve = bundle.add_parser("resolve", help="按用途解析已缓存的签名包")
+    resolve.add_argument("bundle_ref", type=Path, help="get 输出的 JSON 引用文件")
+    resolve.add_argument("--use", choices=["audit", "evaluate", "advice"], required=True)
+    preview = bundle.add_parser("preview", help="使用 advice 视图、本地账户快照和用户约束生成只读方案")
+    preview.add_argument("bundle_ref", type=Path)
+    preview.add_argument("account_snapshot", type=Path)
+    preview.add_argument("user_policy", type=Path)
+    for operation in (fetch, resolve, preview):
+        operation.add_argument("--as-of", required=True, type=datetime.fromisoformat,
+                               help="含时区的 ISO 8601 研究时点")
+        operation.set_defaults(func=cmd_research_bundle)
+
     p = sub.add_parser("prepare_committee")
     p.add_argument("symbol")
     p.add_argument("--provider", default="agent")
     p.add_argument("--model", default="")
+    p.add_argument("--research-bundle-ref", type=Path, help="本机 research_bundle get 输出的 JSON 引用文件")
     p.set_defaults(func=cmd_prepare_committee)
 
     p = sub.add_parser("save_committee")
@@ -248,6 +266,7 @@ def build_parser() -> argparse.ArgumentParser:
              "不依赖 Claude Code 的 Agent 工具）。需要 DEEPSEEK_API_KEY。",
     )
     p.add_argument("symbol")
+    p.add_argument("--research-bundle-ref", type=Path, help="本机 research_bundle get 输出的 JSON 引用文件")
     p.add_argument(
         "--force", action="store_true",
         help="即使今天已经跑过也重新跑（默认会读 cache 不重复消耗 token）",
