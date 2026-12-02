@@ -1,0 +1,3 @@
+[submodule "docs/openInvest-docs"]
+	path = docs/openInvest-docs
+	url = https://github.com/longsizhuo/openInvest-docs.git
