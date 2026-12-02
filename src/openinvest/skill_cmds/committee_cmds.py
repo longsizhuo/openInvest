@@ -149,10 +149,12 @@ def cmd_prepare_committee(args: argparse.Namespace) -> None:
     POST /api/committee/prepare 共享，coordinator 路径的 prep 不再由 entry 手搓）
     """
     from openinvest.core.committee_runner import prepare_committee_brief
+    options = {}
     if getattr(args, "model", ""):
-        _print_json(prepare_committee_brief(args.symbol, provider=getattr(args, "provider", "agent"), model=args.model))
-    else:
-        _print_json(prepare_committee_brief(args.symbol))
+        options.update(provider=getattr(args, "provider", "agent"), model=args.model)
+    if getattr(args, "jawz_as_of", None) is not None:
+        options["jawz_as_of"] = args.jawz_as_of
+    _print_json(prepare_committee_brief(args.symbol, **options))
 
 
 # ---------- run_committee (Direct path — 给非 Claude agent 用) ----------
