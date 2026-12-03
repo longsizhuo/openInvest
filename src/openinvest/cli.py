@@ -223,8 +223,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="可选：调 DeepSeek 给一句话中文总结（需要 DEEPSEEK_API_KEY）")
     p.set_defaults(func=cmd_correlate)
 
-    p = sub.add_parser("research_bundle", help="获取公共研究整包，在本地验签、查看或预览账户方案")
+    p = sub.add_parser("research_bundle", help="发布公共研究整包，或获取已签名的版本并预览账户方案")
     bundle = p.add_subparsers(dest="operation", required=True)
+    publish = bundle.add_parser("publish", help="从本地带可得时间的收盘行情归档构建并签名，写入静态发布目录")
+    publish.add_argument("archive", type=Path, help="公共资产池与逐条收盘行情的 JSON 归档")
+    publish.add_argument("--version", required=True, help="资产池内唯一的不可变发布版本")
+    publish.add_argument("--author", required=True, help="研究包作者标识")
+    publish.add_argument("--expires-at", required=True, help="含时区的 ISO 8601 失效时刻")
+    publish.add_argument("--signing-key", type=Path, required=True, help="本地未加密的 Ed25519 PKCS#8 PEM 私钥文件")
+    publish.add_argument("--output-dir", type=Path, required=True, help="静态发布目录，写入 <资产池>/<版本>.json")
     fetch = bundle.add_parser("get", help="下载指定投资范围和版本的整包，输出不可变引用")
     fetch.add_argument("universe_id")
     fetch.add_argument("version")
@@ -235,7 +242,7 @@ def build_parser() -> argparse.ArgumentParser:
     preview.add_argument("bundle_ref", type=Path)
     preview.add_argument("account_snapshot", type=Path)
     preview.add_argument("user_policy", type=Path)
-    for operation in (fetch, resolve, preview):
+    for operation in (publish, fetch, resolve, preview):
         operation.add_argument("--as-of", required=True, type=datetime.fromisoformat,
                                help="含时区的 ISO 8601 研究时点")
         operation.set_defaults(func=cmd_research_bundle)

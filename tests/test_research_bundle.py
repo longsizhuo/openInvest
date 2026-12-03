@@ -163,7 +163,8 @@ def test_revocations_apply_even_to_rollbacks(tmp_path, research_publication, rev
 
 
 @pytest.mark.parametrize('change', [
-    {'schema_version': 2}, {'schema_version': True}, {'schema_version': 1.0}, {'effective_at': '2020-01-01T00:00:00Z'},
+    {'schema_version': 2}, {'schema_version': 2, 'input_as_of': '2025-01-01T12:00:00Z'},
+    {'input_as_of': '2025-01-02T12:00:00Z'}, {'schema_version': True}, {'schema_version': 1.0}, {'effective_at': '2020-01-01T00:00:00Z'},
     {'training_cutoff': '2025-01-05T00:00:00Z'},
     {'data_available_at': '2029-01-01T00:00:00Z'},
     {'fields': {'target_weight': {'kind': 'descriptive_risk', 'unit': 'fraction', 'values': {'AAA': 0.3}}}},
@@ -218,3 +219,24 @@ def test_signed_grant_cannot_override_current_evidence_lineage(tmp_path, researc
     if change == 'permission_lost':
         assert resolve_research_view(ref, AS_OF, 'evaluate', root=tmp_path)['status'] == 'available'
     assert resolve_research_view(ref, AS_OF, 'audit', root=tmp_path)['shadow']
+
+
+@pytest.mark.parametrize(('path', 'bad_value'), [
+    ('kind', 'descriptive_risk'), ('unit', 'percent'), ('values.AAA.regime', 'unknown'),
+    ('values.AAA.windows', {}), ('values.AAA.windows.61d', {}),
+    ('values.AAA.windows.5d.p10', 0.02), ('values.AAA.windows.20d.p10', -1.01),
+    ('values.AAA.windows.20d.n', 0), ('values.AAA.windows.60d.n', 1.5), ('values.AAA', 0.5),
+])
+def test_malformed_signed_conditional_distributions_are_rejected(tmp_path, research_publication, path, bad_value):
+    windows = {h: {'n': 12, 'p10': -0.02, 'p50': 0.01, 'p90': 0.03} for h in ('5d', '20d', '60d')}
+    field = {'kind': 'predictive', 'unit': 'simple_return_fraction',
+             'values': {'AAA': {'regime': 'range_bound', 'windows': windows}}}
+    target = field
+    *parents, key = path.split('.')
+    for parent in parents:
+        target = target[parent]
+    target[key] = bad_value
+    with pytest.raises(ValueError):
+        research_publication(tmp_path, schema_version=2, input_as_of='2025-01-02T00:00:00Z',
+                             fields={'return_distribution': field})
+    assert not (tmp_path / 'research_bundles/public-us/v1.json').exists()

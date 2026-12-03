@@ -112,3 +112,32 @@ def bind_cached_transcript(memory_root, symbol, text, *, research_view=None):
     (directory/f"{evidence['decision_id']}.md").write_text(bound)
     _write_once(directory/f"{evidence['decision_id']}.json",{"text":bound})
     return bound
+
+
+def review_synthetic_release(root, origin, public_key, payload, approved, *, feature_version):
+    """Pin the fixture's local authority and model independently reviewed public inputs."""
+    import json
+    from openinvest.core.evidence_eligibility import digest
+
+    config = root / 'integrity/research_authority.json'
+    config.parent.mkdir(parents=True, exist_ok=True)
+    authority = json.loads(config.read_text()) if config.exists() else {
+        'origin': str(origin), 'public_key': public_key,
+        'universes': {'public-us': 'u1'}, 'feature_version': feature_version, 'revoked_sha256': [], 'approvals': {},
+    }
+    reviewers = {'engineering': 'engineer', 'data': 'data-reviewer', 'statistics': 'statistician'}
+    authority['approvals'][digest(payload)] = {
+        name: {'reviewed_at': payload['first_available_at'], 'reviewers': dict(reviewers)} for name in approved
+    }
+    config.write_text(json.dumps(authority))
+    registry = config.with_name('eligibility.json')
+    records = json.loads(registry.read_text()) if registry.exists() else {'schema': 1, 'artifacts': {}}
+    for name, content_hash in {f'research_protocol:{payload["protocol_sha256"]}': payload['protocol_sha256'],
+                               **payload['parent_hashes']}.items():
+        records['artifacts'][name] = {
+            'sha256': content_hash, 'origin': 'verified_point_in_time', 'source_validity': 'valid',
+            'allowed_uses': ['advice', 'evaluate'], 'review_id': 'test-source-review',
+            'reviewed_at': payload['first_available_at'], 'parents': [],
+        }
+    registry.write_text(json.dumps(records))
+    config.with_name('exclusions.jsonl').touch()

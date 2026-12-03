@@ -46,7 +46,7 @@ def research_for_symbol(view: dict | None, symbol: str) -> dict | None:
             "currency", "price_basis", "feature_version", "universe_version", "training_cutoff",
             "data_available_at", "first_available_at", "effective_at", "expires_at", "rollback_version",
         )},
-        **({"reason": view["reason"]} if "reason" in view else {}),
+        **{key: view[key] for key in ("input_as_of", "reason") if key in view},
         "symbol": symbol,
         "parameters": {key: {"value": value, **view["fields"][key]} for key, value in values.items()},
     }

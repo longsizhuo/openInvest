@@ -38,6 +38,7 @@
 | `rebalance_plan --target-vol V --fee-bps B [--frequency daily\|weekly] [--shrinkage L]` | Universal | Preview scaling today's held positions to an annual volatility (0.10 = 10%). Uses the same mode and drift band as above. Supply a one-way proportional transaction cost in basis points. A recorded sell fee overrides that estimate on sales. | Compare `risk.current.volatility`, `risk.theoretical.volatility` and `risk.achievable.volatility`. The last uses projected orders, native cash settlement, fees and post-fee NAV. `gap` is requested minus estimated volatility. The response contains the input snapshot. Coverage needs 20 common, completed, exact-duration intervals. Different exchange closes or missing FX can leave the account without an estimate. |
 | `correlate --symbols A,B[,C...] [--period 6mo] [--with-llm]` | "btw" side-query | The user **asks in passing** "do A and B move alike?" (A 跟 B 像不像) (no writes to memory/.committee; pure query, returns results) | pairwise correlation matrix + sector + macro linkage |
 | `research_bundle get\|resolve\|preview` | Local research | Fetch a signed public universe, resolve its point-in-time use, or size its reviewed weights against local account and policy JSON. Each operation requires an explicit `--as-of` with timezone | Pinned reference, qualified view, or read-only feasible plan |
+| `research_bundle publish ARCHIVE` | Research publisher | Build from the public universe's local close archive and sign an immutable release in a local mirror | Pinned reference with the canonical payload SHA-256 |
 | `prepare_committee SYM [--research-bundle-ref FILE]` | Coordinator | Get the brief for the 4 subagents. The optional local file contains the reference returned by `research_bundle get` | brief JSON + 6 prompt sections |
 | `save_committee SYM [--provider P] [--model M]` | Coordinator | Persist the transcript to disk. Pass `--provider` (your brand) and `--model` (the model that plays the 4 roles); the scorecard buckets by `<provider>:<model>`, omitted model = `unknown` | 4-section output via stdin → markdown |
 | `run_committee SYM [--force] [--research-bundle-ref FILE]` | Direct | One-shot full committee. When using research, pass the reference cached on the account instance | verdict JSON + CIO memo |
@@ -76,6 +77,61 @@ nonexistent command name and should pick `prepare_committee` or `run_committee` 
 
 All output is JSON. **Always quote numbers from the JSON**, never from the `memory/*.md`
 markdown (the markdown body is rendered from the frontmatter and may lag slightly behind).
+
+### Publishing a research bundle from archived closes
+
+The archive is a JSON object. This excerpt shows one observation. Supply historical daily closes for every listed symbol, in the same currency and price basis.
+
+```json
+{
+  "universe_id": "public-us",
+  "universe_version": "us-v1",
+  "universe_available_at": "2024-01-02T14:00:00Z",
+  "symbols": ["AAA", "BBB"],
+  "currency": "USD",
+  "price_basis": "adjusted_close",
+  "periods_per_year": 252,
+  "observations": [
+    {"symbol": "AAA", "closed_at": "2024-01-02T21:00:00Z", "available_at": "2024-01-02T21:15:00Z", "close": 102.75}
+  ]
+}
+```
+
+`closed_at` is the session close instant. `available_at` is when this exact price vintage first became available, including any adjustment or correction. The publisher uses the latest eligible revision at the training cutoff. The universe membership must also have been known by then.
+
+```bash
+openinvest research_bundle publish archive.json --as-of "$TRAINING_CUTOFF" \
+  --version v1 --author research-team --expires-at "$EXPIRY" \
+  --signing-key /private/research-key.pem --output-dir /data/public-research
+openinvest research_bundle get public-us v1 --as-of "$DECISION_AT" > ref.json
+openinvest research_bundle resolve ref.json --use audit --as-of "$DECISION_AT" > audit.json
+openinvest research_bundle preview ref.json account.json policy.json --as-of "$DECISION_AT"
+```
+
+Use timezone-aware ISO instants. The v2 payload records the requested cutoff as `input_as_of`, the latest selected close as `training_cutoff` and the latest selected input's availability as `data_available_at`. `EXPIRY` must be later than publication. `DECISION_AT` must be at or after first publication to fetch the release, including when the training cutoff is historical. The signing key is a local, unencrypted Ed25519 PKCS#8 PEM file.
+
+Configure the client's `$INVEST_HOME/integrity/research_authority.json` before `get`. Set `origin` to the mirror's absolute path, `public_key` to the raw public key in hex, `universes` to a map such as `{"public-us":"us-v1"}`, and `feature_version` to `regime-risk-v1`. The required `revoked_sha256` array and `approvals` object can start empty for fetch and audit.
+
+For each asset, the distribution reports the 10th, 50th and 90th percentiles of historical terminal returns from the same starting regime. Historical regimes are reconstructed using revisions available at the requested training `--as-of`. A decision-by-decision historical backtest would need the price vintage available at each past decision. Horizons use the first close on or after 5, 20 and 60 calendar days. Returns are fractions. The count `n` includes overlapping windows. For annualized volatility and equal-risk reference weights, the covariance estimate uses aligned 24-hour return intervals shared by all symbols, annualized using the archive's `periods_per_year` (for example, 252 for exchange sessions or 365 for a daily crypto universe), with 10% shrinkage towards the sample diagonal. Symbols with different closing times can lack the common observations required to publish.
+
+Reviewers can reproduce both signed input hashes from the archive, the original training instant, and the publisher's code and dependency versions. The `snapshot` below contains the exact observations selected for review.
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+from openinvest.core.evidence_eligibility import digest
+from openinvest.services.research_publisher import build_research_snapshot, research_protocol
+
+audit = json.loads(Path("audit.json").read_text())
+snapshot = build_research_snapshot(Path("archive.json"), as_of=audit["input_as_of"])
+source_hash = digest(snapshot)
+assert audit["parent_hashes"][f"public_closes:{source_hash}"] == source_hash
+assert audit["protocol_sha256"] == digest(research_protocol(periods_per_year=snapshot["periods_per_year"]))
+PY
+```
+
+Advice uses qualified parent evidence and independent field approvals bound to the payload hash. Both `prepare_committee` and `run_committee` accept `--research-bundle-ref ref.json` on the instance with the verified cache. The preview sizes reviewed weights against available cash, the cash floor, loss budget, fees, tradable units and lot sizes. It returns a plan without placing orders.
 
 ### Importing holdings from broker-app **screenshots** (you do the OCR; zero backend dependency)
 
