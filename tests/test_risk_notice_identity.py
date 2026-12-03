@@ -10,7 +10,7 @@ from openinvest.core.memory_store import MemoryStore
 from openinvest.services import email_budget
 from openinvest.services.notification_outbox import NotificationOutbox
 from openinvest.jobs import price_sentinel
-from tests.test_price_sentinel import pipeline
+from tests.test_price_sentinel import before_notice_cooldown_bucket_change, pipeline
 
 
 NOW = datetime(2026,11,9,12,tzinfo=timezone.utc)
@@ -99,6 +99,7 @@ def test_legacy_notice_identity_and_unconfirmed_delivery_are_preserved(tmp_path,
 
 def test_delivery_cooldown_keeps_a_new_observation_in_audit_without_a_new_notice(pipeline):
     import sqlite3
+    before_notice_cooldown_bucket_change(pipeline)
     first = price_sentinel.run(dry_run=False)
     pipeline.deliver()
     path = pipeline.store.data_root/"db/source_snapshots.sqlite"
@@ -111,6 +112,18 @@ def test_delivery_cooldown_keeps_a_new_observation_in_audit_without_a_new_notice
         after = db.execute("SELECT count(*) FROM backend_observations").fetchone()[0]
     assert first["notifications_queued"] == 1 and second["notifications_queued"] == 0
     assert second["detected"] == 1 and after > before
+
+
+def test_accepted_milder_notice_does_not_cool_a_more_severe_observation(pipeline):
+    before_notice_cooldown_bucket_change(pipeline)
+    pipeline.frames.update(closes=[100, 100.6, 101.2], price=101.2)
+    assert price_sentinel.run(dry_run=False)["notifications_queued"] == 1
+    assert pipeline.deliver()["accepted_notifications"] == 1
+    pipeline.now += timedelta(minutes=5)
+    pipeline.frames.update(closes=[100, 100.6, 104], price=104, last_bar_utc=pipeline.now - timedelta(minutes=5))
+    assert price_sentinel.run(dry_run=False)["notifications_queued"] == 1
+    assert pipeline.deliver()["accepted_notifications"] == 1
+    assert [payload["events"][0]["severity"] for channel, payload in pipeline.calls if channel == "discord"] == ["mid", "high"]
 
 
 def test_same_queued_backend_observation_does_not_create_new_event_versions(pipeline):

@@ -94,6 +94,7 @@ def normalize(
     skip_embedding: bool = False,
     stats: Optional[Dict[str, int]] = None,
     reuse_store=None,
+    authorize_source_use=None,
 ) -> List[NormalizedEvent]:
     """批量归一化。空 items 返回 []，缺 LLM key 返回 []。
 
@@ -114,6 +115,9 @@ def normalize(
             planned=reuse_store.normalization_input(item)
             if planned['status']=='reuse':
                 cached.append(NormalizedEvent(index,dict(planned['event']),raw_item=item,reused=True))
+            elif authorize_source_use and planned['status'] != 'normalize':
+                from openinvest.core.evidence_eligibility import EvidenceIntegrityError
+                raise EvidenceIntegrityError('scheduled_source_verification_required')
             else:
                 pending.append(item);indexes.append(index)
         items=pending
@@ -137,6 +141,8 @@ def normalize(
         batch = items[i:i + MAX_BATCH]
         if stats is not None:
             stats["batches"] += 1
+        if authorize_source_use:
+            authorize_source_use(batch)
         try:
             batch_events = _call_flash_batch(
                 batch,
@@ -163,6 +169,8 @@ def normalize(
             raw = originals[ne.raw_idx] if 0 <= ne.raw_idx < len(originals) else None
             ne.raw_item = raw
             if not skip_embedding:
+                if authorize_source_use:
+                    authorize_source_use([raw])
                 ne.embedding = embed_text(ne.event["one_line_claim"])
             results.append(ne)
         if rejected_index and stats is not None:stats['failed_batches']+=1

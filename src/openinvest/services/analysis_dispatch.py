@@ -1,6 +1,7 @@
-"""Dispatch durable analysis causes after a notification attempt, under one budget."""
+"""Dispatch durable analysis causes independently of channel delivery, under one budget."""
 from __future__ import annotations
 
+from datetime import timedelta
 import hashlib
 import json
 import time
@@ -11,7 +12,8 @@ def current_targets(store):
     strategy = store.read("strategy")
     if strategy is None:
         raise ValueError("strategy_not_available")
-    return {row["symbol"] for row in strategy.metadata.get("target_assets", []) if row.get("symbol")}
+    from openinvest.services.analysis_targets import eligible_assets
+    return {row["symbol"] for row in eligible_assets(store, strategy.metadata) if row.get("symbol")}
 
 
 def _cause_version(event):
@@ -26,24 +28,29 @@ def _defer_inputs(store):
     """Wake early for withdrawal/strategy/budget changes, not every news poll."""
     from openinvest.core.config import load_config
     cfg = load_config(_force_reload=True).event
-    value = {"budget": [cfg.committee_daily_cap, cfg.committee_cooldown_hours,
+    value = {"enabled": cfg.enabled, "budget": [cfg.committee_daily_cap, cfg.committee_cooldown_hours,
                          cfg.committee_escalation_bypass]}
-    for path in (store.root / "strategy.md", store.data_root / "integrity/exclusions.jsonl",
+    for path in (store.root / "strategy.md", store.root / "portfolio.md", store.data_root / "integrity/exclusions.jsonl",
                  store.data_root / 'integrity/eligibility.json'):
         value[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def _prepare_confirmed_causes(db, now, live_events, index, *, views=None):
+def _prepare_confirmed_causes(db, now, live_events, index, requested, *, views=None):
     """Read and qualify legacy receipts before taking the outbox writer lock."""
     from openinvest.services.source_reporting import GovernanceReads
     views=views or GovernanceReads()
     prepared, seen = [], set()
-    rows = db.execute("SELECT notification_id,submitted,submitted_causes FROM followups "
-                      "WHERE submitted!='{}' AND submitted_causes!='{}'").fetchall()
+    rows = db.execute("""SELECT notification_id, submitted, submitted_causes FROM followups
+        WHERE submitted!='{}' AND submitted_causes!='{}' AND EXISTS (
+            SELECT 1 FROM json_each(submitted_causes) AS coverage
+            WHERE coverage.key IN (SELECT value FROM json_each(?))
+        )""", (json.dumps(list(requested)),)).fetchall()
     for row in rows:
         submitted, coverage = json.loads(row["submitted"]), json.loads(row["submitted_causes"])
         for symbol, events in coverage.items():
+            if symbol not in requested:
+                continue
             task = submitted.get(symbol)
             if not isinstance(task, str) or not task:
                 continue
@@ -57,6 +64,11 @@ def _prepare_confirmed_causes(db, now, live_events, index, *, views=None):
                 current = live_events.get(eid) or index.get_event_with_sources(eid,policy=views.get(index.data_root))
                 if current is None:
                     continue
+                # Distinct event IDs can represent the same reported content.
+                # Match the canonical cause before validating the original receipt.
+                key = (_cause_id(eid, current), str(_cause_version(current)))
+                if key not in requested[symbol]:
+                    continue
                 candidate = {'source_event_id':eid, 'source_event_version':str(version),
                     'cause_id':_cause_id(eid, current), 'cause_version':str(_cause_version(current))}
                 if not _receipt_source_qualified(index, candidate,views=views):
@@ -68,34 +80,31 @@ def _prepare_confirmed_causes(db, now, live_events, index, *, views=None):
 
 def _receipt_source_qualified(index, receipt, *, views=None):
     """A dispatch receipt cannot outlive its original source's permission to use it."""
-    import sqlite3
     from openinvest.services.news_identity import analysis_identity
     from openinvest.services.source_reporting import reporting_use,event_reporting_use,GovernanceReads
-    try:
-        views=views or GovernanceReads();policy=views.get(index.data_root)
-        eid, version = receipt['source_event_id'], int(receipt['source_event_version'])
-        current = index.get_event_with_sources(eid,policy=policy)
-        expected = (receipt['cause_id'], receipt['cause_version'])
-        if current is None or (_cause_id(eid, current), str(_cause_version(current))) != expected:
-            return False
-        row = index.conn.execute('SELECT payload_json FROM event_versions WHERE id=? AND event_id=?',
-                                 (version, eid)).fetchone()
-        if row is None:
-            return False
-        original = json.loads(row[0])
-        original['_version_id'] = version
-        sources = original.get('sources', [])
-        denied = policy.excluded_ids()
-        if (original.get('event_id') != eid or index._source_excluded(eid, denied, sources=sources)
-                or not event_reporting_use(index.data_root,original,sources,original.get('reporting_support'),policy=policy)):
-            return False
-        qualified = [source for source in sources
-                     if reporting_use(index.data_root, source, policy=policy)['allowed']]
-        cause_id, cause_version = analysis_identity(original, qualified)
-        views.require_current(policy)
-        return (cause_id, str(cause_version)) == expected
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
+    views = views or GovernanceReads()
+    policy = views.get(index.data_root)
+    eid, version = receipt['source_event_id'], int(receipt['source_event_version'])
+    current = index.get_event_with_sources(eid,policy=policy)
+    expected = (receipt['cause_id'], receipt['cause_version'])
+    if current is None or (_cause_id(eid, current), str(_cause_version(current))) != expected:
         return False
+    row = index.conn.execute('SELECT payload_json FROM event_versions WHERE id=? AND event_id=?',
+                             (version, eid)).fetchone()
+    if row is None:
+        return False
+    original = json.loads(row[0])
+    original['_version_id'] = version
+    sources = original.get('sources', [])
+    denied = policy.excluded_ids()
+    if (original.get('event_id') != eid or index._source_excluded(eid, denied, sources=sources)
+            or not event_reporting_use(index.data_root,original,sources,original.get('reporting_support'),policy=policy)):
+        return False
+    qualified = [source for source in sources
+                 if reporting_use(index.data_root, source, policy=policy)['allowed']]
+    cause_id, cause_version = analysis_identity(original, qualified)
+    views.require_current(policy)
+    return (cause_id, str(cause_version)) == expected
 
 
 def _claim_causes(outbox, ident, causes, now, live_events, *, event_store=None,views=None):
@@ -116,13 +125,27 @@ def _claim_causes_from_index(outbox, ident, causes, now, live_events, index, *, 
     views=views or GovernanceReads()
     policy=views.get(index.data_root)
     shared, blocked, owned = {}, {}, {}
-    with outbox.connection() as reader:
-        prepared = _prepare_confirmed_causes(reader, now, live_events, index,views=views)
+    requested = {
+        symbol: {(_cause_id(eid, live_events[eid]), str(version)) for eid, version in events.items()}
+        for symbol, events in causes.items() if events
+    }
     with outbox.connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        db.executemany("""INSERT OR IGNORE INTO analysis_causes
-            (symbol,cause_id,cause_version,source_event_id,source_event_version,notification_id,status,task_id,changed)
-            VALUES(?,?,?,?,?,?,'queued',?,?)""", prepared)
+        # A recorded cause already has the authoritative row used below. Keep
+        # this check and its consumption in one transaction. On a miss, release
+        # the writer while reading legacy sources, then re-read the winning row.
+        missing = any(
+            db.execute("SELECT 1 FROM analysis_causes WHERE symbol=? AND cause_id=? AND cause_version=?",
+                       (symbol, cause_id, version)).fetchone() is None
+            for symbol, keys in requested.items() for cause_id, version in keys
+        )
+        if missing:
+            db.rollback()
+            prepared = _prepare_confirmed_causes(db, now, live_events, index, requested, views=views)
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany("""INSERT OR IGNORE INTO analysis_causes
+                (symbol,cause_id,cause_version,source_event_id,source_event_version,notification_id,status,task_id,changed)
+                VALUES(?,?,?,?,?,?,'queued',?,?)""", prepared)
         legacy = db.execute("""SELECT f.notification_id,f.status,n.payload FROM followups f
             JOIN notifications n ON n.id=f.notification_id
             WHERE f.status IN ('unknown','dispatching') AND f.notification_id!=?""", (ident,)).fetchall()
@@ -211,6 +234,13 @@ def _begin_dispatch(outbox, ident, token, admitted, owned, live_events, reserved
     return True
 
 
+def _risk_precedes_next_posting(store, symbols, now):
+    from openinvest.core.decision_evidence import _pending_risk_status
+
+    return any(_pending_risk_status(store.root, symbol, {"inputs": {}}, now=now) != "clear"
+               for symbol in symbols)
+
+
 def _defer(outbox, ident, *, token, now, candidates, revisions, fingerprint, blocked=None):
     from openinvest.services.event_trigger import analysis_budget_status
     if blocked:
@@ -243,14 +273,28 @@ def _defer(outbox, ident, *, token, now, candidates, revisions, fingerprint, blo
 def dispatch_followups(outbox, *, now, only_id=None, event_store=None, max_seconds=45):
     from openinvest.utils.llm import reasoning_by_agent
     from openinvest.services.agent_queue import enqueue_committee
-    from openinvest.services.event_trigger import _trigger_committee, reserve_analysis
+    from openinvest.services.bank_cost_opportunity import STATE as BANK_COST_STATE, request_current, shared_review_current
+    from openinvest.services.event_trigger import _trigger_committee, release_unsubmitted_analysis, reserve_analysis
     from openinvest.core.evidence_eligibility import digest,EvidenceIntegrityError
-    from openinvest.services.source_reporting import GovernanceReads
+    from openinvest.services.source_reporting import GovernanceReads, NATIVE_BANK_WITNESS_KINDS
+    from openinvest.services.gold_reference_returns import KIND as FX_REFERENCE_RETURN, evaluate, reference_holding
+    from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
     views=GovernanceReads()
     results = []
     started = time.monotonic()
-    fingerprint = _defer_inputs(outbox.store)
+    base_fingerprint = _defer_inputs(outbox.store)
+    bank_cost_state = outbox.store.state_get(BANK_COST_STATE)
+    shared_id = bank_cost_state.get("shared_review_id") if isinstance(bank_cost_state, dict) else None
+    if not isinstance(shared_id, str):
+        shared_id = None
+    shared_fingerprint = digest({"inputs": base_fingerprint, "shared_bank_cost_review": shared_id})
     with outbox.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        interrupted = db.execute("""SELECT notification_id FROM followups
+            WHERE status='preparing' AND changed<? AND task_id IS NULL AND submitted='{}'""",
+            (now.timestamp()-300,)).fetchall()
+        for row in interrupted:
+            release_unsubmitted_analysis(outbox.store, f"followup:{row['notification_id']}:bank_cost_revision")
         db.execute("UPDATE followups SET status='pending',error='preparation_interrupted',changed=? "
                    "WHERE status='preparing' AND changed<?", (now.timestamp(), now.timestamp()-300))
         # There may have been a real model/API submission before interruption.
@@ -259,26 +303,68 @@ def dispatch_followups(outbox, *, now, only_id=None, event_store=None, max_secon
         db.execute("""UPDATE analysis_causes SET status='unknown',changed=?
             WHERE status='dispatching' AND notification_id IN
                 (SELECT notification_id FROM followups WHERE status='unknown')""", (now.timestamp(),))
+        db.execute("""UPDATE followups SET status='expired',error='analysis_window_expired',changed=?
+              WHERE status IN ('pending','verification_required') AND notification_id IN
+              (SELECT id FROM notifications
+               WHERE json_type(payload,'$.followup.valid_until') IN ('integer','real')
+               AND json_extract(payload,'$.followup.valid_until')<=?)""", (now.timestamp(), now.timestamp()))
         rows = db.execute("""SELECT n.id,n.payload FROM notifications n JOIN followups f ON f.notification_id=n.id
             WHERE f.status IN ('pending','verification_required') AND (? IS NULL OR n.id=?)
-                AND (f.next_eligible_at<=? OR f.defer_inputs_sha256 IS NULL OR f.defer_inputs_sha256!=?)
-                AND EXISTS(SELECT 1 FROM deliveries d WHERE d.notification_id=n.id
-                    AND (d.attempts>0 OR d.status IN ('disabled','expired')))
+                AND (f.next_eligible_at<=? OR f.defer_inputs_sha256 IS NULL
+                     OR f.defer_inputs_sha256!=CASE WHEN n.id=? THEN ? ELSE ? END)
             ORDER BY f.attempts,f.changed,n.created LIMIT 20""",
-            (only_id, only_id, now.timestamp(), fingerprint)).fetchall()
+            (only_id, only_id, now.timestamp(), shared_id, shared_fingerprint, base_fingerprint)).fetchall()
     for row in rows:
         if time.monotonic()-started >= max_seconds:
             break
         ident = row["id"]
+        fingerprint = shared_fingerprint if ident == shared_id else base_fingerprint
         token = uuid.uuid4().hex
+        payload = json.loads(row["payload"])
+        spec = payload["followup"]
+        shared_reservation_key = f"followup:{ident}:bank_cost_revision"
         with outbox.connection() as db:
             if not db.execute("""UPDATE followups SET status='preparing',attempts=attempts+1,changed=?,preparation_token=?
                 WHERE notification_id=? AND status IN ('pending','verification_required')
                     AND (next_eligible_at<=? OR defer_inputs_sha256 IS NULL OR defer_inputs_sha256!=?)""",
                 (now.timestamp(), token, ident, now.timestamp(), fingerprint)).rowcount:
                 continue
-        payload = json.loads(row["payload"])
-        spec = payload["followup"]
+            if payload.get("bank_cost_review") is None and spec["symbols"] == [_BANK_GOLD_SYMBOL]:
+                # On a new claim an earlier unsubmitted scoped ticket is safe
+                # to release, including before an eligibility cancellation.
+                release_unsubmitted_analysis(outbox.store, shared_reservation_key)
+        from openinvest.core.config import load_config
+        from openinvest.services.review_plans import plan_notice_current
+        policy = load_config(_force_reload=True).event
+        enabled = policy.enabled
+        fx_witnesses = [witness for event in payload.get("events", ())
+                        if (witness := event.get("_market_witness") or {}).get("kind") == FX_REFERENCE_RETURN]
+        if fx_witnesses and (not policy.sentinel_enabled or not reference_holding(outbox.store)):
+            with outbox.connection() as db:
+                _update_followup(db, ident, token, "status='revoked',error='futures_fx_reference_scope_changed',changed=?",
+                                 (now.timestamp(),))
+            continue
+        plan_current = plan_notice_current(outbox.store, payload, scope=outbox.scope, now=now)
+        cost_review = payload.get("bank_cost_review")
+        revisions = spec.get("revisions", [])
+        if cost_review is not None:
+            plan_current = request_current(outbox.store, ident, now=now)
+            if plan_current:
+                # A verified crossing is new evidence with a short window.
+                # Reserve it as a revision under the same daily budget.
+                revisions = [cost_review["symbol"]]
+        if (not enabled and plan_current and 'plan_causes' in payload
+                and type(spec.get('valid_until')) in (int, float)):
+            with outbox.connection() as db:
+                _update_followup(db, ident, token, "status='pending',error=NULL,defer_reason='analysis_disabled',"
+                                 "changed=?,next_eligible_at=?,defer_inputs_sha256=?",
+                                 (now.timestamp(), spec['valid_until'], fingerprint))
+            continue
+        if not enabled or not plan_current:
+            with outbox.connection() as db:
+                _update_followup(db, ident, token, "status='revoked',error='analysis_disabled_or_plan_changed',changed=?",
+                                 (now.timestamp(),))
+            continue
         if not reasoning_by_agent() and payload.get("instance_environment_bound") is not True:
             with outbox.connection() as db:
                 _update_followup(db, ident, token, "status='unknown',error='instance_dispatch_unverified',changed=?", (now.timestamp(),))
@@ -303,7 +389,7 @@ def dispatch_followups(outbox, *, now, only_id=None, event_store=None, max_secon
             with outbox.connection() as db:
                 _update_followup(db, ident, token, "status='pending',error=?,changed=?,next_eligible_at=NULL,defer_inputs_sha256=NULL",
                     (type(exc).__name__, now.timestamp()))
-            continue
+            raise
         finally:
             if index is not None and event_store is None:
                 index.conn.close()
@@ -393,39 +479,122 @@ def dispatch_followups(outbox, *, now, only_id=None, event_store=None, max_secon
         ranks = {"low": 1, "mid": 2, "high": 3}
         observed_rank = max((ranks.get(event.get("severity"), 0) for event in live_events.values() if event), default=0)
         candidates = [(symbol, spec.get("severity_by_symbol", {}).get(symbol, observed_rank)) for symbol in remaining]
-        cause_key = digest({symbol: owned.get(symbol, {}) for symbol in remaining})
-        reusable = [symbol for symbol in valid_reserved if symbol in remaining]
-        admitted = reusable or reserve_analysis(outbox.store, candidates, now=now, revisions=spec.get("revisions", []),
-            reservation_key="followup:" + ident + ":" + ",".join(sorted(remaining)) + ":" + cause_key)
-        if not admitted:
-            _defer(outbox, ident, token=token, now=now, candidates=candidates, revisions=spec.get("revisions", []), fingerprint=fingerprint)
+        dispatch_at = now + timedelta(seconds=time.monotonic() - started)
+        if fx_witnesses and any(evaluate(witness, dispatch_at) is None for witness in fx_witnesses):
+            with outbox.connection() as db:
+                _update_followup(db, ident, token, "status='expired',error='futures_fx_reference_unavailable',changed=?",
+                                 (dispatch_at.timestamp(),))
+            continue
+        if not plan_notice_current(outbox.store, payload, scope=outbox.scope, now=dispatch_at):
+            with outbox.connection() as db:
+                _update_followup(db, ident, token, "status='revoked',error='plan_changed_before_dispatch',changed=?",
+                                 (now.timestamp(),))
+            continue
+        next_posting = "plan_causes" in payload and spec.get("next_bank_posting") is True
+        shared_cost = (cost_review is None and ident == shared_id
+                       and shared_review_current(outbox.store, ident, payload, live_events, now=dispatch_at))
+        if shared_cost:
+            revisions = spec["symbols"]
+        time_limited_review = next_posting or cost_review is not None or shared_cost
+        if time_limited_review and _risk_precedes_next_posting(outbox.store, remaining, dispatch_at):
+            with outbox.connection() as db:
+                _update_followup(db, ident, token, "status='pending',error=NULL,changed=?,"
+                                 "defer_reason='pending_risk_review'", (dispatch_at.timestamp(),))
             results.append({"committee_symbols": [], "committee_task_id": None, "analysis_status": "deferred"})
             continue
-        retained = sorted(set(valid_reserved) | set(admitted))
-        if not _begin_dispatch(outbox, ident, token, admitted, owned, live_events, retained, now):
+        cause_key = digest({symbol: owned.get(symbol, {}) for symbol in remaining})
+        reservation_key = "followup:" + ident + ":" + ",".join(sorted(remaining)) + ":" + cause_key
+        reusable = [symbol for symbol in valid_reserved if symbol in remaining]
+        scoped_reservation = shared_cost and not reusable
+        if scoped_reservation:
+            reservation_key = shared_reservation_key
+        reservation_options = {"reclaimable": True} if time_limited_review else {}
+        admitted = reusable or reserve_analysis(outbox.store, candidates, now=now, revisions=revisions,
+            reservation_key=reservation_key, **reservation_options)
+        if not admitted:
+            _defer(outbox, ident, token=token, now=now, candidates=candidates, revisions=revisions, fingerprint=fingerprint)
+            results.append({"committee_symbols": [], "committee_task_id": None, "analysis_status": "deferred"})
+            continue
+        retained = sorted(set(valid_reserved) | (set() if scoped_reservation else set(admitted)))
+        inflight = sorted(set(valid_reserved) | set(admitted))
+        if not _begin_dispatch(outbox, ident, token, admitted, owned, live_events, inflight, now):
             # Keep the durable budget ticket. A subsequent preparation reads
             # the latest shared receipt; it must never submit this stale view.
             with outbox.connection() as db:
-                db.execute("UPDATE followups SET reserved=?,status='pending',error='shared_dispatch_claim_changed',"
+                retried = db.execute("UPDATE followups SET reserved=?,status='pending',error='shared_dispatch_claim_changed',"
                     "changed=?,next_eligible_at=?,defer_reason='shared_dispatch_in_progress',defer_inputs_sha256=NULL "
                     "WHERE notification_id=? AND preparation_token=? AND status IN ('preparing','pending')",
-                    (json.dumps(retained), now.timestamp(), now.timestamp(), ident, token))
+                    (json.dumps(retained), now.timestamp(), now.timestamp(), ident, token)).rowcount
+                if retried and scoped_reservation:
+                    release_unsubmitted_analysis(outbox.store, reservation_key)
             results.append({'committee_symbols':[], 'committee_task_id':None, 'analysis_status':'deferred'})
             continue
         fed_ids = sorted({eid for symbol in admitted for eid in owned.get(symbol, {})})
+        if "plan_causes" in payload or cost_review is not None or shared_cost:
+            dispatch_at = now + timedelta(seconds=time.monotonic() - started)
+            plan_current = (request_current(outbox.store, ident, now=dispatch_at) if cost_review is not None
+                            else plan_notice_current(outbox.store, payload, scope=outbox.scope, now=dispatch_at))
+            shared_cost_lost = shared_cost and not shared_review_current(
+                outbox.store, ident, payload, live_events, now=dispatch_at)
+            prior_risk = (plan_current and time_limited_review
+                          and _risk_precedes_next_posting(outbox.store, admitted, dispatch_at))
+            if not plan_current or prior_risk or shared_cost_lost:
+                deadline = spec.get("valid_until")
+                expired = type(deadline) in (int, float) and dispatch_at.timestamp() >= deadline
+                retry = prior_risk or (shared_cost_lost and plan_current)
+                state = "expired" if expired else "pending" if retry else "revoked"
+                error = "analysis_window_expired" if expired else None if retry else "plan_changed_before_dispatch"
+                with outbox.connection() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    claim = db.execute("SELECT 1 FROM followups WHERE notification_id=? AND preparation_token=?"
+                                       " AND status='dispatching'", (ident, token)).fetchone()
+                    if claim:
+                        if time_limited_review:
+                            release_unsubmitted_analysis(outbox.store, reservation_key)
+                        if shared_cost:
+                            # The public cause keeps its own ordinary review
+                            # policy once the private crossing loses authority.
+                            if state == "pending":
+                                db.execute("UPDATE analysis_causes SET status='preparing',changed=? WHERE notification_id=? "
+                                           "AND status='dispatching' AND task_id IS NULL", (dispatch_at.timestamp(), ident))
+                            else:
+                                db.execute("DELETE FROM analysis_causes WHERE notification_id=? "
+                                           "AND status='dispatching' AND task_id IS NULL", (ident,))
+                        _update_followup(db, ident, token, "status=?,error=?,defer_reason=?,changed=?,reserved='[]'",
+                                         (state, error, "pending_risk_review" if prior_risk else None,
+                                          dispatch_at.timestamp()))
+                results.append({"committee_symbols": [], "committee_task_id": None,
+                                "analysis_status": "deferred" if state == "pending" else state})
+                continue
+        # An exception after the dispatch claim cannot establish whether the task started.
+        task = bound_request = None
+        state, error = "unknown", "committee_dispatch_interrupted"
         try:
-            if reasoning_by_agent():
+            agent_mode = reasoning_by_agent()
+            plan_source = ({key: payload[key] for key in ('plan_scope', 'plan_symbol', 'plan_causes', 'plan_bindings')}
+                           if 'plan_causes' in payload else None)
+            native_signal = bool(fed_ids) and any(
+                (event.get('_market_witness') or {}).get('kind') in NATIVE_BANK_WITNESS_KINDS
+                for event in payload.get('events', ()) if event.get('event_id') in fed_ids
+            )
+            if agent_mode or plan_source or native_signal or cost_review is not None:
                 submission_key = digest({symbol: owned.get(symbol, {}) for symbol in admitted})
-                task = enqueue_committee(admitted, fed_ids, reason="market_observation_or_revision; prepare fresh current inputs",
+                versions = {eid: live_events[eid].get('_version_id') for eid in fed_ids} if native_signal else None
+                bound_request = enqueue_committee(admitted, fed_ids,
+                    reason=spec.get('reason', 'market_observation_or_revision; prepare fresh current inputs'),
                     request_key="notification:" + ident + ":" + ",".join(sorted(admitted)) + ":" + submission_key,
-                    memory_root=outbox.store.root)
-            else:
-                task = _trigger_committee(symbols=admitted, event_ids=fed_ids)
+                    memory_root=outbox.store.root, plan_source=plan_source, valid_until=spec.get('valid_until'),
+                    event_versions=versions, source_notification_id=ident if plan_source or native_signal or cost_review is not None else None,
+                    **({"bank_cost_review": True} if cost_review is not None else {}))
+            # The Direct runner can bind the same durable source request that an
+            # agent would, even though the HTTP task uses a different ID.
+            request_binding = {"source_request_id": bound_request.removeprefix("queued:")} if next_posting or cost_review is not None else {}
+            task = bound_request if agent_mode else _trigger_committee(symbols=admitted, event_ids=fed_ids, **request_binding)
             if not isinstance(task, str) or not task.strip():
                 task = None
             if task:
                 for symbol in admitted:
-                    submitted[symbol] = task
+                    submitted[symbol] = bound_request or task
                     covered.setdefault(symbol, {}).update({eid:live_events[eid].get('_version_id', 0)
                                                            for eid in owned.get(symbol, {})})
                 if all(settled(symbol) for symbol in spec["symbols"]):
@@ -436,26 +605,31 @@ def dispatch_followups(outbox, *, now, only_id=None, event_store=None, max_secon
                     state, error = "pending", "cooldown_or_cost_budget_deferred"
             else:
                 state, error = "unknown", "committee_dispatch_not_confirmed"
-        except Exception as exc:
+        except TimeoutError as exc:
             task, state, error = None, "unknown", type(exc).__name__
-        retained_reserved = set(valid_reserved) | set(admitted)
-        if task:
-            retained_reserved.difference_update(admitted)
-        with outbox.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            for symbol in admitted:
-                for eid, version in owned.get(symbol, {}).items():
-                    db.execute("UPDATE analysis_causes SET status=?,task_id=?,changed=? "
-                               "WHERE symbol=? AND cause_id=? AND cause_version=? AND notification_id=?",
-                               ("queued" if task else "unknown", task, now.timestamp(), symbol, _cause_id(eid, live_events[eid]), str(version), ident))
-            _update_followup(db, ident, token, 'status=?,task_id=?,error=?,changed=?,submitted=?,submitted_causes=?,reserved=?',
-                (state, task, error, now.timestamp(), json.dumps(submitted), json.dumps(covered), json.dumps(sorted(retained_reserved))))
+        finally:
+            # A lost response may still have started the exact durable request.
+            # Its terminal unknown row carries the submission proof, never a
+            # reusable ticket for an ordinary pending attempt.
+            retained_reserved = set(valid_reserved) | (set(admitted) if not scoped_reservation or state == "unknown" else set())
+            if task:
+                retained_reserved.difference_update(admitted)
+            with outbox.connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                for symbol in admitted:
+                    for eid, version in owned.get(symbol, {}).items():
+                        db.execute("UPDATE analysis_causes SET status=?,task_id=?,changed=? "
+                                   "WHERE symbol=? AND cause_id=? AND cause_version=? AND notification_id=?",
+                                   ("queued" if task else "unknown", (bound_request or task) if task else None,
+                                    now.timestamp(), symbol, _cause_id(eid, live_events[eid]), str(version), ident))
+                _update_followup(db, ident, token, 'status=?,task_id=?,error=?,changed=?,submitted=?,submitted_causes=?,reserved=?',
+                    (state, task, error, now.timestamp(), json.dumps(submitted), json.dumps(covered), json.dumps(sorted(retained_reserved))))
         if state == "pending":
             if blocked:
                 _defer(outbox, ident, token=token, now=now, candidates=[], revisions=(), fingerprint=fingerprint, blocked=blocked)
             else:
                 waiting = [(symbol, rank) for symbol, rank in candidates if not settled(symbol)]
-                _defer(outbox, ident, token=token, now=now, candidates=waiting, revisions=spec.get("revisions", []), fingerprint=fingerprint)
+                _defer(outbox, ident, token=token, now=now, candidates=waiting, revisions=revisions, fingerprint=fingerprint)
         if task:
             index = event_store or EventStore(str(outbox.store.data_root / "db/events.db"))
             try:

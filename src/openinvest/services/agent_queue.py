@@ -109,7 +109,7 @@ def canonical_news_inputs(*,url=None,snapshot_id=None,processing_status=None,inc
     owner=MemoryStore(Path(memory_root)) if memory_root is not None else MemoryStore()
     path=owner.data_root/"db/source_snapshots.sqlite"
     if not path.exists():return []
-    from openinvest.core.evidence_eligibility import Eligibility,source_artifact_ids
+    from openinvest.core.evidence_eligibility import Eligibility,EvidenceIntegrityError,source_artifact_ids
     denied=Eligibility(owner.data_root).excluded_ids()
     with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as connection:
         if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='raw_input_snapshots'").fetchone():return []
@@ -118,8 +118,14 @@ def canonical_news_inputs(*,url=None,snapshot_id=None,processing_status=None,inc
             if value is not None:clauses.append(column+"=?");values.append(value)
         sql="SELECT payload,status FROM raw_input_snapshots"+(" WHERE "+" AND ".join(clauses) if clauses else "")+" ORDER BY rowid"
         for payload,status in connection.execute(sql,values):
-            record=json.loads(payload)
-            if news_content_hash(record)!=record["content_sha256"]:raise ValueError("immutable_source_snapshot_digest_mismatch")
+            try:
+                record = json.loads(payload)
+                expected = record["content_sha256"]
+                actual = news_content_hash(record)
+            except (AttributeError, KeyError, ValueError, TypeError) as error:
+                raise EvidenceIntegrityError("invalid_immutable_source_snapshot") from error
+            if actual != expected:
+                raise EvidenceIntegrityError("immutable_source_snapshot_digest_mismatch")
             excluded=bool(source_artifact_ids({**record.get("raw_meta",{}),"source_snapshot_id":record["source_snapshot_id"]}) & denied)
             if excluded and not include_excluded:
                 if snapshot_id is not None:raise ValueError("source_snapshot_revoked")
@@ -129,6 +135,19 @@ def canonical_news_inputs(*,url=None,snapshot_id=None,processing_status=None,inc
                 validate_input_snapshot(connection,record)
             records.append({**record,"processing_status":status,"source_excluded":excluded})
         return records
+
+
+def completed_news_statuses(snapshot_ids, *, memory_root):
+    """Read the disposition of the sentinel's bounded batch, including withdrawn inputs."""
+    import sqlite3
+    from contextlib import closing
+    path = MemoryStore(Path(memory_root)).data_root / 'db/source_snapshots.sqlite'
+    if not snapshot_ids or not path.exists():
+        return {}
+    placeholders = ','.join('?' for _ in snapshot_ids)
+    sql = f"SELECT id, status FROM raw_input_snapshots WHERE id IN ({placeholders}) AND status IN ('stored_or_duplicate', 'audit_only')"
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
+        return dict(connection.execute(sql, tuple(snapshot_ids)))
 
 
 def set_news_status(snapshot_id,status):
@@ -341,7 +360,9 @@ def record_legacy_committee_disposition(request_id, symbol, *, operator, reason,
         return envelope
 
 
-def enqueue_committee(symbols: List[str], event_ids: List[str], reason: str = "", *, request_key: str | None = None, memory_root=None) -> str:
+def enqueue_committee(symbols: List[str], event_ids: List[str], reason: str = "", *, request_key: str | None = None,
+                      plan_source=None, valid_until=None, memory_root=None, event_versions=None,
+                      source_notification_id=None, bank_cost_review=False) -> str:
     """event_trigger 在 agent 模式下用它代替 POST /api/committee/run。返回 "queued:<id>"。"""
     import hashlib
     qid = hashlib.sha256(request_key.encode()).hexdigest()[:24] if request_key else uuid.uuid4().hex[:12]
@@ -349,7 +370,12 @@ def enqueue_committee(symbols: List[str], event_ids: List[str], reason: str = ""
     from openinvest.db.event_store import EventStore
     db_path=(root.parent if root.name=="memory" else root)/"db/events.db"
     versions={}
-    if db_path.exists() and event_ids:
+    if event_versions is not None:
+        if (not isinstance(event_versions, dict) or set(event_versions) != set(event_ids)
+                or any(type(version) is not int or version <= 0 for version in event_versions.values())):
+            raise ValueError('invalid_committee_event_version_binding')
+        versions = dict(event_versions)
+    elif db_path.exists() and event_ids:
         events=EventStore(str(db_path))
         try:
             versions={eid:(events.get_event(eid) or {}).get("_version_id") for eid in event_ids}
@@ -358,6 +384,20 @@ def enqueue_committee(symbols: List[str], event_ids: List[str], reason: str = ""
         "event_versions":versions, "id": qid, "symbols": list(symbols), "event_ids": list(dict.fromkeys(event_ids)),
         "reason": reason, "queued_at": _now().isoformat(timespec="microseconds"),
     }
+    if plan_source is not None:
+        row["plan_source"] = plan_source
+    if valid_until is not None:
+        row["valid_until"] = valid_until
+    if source_notification_id is not None:
+        row['source_notification_id'] = source_notification_id
+    if bank_cost_review:
+        from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
+        if (bank_cost_review is not True or list(symbols) != [_BANK_GOLD_SYMBOL] or event_ids
+                or not isinstance(source_notification_id, str) or len(source_notification_id) != 64
+                or any(char not in "0123456789abcdef" for char in source_notification_id)
+                or plan_source is not None or type(valid_until) not in (int, float)):
+            raise ValueError("invalid bound native bank cost review")
+        row["bank_cost_review"] = True
     path = _dir(root) / "committees.jsonl"
     with _file_lock(path):
         if request_key and any(r.get("id") == qid for r in _read("committees.jsonl",root)):
@@ -384,8 +424,17 @@ def pending_committee_items(now: Optional[datetime] = None, *, include_expired=F
         live_ids=[eid for eid in original_ids if "event:"+eid not in denied]
         if original_ids and not live_ids:
             continue  # A revoked source is not a new financial analysis completion.
+        if "plan_source" in record:
+            from openinvest.services.review_plans import plan_notice_current
+            if not record["plan_source"].get("plan_causes") or not plan_notice_current(MemoryStore(root), record["plan_source"]):
+                continue
+        if record.get("bank_cost_review"):
+            from openinvest.services.bank_cost_opportunity import request_current
+            if not request_current(MemoryStore(root), record.get("source_notification_id"), now=now):
+                continue
         record={**record,"event_ids":live_ids}
-        expired=_age(record,now)>COMMITTEE_TTL
+        expired=(_age(record,now)>COMMITTEE_TTL or
+                 (record.get("valid_until") is not None and now.timestamp() >= record["valid_until"]))
         if expired and not include_expired:continue
         for symbol in record.get("symbols") or []:
             if (record.get("id"),symbol) in completed or (record.get("id"),symbol) in disposed:continue
@@ -416,7 +465,24 @@ def mark_requests_waiting_review(memory_root,bindings,context_id,request_sha256,
             "completion_granted":False})
 
 
-def bind_context_requests(memory_root,symbol,event_brief,prepared_at):
+def _covers_plan_source(source, symbol, source_plan_bindings):
+    """Match the exact plan state and trigger that were shown in the prompt."""
+    if (not isinstance(source, dict) or not source.get("plan_scope")
+            or source.get("plan_symbol") != symbol or not isinstance(source_plan_bindings, (list, tuple))):
+        return False
+    required = source.get("plan_bindings")
+    if not isinstance(required, list) or not required:
+        return False
+    if not all(isinstance(plan, dict) and isinstance(plan.get("plan_id"), str)
+               and plan.get("state") in ("triggered", "expired") and plan in source_plan_bindings for plan in required):
+        return False
+    return source.get("plan_causes") == sorted([plan["plan_id"], plan["state"]] for plan in required)
+
+
+def bind_context_requests(memory_root,symbol,event_brief,prepared_at,*,source_plan_bindings=()):
+    from math import isfinite
+    from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
+
     versions=getattr(event_brief,"event_versions",{})
     prepared=datetime.fromisoformat(prepared_at)
     bindings=[]
@@ -428,13 +494,34 @@ def bind_context_requests(memory_root,symbol,event_brief,prepared_at):
             required=request.get("event_versions",{})
             if not all(eid in versions and versions[eid]>=(required.get(eid) or 0) for eid in request.get("event_ids",[])):
                 continue
-            bindings.append({"request_id":request["id"],"symbol":symbol,"queued_at":request["queued_at"],
-                             "event_versions":{eid:versions[eid] for eid in request.get("event_ids",[])}})
+            binding = {"request_id":request["id"],"symbol":symbol,"queued_at":request["queued_at"],
+                       "event_versions":{eid:versions[eid] for eid in request.get("event_ids",[])}}
+            if "source_notification_id" in request:
+                source_id = request["source_notification_id"]
+                if (not isinstance(source_id, str) or len(source_id) != 64
+                        or any(ch not in "0123456789abcdef" for ch in source_id)):
+                    continue
+                binding["source_notification_id"] = source_id
+                if request.get("bank_cost_review") is True:
+                    binding["bank_cost_review"] = True
+            if "plan_source" in request:
+                source = request["plan_source"]
+                if not _covers_plan_source(source, symbol, source_plan_bindings):
+                    continue
+                binding["plan_source"] = source
+            if (symbol == _BANK_GOLD_SYMBOL and "valid_until" in request
+                    and ("source_notification_id" in binding or "plan_source" in binding)):
+                deadline = request["valid_until"]
+                if type(deadline) not in (int, float) or not isfinite(deadline) or deadline <= prepared.timestamp():
+                    continue
+                binding["valid_until"] = deadline
+            bindings.append(binding)
     return bindings
 
 
 def acknowledge_context_decision(memory_root,context_id,decision_id):
     import re
+    from math import isfinite
     if not isinstance(context_id,str) or not re.fullmatch(r"[a-f0-9]{32}",context_id):raise ValueError("invalid_context_id")
     from openinvest.core.decision_evidence import current_decision
     from openinvest.core.evidence_eligibility import digest
@@ -443,8 +530,19 @@ def acknowledge_context_decision(memory_root,context_id,decision_id):
     context=json.loads((root/".evidence/contexts"/filename).read_text())
     if context.get("sha256")!=digest(context["payload"]):return 0
     payload=context["payload"]
-    if not current_decision(root,{"decision_id":decision_id},payload["symbol"],allow_pending_requests=True):return 0
-    bindings=payload["inputs"].get("trigger_requests",[])
+    if not current_decision(
+        root,
+        {"decision_id": decision_id},
+        payload["symbol"],
+        allow_pending_requests=True,
+        purpose="completion",
+        expected_context=context_id,
+    ):
+        return 0
+    inputs = payload["inputs"]
+    bindings = inputs.get("trigger_requests", [])
+    originals = {request.get("id"): request for request in _read("committees.jsonl", root) if isinstance(request, dict)}
+    plan_states = payload.get("source_plan_states", {})
     path=_dir(root)/"committee_completions.jsonl"
     count=0
     with _file_lock(path):
@@ -453,7 +551,26 @@ def acknowledge_context_decision(memory_root,context_id,decision_id):
             for item in bindings:
                 key=(item["request_id"],item["symbol"])
                 if key in known:continue
-                file.write(json.dumps({**item,"context_id":context_id,"decision_id":decision_id,"completed_at":_now().isoformat()})+"\n")
+                original = originals.get(item["request_id"])
+                if (original is None or item["symbol"] != payload["symbol"]
+                        or item["symbol"] not in original.get("symbols", []) or item["queued_at"] != original.get("queued_at")):
+                    continue
+                if ("source_notification_id" in item
+                        and item["source_notification_id"] != original.get("source_notification_id")):
+                    continue
+                if "plan_source" in original or "plan_source" in item:
+                    source = original.get("plan_source")
+                    if (source != item.get("plan_source") or not _covers_plan_source(
+                            source, item["symbol"], inputs.get("source_plan_bindings", ()))
+                            or not all(plan["plan_id"] in plan_states for plan in source["plan_bindings"])):
+                        continue
+                completed_at = _now()
+                if "valid_until" in item:
+                    deadline = item["valid_until"]
+                    if (deadline != original.get("valid_until") or type(deadline) not in (int, float)
+                            or not isfinite(deadline) or completed_at.timestamp() >= deadline):
+                        continue
+                file.write(json.dumps({**item,"context_id":context_id,"decision_id":decision_id,"completed_at":completed_at.isoformat()})+"\n")
                 known.add(key);count+=1
     return count
 

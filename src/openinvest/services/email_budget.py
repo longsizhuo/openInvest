@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import re
 import uuid
 
 from openinvest.core.memory_store import MemoryStore
@@ -26,10 +27,25 @@ class EmailAcceptanceUnknown(EmailDeliveryError):
 
 def urgent_identity(payload):
     """Repeat identity uses the observed condition/sources, never LLM phrasing."""
+    if payload.get('decision_quality'):
+        return None
+    decision_id = payload.get('decision_id')
+    direction = payload.get('decision_direction')
+    material_decision = direction in ('BUY', 'ACCUMULATE', 'TRIM', 'SELL') or (
+        direction == 'HOLD' and payload.get('reviewed_signal_hold') is True)
+    if (payload.get('_notification_category') == 'committee_result' and material_decision
+            and isinstance(decision_id, str) and re.fullmatch(r'[a-f0-9]{32}', decision_id)):
+        return 'decision:' + decision_id
     events = payload.get('events') or []
+    opportunity = payload.get('opportunity_review') is True
     risk = [e for e in events if e.get('stance') == 'risk']
     domain = (payload.get('cooldown') or {}).get('domain')
-    if domain and risk:
+    if opportunity and domain and len(events) == 1:
+        item = events[0]
+        if (item.get('_backend_observation_id') and item.get('stance') == 'opportunity'
+                and 'proactive_opportunity_review' in item.get('entities', [])):
+            return 'opportunity:price:' + str(domain)
+    if domain and risk and not opportunity:
         return 'price:' + str(domain)
     identities = []
     for event in events:
@@ -37,7 +53,8 @@ def urgent_identity(payload):
         active = event.get('stance') == 'risk' and event.get('severity') == 'high'
         correction = previous.get('stance') == 'risk' and previous.get('severity') == 'high' and (
             event.get('stance') != 'risk' or event.get('severity') != 'high')
-        if not (active or correction):
+        positive = opportunity and event.get('stance') == 'opportunity' and event.get('severity') == 'high'
+        if not (positive if opportunity else (active or correction)):
             continue
         sources = [source for source in event.get('sources',[]) if source.get('url')]
         if not sources:
@@ -49,12 +66,12 @@ def urgent_identity(payload):
             # paraphrases and fetch timestamps cannot invent a new publication.
             material = tuple(sorted({content_id(source) for source in sources}))
         identities.append([material,event.get('stance','unknown'),event.get('severity','unknown'),
-                           'correction' if correction else 'risk'])
+                           'opportunity' if positive else 'correction' if correction else 'risk'])
     if not identities:
         return None
     # Aliases of one observed publication do not create a second risk identity.
     canonical = sorted({json.dumps(value,sort_keys=True) for value in identities})
-    return 'news:' + hashlib.sha256(json.dumps(canonical).encode()).hexdigest()
+    return ('opportunity:news:' if opportunity else 'news:') + hashlib.sha256(json.dumps(canonical).encode()).hexdigest()
 
 
 def reserve(*, receiver, subject, plain_body, html_body=None, category='direct', notification_id=None,
@@ -75,13 +92,15 @@ def reserve(*, receiver, subject, plain_body, html_body=None, category='direct',
     mode = cfg.email_mode
     if not cfg.email_enabled or mode == 'off' or (store.data_root/'integrity/email_delivery_hold.json').exists():
         raise EmailDeferred('email_channel_paused', clock + 3600)
-    if mode not in {'all', 'daily_and_risk', 'daily'}:
+    if mode not in {'all', 'daily_and_risk', 'daily_and_signals', 'daily'}:
         raise EmailDeferred('email_policy_invalid', clock + 3600)
     daily = category in {'daily_report', 'daily_digest'}
     day = now.astimezone().date().isoformat()
     if daily and report_date != day:
         raise EmailDeferred('report_day_unverified_or_stale', clock + 3600)
-    if mode != 'all' and not daily and not (mode == 'daily_and_risk' and urgency_key):
+    wants_urgent = mode == 'daily_and_signals' or (
+        mode == 'daily_and_risk' and not str(urgency_key).startswith(('opportunity:', 'decision:')))
+    if mode != 'all' and not daily and not (wants_urgent and urgency_key):
         raise EmailDeferred('included_in_daily_summary_only', clock + 3600)
     cap = cfg.email_daily_cap
     if type(cap) is not int or cap < 1:
@@ -95,7 +114,12 @@ def reserve(*, receiver, subject, plain_body, html_body=None, category='direct',
     def admit(old):
         # Idempotency and uncertain acceptance have no 24h expiry. Only the
         # quota window expires; dropping identities could resend an old email.
-        entries = dict((old or {}).get('entries', {}))
+        if old is None:
+            if (store.root / ".state" / (STATE + ".json")).exists():
+                raise ValueError("Unreadable email delivery budget")
+            entries = {}
+        else:
+            entries = dict(old['entries'])
         previous = entries.get(key)
         if previous and previous['content'] != content:
             raise EmailDeferred('email_identity_content_mismatch', clock + 3600)
@@ -121,10 +145,12 @@ def reserve(*, receiver, subject, plain_body, html_body=None, category='direct',
 
 def finish(store, admission, phase):
     def update(old):
-        old = old or {'entries':{}}
-        row = old['entries'].get(admission['key'])
-        if row and row['token'] == admission['token']:
-            row['phase'] = phase
+        if old is None:
+            raise ValueError("Missing or unreadable email delivery budget")
+        row = old['entries'][admission['key']]
+        if row['token'] != admission['token']:
+            raise ValueError("Email delivery receipt does not match its admission")
+        row['phase'] = phase
         return old, None
     store.state_update(STATE, update)
 
@@ -137,7 +163,7 @@ def summary(store, *, now=None):
     with box.connection() as db:
         rows = db.execute("SELECT category,count(*) FROM notifications WHERE created>=? AND category NOT IN ('daily_report','daily_digest') GROUP BY category", (now.timestamp()-86400,)).fetchall()
     labels = {'job_watchdog':'监控状态记录', 'decision_quality':'待核对的分析记录',
-              'event':'新闻记录', 'market_risk':'市场变化记录', 'committee_result':'委员会结果'}
+              'event':'新闻记录', 'market_opportunity':'机会复核', 'market_risk':'市场变化记录', 'committee_result':'委员会结果'}
     lines = [f"- {labels.get(category, '其他记录')}：{count} 条" for category,count in rows]
     if not lines:
         return ''
@@ -149,7 +175,7 @@ def queue_daily_fallback(box, *, now):
     from openinvest.core.config import load_config
     from openinvest.services.notifier import render_markdown_email
     cfg = load_config(_force_reload=True).event
-    if cfg.email_mode not in {'daily_and_risk', 'daily'} or not cfg.email_enabled:
+    if cfg.email_mode not in {'daily_and_risk', 'daily_and_signals', 'daily'} or not cfg.email_enabled:
         return
     local = now.astimezone()
     if local.hour != 11:

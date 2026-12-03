@@ -173,6 +173,9 @@ _VERDICT_EMOJI = {
 
 
 def qualification_note(verdict: Dict[str,Any]) -> str:
+    from openinvest.core.holder_direction import display_text
+    if (projected := display_text(verdict)):
+        return projected
     status=verdict.get("decision_status")
     review=(verdict.get("reasoning_review") or {}).get("status")
     if status=="DATA_UNTRUSTED":return "[QUALITY_ALERT] 输入或版本未通过核验，当前没有可执行建议"
@@ -201,6 +204,10 @@ def build_tldr_block(
     for a in active_assets:
         sym = a["symbol"]
         v = asset_committees[sym]["verdict"]
+        from openinvest.core.holder_direction import display_text
+        if (projected := display_text(v)):
+            lines.append(f"**{sym}** {projected}")
+            continue
         blocked=qualification_note(v)
         if blocked:
             lines.append(f"⚠️ **{a.get('display_name',sym)}** ({sym}): {blocked}（原提案 {v.get('verdict','未知')}，仅供审计）")
@@ -400,6 +407,9 @@ def assemble_full_report(
         sym = a["symbol"]
         c = asset_committees[sym]
         v = c["verdict"]
+        from openinvest.core.holder_direction import display_text
+        if (projected := display_text(v)):
+            return f"## {idx+2}. {sym}\n\n{projected}\n"
         blocked=qualification_note(v)
         # 小白友好：人话解读。优先翻译官（LLM，能调和矛盾/解释防御拦截），
         # 该资产缺失/失败 → 回落确定性一句话（零 LLM）

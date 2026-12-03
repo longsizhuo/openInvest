@@ -55,9 +55,34 @@ def send_event_alert(
     return receipt.get("channels", {}).get("email", {}).get("target") or ""
 
 
+def market_notice_route(payload, *, risk_alert, opportunity_review, email_mode):
+    """Classify one batch once. A serious risk retains its normal identity and delivery."""
+    from openinvest.services.email_budget import urgent_identity
+    original = ("market_risk", "risk") if risk_alert else ("event", "events")
+    if email_mode != "daily_and_signals" or not opportunity_review:
+        return original
+    if risk_alert and urgent_identity(payload):
+        return original
+    candidate = {**payload, "opportunity_review": True}
+    if (urgent_identity(candidate) or "").startswith("opportunity:"):
+        return "market_opportunity", "opportunity"
+    return original
+
+
+def signal_review_step(events, category):
+    """What to review on this observation, before any new committee decision exists."""
+    if category == "market_risk":
+        return "比较维持持仓与部分减仓的下行敞口；若已超出自己的风险预算，优先复核减险，无须先找到买回价。"
+    if category == "market_opportunity":
+        if any("holding_cost_review" in e.get("entities", []) for e in events):
+            return "核对现有持仓的实际买价和费用，算出补仓后均价及新增敞口，再决定是否分批增加。"
+        return "复核分批加仓与维持持仓；先核对当前报价能否支持这条利好，再核对可用资金、点差和风险预算。"
+    return None
+
+
 def send_event_alert_receipt(
     events: List[Dict[str, Any]], *, committee_task_id=None, api_base_url=None,
-    holdings_snapshot=None, notification_key=None, risk_alert=False, dispatch=True, store=None,
+    holdings_snapshot=None, notification_key=None, risk_alert=False, opportunity_review=False, dispatch=True, store=None,
     followup=None,
     cooldown=None,
     now=None,
@@ -81,8 +106,47 @@ def send_event_alert_receipt(
     fingerprint = json.dumps([{k: e.get(k) for k in ("event_id", "_version_id", "one_line_claim", "stance", "severity", "ts")} for e in events], sort_keys=True, ensure_ascii=False)
     key = notification_key or "event:" + hashlib.sha256(fingerprint.encode()).hexdigest()
     outbox = NotificationOutbox(store)
-    ident = outbox.enqueue(key, payload, category="market_risk" if risk_alert else "event",
-                           policy="risk" if risk_alert else "events",now=now)
+    from openinvest.core.config import load_config
+    from openinvest.services.gold_reference_returns import KIND as FX_REFERENCE_RETURN
+    event_config = load_config(_force_reload=True).event
+    mode = event_config.email_mode
+    if followup:
+        # Only evidence inside the configured event-recall window remains eligible
+        # for a fresh committee, independently of how long transport retries last.
+        from datetime import timezone, timedelta
+        acquired = now or datetime.now(timezone.utc)
+        deadline = (acquired + timedelta(days=event_config.rag_window_days)).timestamp()
+        supplied = followup.get("valid_until")
+        if (type(supplied) in (int, float)
+                and all((event.get("_market_witness") or {}).get("kind") == FX_REFERENCE_RETURN for event in events)):
+            deadline = min(deadline, supplied)
+        payload["followup"] = {**followup, "valid_until":
+            deadline}
+    category, policy = market_notice_route(payload, risk_alert=risk_alert, opportunity_review=opportunity_review,
+                                          email_mode=mode)
+    analysis_only = all((event.get('_market_witness') or {}).get('kind') in ('native_bank_pullback', FX_REFERENCE_RETURN)
+                        for event in events)
+    if analysis_only:
+        category = 'market_risk' if any(event.get('stance') == 'risk' for event in events) else 'market_opportunity'
+        policy = 'analysis_only'
+    if category == "market_opportunity":
+        payload["opportunity_review"] = True
+    step = signal_review_step(events, category) if mode == "daily_and_signals" and not analysis_only else None
+    if step:
+        from openinvest.core.runner.event_format import _source_clock
+        clocks = [f"来源报告时间 {_source_clock(source.get('published_at'))}，系统采集时间 {_source_clock(source.get('fetched_at'))}"
+                  for event in events for source in (event.get("sources") or [])[:4]]
+        if category == "market_opportunity" and risk_alert:
+            step = "本批亦有反向风险。" + step
+        note = "\n\n下一步：" + step
+        if clocks:
+            note += "\n" + "\n".join(list(dict.fromkeys(clocks))[:4])
+        payload["suggested_review"] = step
+        payload['plain'] += note
+        payload['html'] = render_markdown_email(payload['plain'], footer_label="Invest Event Watch",
+                                                link_hosts=_link_hosts(events, api_base_url))
+        payload['discord'] = payload['discord'].split("-#")[0].rstrip() + note
+    ident = outbox.enqueue(key, payload, category=category, policy=policy, now=now)
     if dispatch:
         outbox.flush(only_id=ident,now=now)
     return outbox.receipt(ident)
@@ -112,7 +176,7 @@ def _build_discord_text(
         lines.append(
             f"⚙️ 已自动触发委员会重跑：{api_base_url.rstrip('/')}/api/committee/{committee_task_id}"
         )
-    lines.append("-# 详情在邮件里；直接回复这条消息可让 AI 助手就地分析")
+    lines.append("-# 可向助手查看依据及后续分析状态。")
     return "\n".join(lines)
 
 

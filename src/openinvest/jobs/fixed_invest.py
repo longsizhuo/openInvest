@@ -33,8 +33,11 @@ def _daily_delivery(store, key, receipt, *, reused=True):
     summary=[f"投资委员会日报 {result.get('date','')}（摘要）",f"报告状态：{result['status']}"]
     refs=[]
     for symbol,verdict in result.get('verdicts',{}).items():
-        summary.append(f"{symbol}: {verdict.get('verdict','UNCLEAR')}；资格 {verdict.get('decision_status','unverified')}；核验 {(verdict.get('reasoning_review') or {}).get('status','not_provided')}")
-        if verdict.get('current_advice_valid'):
+        visible = verdict.get('verdict','UNCLEAR') if verdict.get('current_advice_valid') or verdict.get('holder_direction_display') else '待核'
+        summary.append(f"{symbol}: {visible}；资格 {verdict.get('decision_status','unverified')}；核验 {(verdict.get('reasoning_review') or {}).get('status','not_provided')}")
+        if verdict.get('holder_direction_display'):
+            refs.append({'symbol':symbol,'decision_id':verdict.get('decision_id'),'direction_only':True})
+        elif verdict.get('current_advice_valid'):
             refs.append({'symbol':symbol,'decision_id':verdict.get('decision_id')})
     summary.append('完整正文的邮件投递另有独立回执；未通过核验的提案仅供审计。')
     ident=box.enqueue(key,{'subject':f"openInvest 投资委员会日报 {result.get('date','')}",
@@ -86,47 +89,80 @@ def sentinel(*,since=None,max_news=20):
     with _file_lock(store.root/'.state/fixed_invest_sentinel'):
         from openinvest.services.news_collection import collect
         coverage=collect(store=store,since=since)
-        from openinvest.services.agent_queue import pending_news_items
-        from openinvest.services.source_reporting import from_input,reporting_use,GovernanceReads
+        from openinvest.services.agent_queue import pending_news_items, completed_news_statuses
+        from openinvest.services.source_reporting import from_input,reporting_use,GovernanceReads,GovernanceViewChanged
         from openinvest.core.config import load_config
+        from openinvest.core.evidence_eligibility import EvidenceIntegrityError
         now=datetime.now(timezone.utc);cutoff=now-timedelta(days=load_config().event.rag_window_days)
-        pending=pending_news_items(memory_root=store.root,include_expired=True)
+        pending = None
         views=GovernanceReads()
         eligible=[];unqualified=0;historical=0;time_unknown=0;unresolved=0
-        for item in pending:
-            if not (item.get('raw_meta') or {}).get('response_capture_id'):continue
-            source={**from_input(item),'provenance_json':json.dumps({**item.get('raw_meta',{}),'source_snapshot_id':item['source_snapshot_id']})}
-            policy=views.get(store.data_root)
-            if not reporting_use(store.data_root,source,policy=policy)['allowed']:unqualified+=1;continue
-            views.require_current(policy)
-            acquired=datetime.fromisoformat(item['fetched_at'].replace('Z','+00:00'))
-            if acquired.tzinfo is None:raise ValueError('Source acquisition timezone unavailable')
-            if acquired<cutoff:historical+=1;continue
-            # Capturing an old article now does not make its publication current.
-            # These API decoders have no verified revision timestamp: keep old or
-            # unknown publications for audit/review, including possible corrections.
-            # Never infer a recent revision merely from a mutable raw_meta field.
-            try:
-                published=datetime.fromisoformat(str(item.get('published_at')).replace('Z','+00:00'))
-                if published.tzinfo is None or published>acquired:raise ValueError('publication time unavailable')
-            except (ValueError,TypeError):time_unknown+=1;continue
-            if published<cutoff:historical+=1;continue
-            attempt_key='fixed_invest_source_'+item['source_snapshot_id']
-            if _receipt(store,attempt_key) is not None:unresolved+=1;continue
-            eligible.append(item)
-        eligible.sort(key=lambda item:item['fetched_at'])
-        selected=eligible[:max_news]
-        outcome={'status':'ok','ingested':0}
-        if selected:
-            # The pending backlog may be large. Recheck the small selected
-            # batch against one current view before claiming a paid attempt.
-            policy=views.get(store.data_root)
-            selected_count=len(selected)
-            selected=[item for item in selected if reporting_use(store.data_root,
-                {**from_input(item),'provenance_json':json.dumps({**item.get('raw_meta',{}),'source_snapshot_id':item['source_snapshot_id']})},
-                policy=policy)['allowed']]
-            unqualified+=selected_count-len(selected)
-            views.require_current(policy)
+        selected=[]
+        try:
+            pending = pending_news_items(memory_root=store.root, include_expired=True)
+            # Backlog qualification is provisional until the bounded use-time recheck.
+            provisional = views.get(store.data_root) if pending else None
+            for item in pending:
+                if not (item.get('raw_meta') or {}).get('response_capture_id'):
+                    continue
+                source={**from_input(item),'provenance_json':json.dumps({**item.get('raw_meta',{}),'source_snapshot_id':item['source_snapshot_id']})}
+                if not reporting_use(store.data_root, source, policy=provisional)['allowed']:
+                    unqualified += 1
+                    continue
+                acquired=datetime.fromisoformat(item['fetched_at'].replace('Z','+00:00'))
+                if acquired.tzinfo is None:
+                    raise ValueError('Source acquisition timezone unavailable')
+                if acquired < cutoff:
+                    historical += 1
+                    continue
+                # Capturing an old article now does not make its publication current.
+                # These API decoders have no verified revision timestamp: keep old or
+                # unknown publications for audit/review, including possible corrections.
+                # Never infer a recent revision merely from a mutable raw_meta field.
+                try:
+                    published=datetime.fromisoformat(str(item.get('published_at')).replace('Z','+00:00'))
+                    if published.tzinfo is None or published > acquired:
+                        raise ValueError('publication time unavailable')
+                except (ValueError, TypeError):
+                    time_unknown += 1
+                    continue
+                if published < cutoff:
+                    historical += 1
+                    continue
+                attempt_key='fixed_invest_source_'+item['source_snapshot_id']
+                if _receipt(store, attempt_key) is not None:
+                    unresolved += 1
+                    continue
+                eligible.append(item)
+            eligible.sort(key=lambda item:item['fetched_at'])
+            selected=eligible[:max_news]
+            outcome={'status':'ok','ingested':0}
+            if selected:
+                # The pending backlog may be large. Recheck the small selected
+                # batch against one current view before claiming a paid attempt.
+                policy=views.get(store.data_root)
+                selected_count=len(selected)
+                selected=[item for item in selected if reporting_use(store.data_root,
+                    {**from_input(item),'provenance_json':json.dumps({**item.get('raw_meta',{}),'source_snapshot_id':item['source_snapshot_id']})},
+                    policy=policy)['allowed']]
+                unqualified+=selected_count-len(selected)
+                views.require_current(policy)
+        except EvidenceIntegrityError as error:
+            # No potentially paid work or source claim has occurred yet.
+            if isinstance(error, GovernanceViewChanged):
+                status, reason = 'deferred', 'source_governance_requires_current_view_before_normalization'
+            else:
+                status, reason = 'review_required', 'source_integrity_failure_before_normalization'
+            return {'status':status,'coverage':coverage,
+                    'normalized':{'status':status,'ingested':0},
+                    'failure_reasons':[reason],
+                    'selection_complete':False,'pending_sources_observed':len(pending) if pending is not None else None,
+                    'remaining_current_sources':None,
+                    'unqualified_sources_not_sent_to_models':unqualified,
+                    'historical_sources_retained_for_audit':historical,
+                    'unknown_publication_time_retained_for_review':time_unknown,
+                    'unresolved_sources_not_regenerated':unresolved,
+                    'normalization_attempts_started':0,'new_model_calls':0,'host_agent_calls':0}
         if selected:
             from openinvest.services.event_ingest import ingest_events
             for item in selected:
@@ -134,12 +170,25 @@ def sentinel(*,since=None,max_news=20):
                     'source_snapshot_id':item['source_snapshot_id']})
             # Claim before a potentially paid call. Interrupted/partial batches
             # stay visible for reconciliation, never automatic paid regeneration.
-            outcome=ingest_events([{'title':item['title'],'url':item['url'],'source_snapshot_id':item['source_snapshot_id']} for item in selected],ingested_by='scheduled-backend')
-            still_pending={item['source_snapshot_id'] for item in pending_news_items(memory_root=store.root,include_expired=True)}
+            def authorize_source_use(items):
+                from openinvest.services.source_reporting import from_item
+                # Linearize admission with revocation. Once admitted, a call is
+                # in flight; never hold the governance lock across network I/O.
+                with _file_lock(store.data_root / 'integrity/governance'):
+                    current = views.get(store.data_root)
+                    if any(not reporting_use(store.data_root, from_item(item), policy=current)['allowed'] for item in items):
+                        raise EvidenceIntegrityError('source_no_longer_qualified_for_scheduled_normalization')
+                    views.require_current(current)
+
+            outcome=ingest_events([{'title':item['title'],'url':item['url'],'source_snapshot_id':item['source_snapshot_id']} for item in selected],
+                                  ingested_by='scheduled-backend', authorize_source_use=authorize_source_use)
+            dispositions = completed_news_statuses([item['source_snapshot_id'] for item in selected], memory_root=store.root)
             for item in selected:
                 pending_id=item['source_snapshot_id']
-                phase='unresolved' if pending_id in still_pending else 'acknowledged'
-                store.state_update('fixed_invest_source_'+pending_id,lambda old,phase=phase:({**old,'phase':phase,'result_status':outcome.get('status')},None))
+                disposition = dispositions.get(pending_id)
+                phase = 'acknowledged' if disposition else 'unresolved'
+                store.state_update('fixed_invest_source_'+pending_id,lambda old,phase=phase,disposition=disposition:(
+                    {**old,'phase':phase,'source_disposition':disposition,'result_status':outcome.get('status')},None))
                 if phase=='unresolved':unresolved+=1
         # The main scheduler owns RSS/search adapters and the independent price
         # sentinel. This task owns only the captured provider queue above.
@@ -150,7 +199,8 @@ def sentinel(*,since=None,max_news=20):
         if unresolved:reasons.append('source_normalization_requires_reconciliation_no_automatic_regeneration')
         if time_unknown:reasons.append('source_publication_time_unknown_requires_review')
         return {'status':status,'coverage':coverage,'normalized':outcome,'failure_reasons':reasons,
-                'remaining_current_sources':max(0,len(eligible)-len(selected)),
+                'remaining_current_sources':max(0,len(eligible)-max_news),
+                'backlog_count_basis':'provisional_qualification',
                 'unqualified_sources_not_sent_to_models':unqualified,'historical_sources_retained_for_audit':historical,
                 'unknown_publication_time_retained_for_review':time_unknown,'unresolved_sources_not_regenerated':unresolved,
                 'host_agent_calls':0}

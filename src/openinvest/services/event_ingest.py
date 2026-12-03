@@ -27,7 +27,7 @@ _STANCES = {"risk", "opportunity", "neutral"}
 _SEVERITIES = {"low", "mid", "high"}
 
 
-def ingest_events(items: List[Dict[str, Any]], *, ingested_by: str = "host-agent") -> Dict[str, Any]:
+def ingest_events(items: List[Dict[str, Any]], *, ingested_by: str = "host-agent", authorize_source_use=None) -> Dict[str, Any]:
     """把 agent 提供的原始新闻批量走归一化管道入库。
 
     Args:
@@ -113,6 +113,8 @@ def ingest_events(items: List[Dict[str, Any]], *, ingested_by: str = "host-agent
             "ts": f.get("ts") or item.published_at or "",
         }, offset=0)
         ne.raw_item = item
+        if authorize_source_use:
+            authorize_source_use([item])
         ne.embedding = embed_text(ne.event["one_line_claim"])
         normalized.append(ne)
     plain = [i for i in unseen if id(i) not in fields]
@@ -129,7 +131,8 @@ def ingest_events(items: List[Dict[str, Any]], *, ingested_by: str = "host-agent
         rejected = [i.url for i in plain]
         plain = []
     if plain:
-        llm_events = normalize(plain,reuse_store=store)
+        options = {"authorize_source_use": authorize_source_use} if authorize_source_use else {}
+        llm_events = normalize(plain, reuse_store=store, **options)
         if not llm_events:
             # normalize 空返回 = 缺 LLM key 或全批失败——对 agent 必须显式，不能装成功
             from openinvest.utils.llm import get_llm_config_safe
@@ -150,6 +153,8 @@ def ingest_events(items: List[Dict[str, Any]], *, ingested_by: str = "host-agent
         ne.event["ingested_by"] = ingested_by  # normalizer 输出全来自 LLM——溯源在入库前注入
         options={'embedding':ne.embedding}
         if getattr(ne,'reused',False):options['reuse_extraction']=True
+        if authorize_source_use:
+            authorize_source_use([ne.raw_item])
         observation=store.write_news_observation(ne.event,ne.raw_item,**options)
         from openinvest.services.agent_queue import acknowledge_news_source
         snapshot=(getattr(ne.raw_item,"raw_meta",{}) or {}).get("source_snapshot_id")

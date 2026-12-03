@@ -76,7 +76,7 @@ jobs:
         # 强制分层契约：jobs / connectors / scripts 不能直接 import core.committee
         # 跳过 shared input loaders（如 load_wealth_context_view）。配置见 pyproject.toml
         # [tool.importlinter]。允许 list 也在那里维护。
-        run: uv run lint-imports --no-cache
+        run: uv run --group dev lint-imports --no-cache
 
       - name: 计算层纯度 AST 守卫（ADR-026：纯模块禁外部 IO 库 + 时钟）
         # import-linter 只能封内部模块（外部包不进 grimp 图）——yfinance/requests/
@@ -132,6 +132,9 @@ jobs:
           uv run python -c "from openinvest.services.research_bundle import get_research_bundle, resolve_research_view; from openinvest.calc.research_plan import preview_constrained_plan"
           uv run python -c "import openinvest.core.decision_evidence, openinvest.core.evidence_eligibility, openinvest.core.evaluation_protocol, openinvest.core.learning_control, openinvest.core.rule_audit; import openinvest.services.review_plans, openinvest.services.decision_quality, openinvest.services.restore_guard, openinvest.services.integrity_status, openinvest.services.event_replication, openinvest.services.news_identity, openinvest.services.operational_recovery; import openinvest.jobs.learning_review"
           uv run python -c "from openinvest.core.committee import parse_cio_memo, AGENT_UNAVAILABLE_MARKER"
+          uv run python -c "import openinvest.services.bank_cost_opportunity, openinvest.services.jd_gold_quote, openinvest.services.native_bank_calendar"
+          uv run python -c "import openinvest.jobs.sentinel_market_data, openinvest.utils.market_transport, openinvest.core.historical_decision"
+          uv run python -c "import openinvest.services.notification_signals, openinvest.services.review_plan_conditions, openinvest.services.review_plan_delivery"
           uv run python -c "from openinvest.core.committee.evidence import cio_source_context"
           uv run python -c "import openinvest.services.position_facts; import openinvest.calc.position_scenarios; import openinvest.core.committee.scenarios; import openinvest.core.committee.role_health; import openinvest.calc.risk_context, openinvest.utils.market_observation, openinvest.calc.risk_observations, openinvest.core.committee.reasoning_quality, openinvest.services.reasoning_review, openinvest.services.notification_outbox, openinvest.services.email_budget, openinvest.services.analysis_dispatch, openinvest.services.news_collection, openinvest.services.source_reporting, openinvest.services.historical_evidence, openinvest.core.ledger_provenance, openinvest.services.ledger_evidence, openinvest.services.balance_observations, openinvest.services.estimate_resolution, openinvest.jobs.notification_delivery, openinvest.jobs.fixed_invest"
           uv run python -c "from openinvest.core.config import effective_api_config, set_persisted_override, clear_persisted_override, API_SETTABLE, DCAConfig"
@@ -157,6 +160,8 @@ jobs:
           uv run python -c "from openinvest.services.holdings_digest import build_holdings_digest, render_digest_md"
           uv run python -c "from openinvest.services.rebalance_plan import build_rebalance_plan"
           uv run python -c "from openinvest.services.price_alerts import evaluate_symbol, fetch_quote"
+          uv run python -c "from openinvest.services.native_bank_capture import extract_bank_posting, stage_bank_posting, publish_reviewed_posting"
+          uv run python -c "from openinvest.services.native_bank_tape import daily_bank_pairs, final_bank_posting, stage_completed_tape, publish_reviewed_tape"
           uv run python -c "from openinvest.core.memory_store import append_jsonl, _file_lock"
           uv run python -c "from openinvest.services.maintenance import cleanup, plan_bak"
           uv run python -c "from openinvest.skill_cmds.maintenance_cmds import cmd_maintenance"
@@ -224,7 +229,7 @@ jobs:
           uv run python -c "from openinvest.core.committee.debate_calc import _extract_signal_strength, _check_convergence, _format_debate_history"
           uv run python -c "from openinvest.core.runner.intervention_rules import rule_family, _extract_regime_label"
           uv run python -c "from openinvest.core.runner.event_format import format_event_brief"
-          uv run python -c "from openinvest.core.decision_calc import summarize_decisions, _vid_matches, _match_trades"
+          uv run python -c "from openinvest.core.decision_calc import summarize_decisions, decision_trade_evidence"
 
       - name: uv build 打包烟测（issue #179 P2：打包断裂别等发版才发现）
         # PR 阶段零打包验证曾让 "uv sync 缺 PYPI_README.md 就炸" 的问题活到 Docker build

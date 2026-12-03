@@ -35,13 +35,10 @@ from openinvest.services.event_normalizer import NormalizedEvent, normalize
 from openinvest.services.event_trigger import trigger_for_new_events
 from openinvest.services.news_sources import SOURCE_HEALTH_STATE, fetch_all
 from openinvest.services.news_sources.rss_feed import load_feeds
+from openinvest.services.symbol_map import news_symbols_for
 
 log = logging.getLogger(__name__)
 
-# "是否持金"语义白名单（合理常量，不是用户持仓硬编码——持仓列表始终动态读 PM）：
-# 金期货 / 美澳中各地金 ETF。命中任一才追加黄金常驻 queries（anti-noise：
-# 不持金的用户不抓金新闻）。
-_GOLD_PROXY_SYMBOLS = {"GC=F", "GLD", "IAU", "PMGOLD.AX", "518880.SS"}
 # 黄金常驻 queries（待办5）：央行购金 / ETF 流向是金价"基本面"，但属低频宏观事件，
 # 普通 per-symbol query 抓不到，需要显式关键词
 _GOLD_STANDING_QUERIES = ["central bank gold purchases", "gold ETF flows"]
@@ -65,12 +62,12 @@ def _load_user_context() -> Dict[str, Any]:
 
     返回 dict 即可，不要把 PM 实例直接传出去（避免 caller 误改持仓）
     """
+    from openinvest.core.portfolio_manager import MemoryNotInitialized, PortfolioManager
     try:
-        from openinvest.core.portfolio_manager import PortfolioManager
         pm = PortfolioManager()
-    except Exception as e:
-        log.warning(f"PortfolioManager 不可用，event_watch 用空上下文: {e}")
-        return {"holdings": [], "watching": [], "queries": []}
+    except MemoryNotInitialized:
+        log.info("watch_context_unavailable", extra={"reason": "ledger_uninitialized"})
+        return {"status": "uninitialized", "holdings": [], "watching": [], "queries": []}
 
     holdings = [h.get("symbol") for h in pm.holdings.all() if h.get("symbol")]
     watching = [a.get("symbol") for a in (pm.strategy.get("target_assets") or [])
@@ -83,7 +80,7 @@ def _load_user_context() -> Dict[str, Any]:
         queries.append(f"{sym} news")
     queries.extend(_MACRO_STANDING_QUERIES)  # 与持仓无关，每轮都搜（issue #211）
     # 持金/关注金 → 追加黄金常驻 queries（央行购金等低频宏观事件靠关键词才抓得到）
-    if (set(holdings) | set(watching)) & _GOLD_PROXY_SYMBOLS:
+    if any('GC=F' in news_symbols_for(symbol) for symbol in set(holdings) | set(watching)):
         queries.extend(_GOLD_STANDING_QUERIES)
 
     return {
@@ -114,7 +111,8 @@ def _rss_prefilter(items: List["RawNewsItem"], watched: List[str]) -> List["RawN
     """只过滤泛市场 wire 条目——rss:* 与 akshare:*（ddgs/yfinance 通道本就按持仓定向）。"""
     terms: List[str] = [k.lower() for k in _MACRO_KEYWORDS]
     for sym in watched:
-        terms.extend(a.lower() for a in _SYMBOL_ALIASES.get(sym, []))
+        for reference in news_symbols_for(sym):
+            terms.extend(a.lower() for a in _SYMBOL_ALIASES.get(reference, []))
         root = sym.split(".")[0].split("=")[0].lower()
         terms.extend({sym.lower(), root} if len(root) >= 2 else {sym.lower()})
     kept = []

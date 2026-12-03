@@ -189,12 +189,15 @@ def test_sentinel_backlog_shares_governance_parses_but_withdrawal_still_precedes
     monkeypatch.setattr(source_reporting,'reporting_use',checked)
     calls=[]
     monkeypatch.setattr('openinvest.services.event_ingest.ingest_events',lambda items,**kwargs:calls.append(items) or {'status':'ok','ingested':0})
+    result=jobs.sentinel()
+    assert len(calls)==1
     if withdraw_during_read:
-        with pytest.raises(EvidenceIntegrityError,match='governance changed'):jobs.sentinel()
-        assert not calls and not list((owner/'memory/.state').glob('fixed_invest_source_*.json'))
+        revoked = json.loads(checks[1]['provenance_json'])['source_snapshot_id']
+        assert not any(item['source_snapshot_id']==revoked for item in calls[0])
+        assert not (owner/'memory/.state'/('fixed_invest_source_'+revoked+'.json')).exists()
+        assert len(parses)==2
     else:
-        result=jobs.sentinel()
-        assert len(parses)==1 and len(calls)==1 and len(calls[0])==20
+        assert len(parses)==1 and len(calls[0])==20
         assert result['unresolved_sources_not_regenerated']==20
 
 
