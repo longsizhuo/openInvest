@@ -229,10 +229,10 @@ def _fields_to_out(out: Dict[str, Any], fields: Dict[str, Any]) -> None:
     except (TypeError, ValueError):
         out["reentry_price"] = None
     rc = fields.get("reentry_condition")
-    rc = str(rc).strip() if rc else None
+    rc = rc.strip() if isinstance(rc, str) else None
     out["reentry_condition"] = rc if (rc and rc.upper() != "N/A") else None
     ep = fields.get("expected_path")
-    ep = str(ep).strip() if ep else None
+    ep = ep.strip() if isinstance(ep, str) else None
     out["expected_path"] = ep if (ep and ep.upper() != "N/A") else None
 
 

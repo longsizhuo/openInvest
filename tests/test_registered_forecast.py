@@ -12,6 +12,7 @@ from openinvest.core.learning_control import ResearchJournal
 from openinvest.core.memory_store import MemoryStore
 from openinvest.core.runner.session import run_committee_for_symbol
 from openinvest.utils import llm
+from tests.integrity_helpers import exit_alternatives
 from tests.test_evaluation_protocol import protocol as evaluation_protocol
 
 
@@ -36,10 +37,12 @@ def test_bound_market_target_survives_real_committee_review_and_persistence(tmp_
               "final_start": start.isoformat(), "final_end": end.isoformat(), "model_version": "fixture-model"}
     market = {"instrument": symbol, "currency": "AUD", "unit": "share", "feed": "fixture-feed",
               "roll_rule": "fixed", "horizon_sessions": 5}
+    offsets = [0] if reply_kind == "text" else [0, 1, 2, 5, 6, 7]
+    calendar = [(start + timedelta(days=offset)).isoformat() for offset in offsets]
     protocol = {**market, "schema": "openinvest.shadow_score.v1", "designation": "prospective",
                 "candidate_id": "role-target", "model_version": "fixture-model",
                 "version_sha256": {"code": decision_evidence.code_version()}, "slots": [0],
-                "calendar": [start.isoformat()], "blocks": [[start.isoformat(), end.isoformat()]],
+                "calendar": calendar, "blocks": [[start.isoformat(), end.isoformat()]],
                 "deadline_seconds": 60, "frozen_at": frozen_at.isoformat(), "stop_at": end.isoformat()}
     quote = {"instrument": symbol, "currency": "AUD", "unit": "share", "feed": "fixture-feed",
              "mark": 100, "session": 0, "received_at": start.isoformat()}
@@ -76,20 +79,17 @@ def test_bound_market_target_survives_real_committee_review_and_persistence(tmp_
                 analyst_scope = prompt.split("=== REGISTERED MARKET QUESTION ===\n", 1)[1].split("\n", 1)[1]
                 registered = json.JSONDecoder().raw_decode(analyst_scope)[0]
                 assert registered["target"] == target and registered["anchor_mark"] == quote["mark"]
+                assert registered["forecast_endpoint"] == (calendar[5] if len(calendar) > 5 else None)
             if self.role != "cio":
                 return "SIGNAL: unknown\nMARKET_RISK: ordinary\nLIQUIDITY: unknown\nSTRENGTH: 3\nONE_LINER: fixture"
             market_scope = prompt.split("=== REGISTERED FORECAST TARGET ===\n", 1)[1].split("\n", 1)[1]
             assert json.JSONDecoder().raw_decode(market_scope)[0]["target"] == target
-            market = {"direction": "bullish", "horizon": "five sessions"}
+            market = {"event": "terminal_return", "direction": "bullish", "horizon": "five sessions"}
             if reply_kind != "omitted_scope":
                 market["forecast_target"] = dict(target)
             if reply_kind == "different_scope":
                 market["forecast_target"]["currency"] = "USD"
-            alternatives = [
-                {"kind": kind, "market_evaluation": "unknown", "applicability": "unknown",
-                 "exit_intent": {"REDUCE_RISK": "risk_reduction", "TACTICAL_REENTRY": "tactical_reentry"}.get(kind)}
-                for kind in ("HOLD_EXISTING", "ADD", "REDUCE_RISK", "TACTICAL_REENTRY")
-            ]
+            alternatives = exit_alternatives()
             clock[0] += timedelta(seconds=5)
             if reply_kind == "text":
                 return ("VERDICT: HOLD\nCONFIDENCE: 0.6\nDOMINANT_VIEW: quant\nSUGGESTED_ALLOC_CNY: 0\n"

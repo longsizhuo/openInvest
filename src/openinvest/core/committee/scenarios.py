@@ -335,7 +335,7 @@ def narrative_schema_errors(fields):
         if value is not None and not isinstance(value,dict):fail(name);continue
         if value is None or (not value and name != 'reassessment_plan'):
             continue
-        allowed=({'direction','horizon','support','counterevidence','execution_data_gaps','forecast_target'} if name=='market_assessment'
+        allowed=({'event','direction','horizon','support','counterevidence','execution_data_gaps','forecast_target'} if name=='market_assessment'
                  else {'conditions','logic','expires_at','replaces_plan_id','change_reason'})
         if name in ('review_plan','reassessment_plan'):
             allowed.add('next_bank_posting')
@@ -363,6 +363,7 @@ def narrative_schema_errors(fields):
                 reason = value.get('change_reason')
                 if not isinstance(reason, str) or not reason.strip():
                     fail(name+'.change_reason')
+            if name == 'reassessment_plan' or 'expires_at' in value:
                 expiry = value.get('expires_at')
                 try:
                     if not isinstance(expiry, str) or datetime.fromisoformat(expiry).utcoffset() is None:

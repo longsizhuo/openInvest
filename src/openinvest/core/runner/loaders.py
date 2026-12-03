@@ -179,10 +179,8 @@ def load_committee_history(symbol, period, store, *, fetch, as_of=None, include_
                 from openinvest.services.native_bank_capture import load_published_bank_prefix
 
                 intraday = load_published_bank_prefix(store, quote, as_of=cutoff)
-                if len(intraday) > 1:
+                if intraday:
                     frame.attrs["native_bank_intraday_quotes"] = intraday
-                else:
-                    intraday = []
                 posting = (
                     format_current_bank_entry_evidence(
                         quote, prior_completed=earlier_postings, intraday_postings=intraday,

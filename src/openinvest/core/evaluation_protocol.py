@@ -84,8 +84,15 @@ def prepare_forecast_evaluation(root: Path, symbol, model, code, request, now):
             if entry["origin"] != "prospective" or not policy.allows(prefix + suffix, payload, "evaluate") or not (
                     earliest <= timestamp(entry["reviewed_at"]) <= latest):
                 raise ValueError("forecast source is not independently captured and eligible")
+        # A horizon counts sessions in the frozen calendar. A truncated calendar
+        # leaves the endpoint unknown, including when the horizon spans a holiday.
+        horizon = target["horizon_sessions"]
+        dates = [timestamp(value) for value in protocol["calendar"][session:session + horizon + 1]]
+        if any(b <= a for a, b in zip(dates, dates[1:])):
+            raise ValueError("forecast calendar sessions must increase")
+        endpoint = dates[-1].isoformat() if len(dates) == horizon + 1 else None
         return {"protocol_sha256": protocol_sha, "session": session, "target": target,
-                "anchor_mark": mark, "anchor_received_at": received.isoformat()}
+                "anchor_mark": mark, "anchor_received_at": received.isoformat(), "forecast_endpoint": endpoint}
     except (AttributeError, IndexError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
         raise ValueError("forecast evaluation has no verified preregistration or as-of anchor") from exc
 
@@ -96,7 +103,9 @@ def retain_bound_forecast_target(proposal, evaluation=None):
     if not isinstance(market, dict) or "forecast_target" not in market:
         return
     target = market["forecast_target"]
-    if not valid_forecast_target(target) or target != (evaluation or {}).get("target"):
+    if (market.get("event") != "terminal_return"
+            or market.get("direction") not in ("bullish", "bearish", "uncertain", "unknown")
+            or not valid_forecast_target(target) or target != (evaluation or {}).get("target")):
         proposal["market_assessment"] = {key: value for key, value in market.items() if key != "forecast_target"}
 
 

@@ -11,12 +11,17 @@ from openinvest.core.committee.cio_parse import proposal_text_fields
 from openinvest.core.evidence_eligibility import digest
 
 POLICY="cio_reasoning_quality_v6"
-REVIEW_SCHEMA_VERSION = 3
+REVIEW_SCHEMA_VERSION = 4
 CHECKS={"source_attribution","time_and_units","arithmetic","internal_consistency",
         "constraint_authority","exit_purpose","probability_event_definition"}
 CODES={"source_misquotation","unsupported_case_fact","arithmetic_or_unit_error","internal_contradiction",
        "invented_user_constraint","risk_exit_mixed_with_tactical","terminal_as_first_touch","analysis_contract_missing"}
-REQUIRED_ALTERNATIVES={"HOLD_EXISTING","ADD","REDUCE_RISK","TACTICAL_REENTRY"}
+EXIT_INTENTS = {
+    "REDUCE_RISK": "risk_reduction",
+    "THESIS_EXIT": "thesis_invalidated",
+    "TACTICAL_REENTRY": "tactical_reentry",
+    "LIQUIDITY_EXIT": "liquidity_need",
+}
 ASSERTION_SCOPES={'observed_case_fact','account_measurement','constraint_authority',
                   'evidence_independence','formal_event_relation','protocol_structure'}
 _RISK_PLAN_CHECKS = {"source_attribution", "time_and_units", "trigger_semantics", "constraint_authority"}
@@ -29,6 +34,7 @@ Correct HOLD may pass. Unknown loss tolerance only forbids claiming it is known;
 Use account.cash (or its currency-specific source), account.future_cash_need, account.loss_budget, account.quantity and account.valuation separately. A sourced verified_zero is zero in its stated unit and scope. A sourced explicitly_absent records an explicit declaration in its stated scope. Unknown covers missing or unqualified evidence and cannot establish either. A loss budget is an amount with a scope; a scenario loss describes a hypothetical price move. Market liquidity cannot establish the user's payment schedule. Reject only the unsupported personal premise, quoting that premise and the matching field from the supplied account evidence. Preserve the supported market view and its counterevidence. A conditional example that awaits user confirmation is distinct from using an assumption about the user to justify today's decision.
 For a disputed number, use the source ID and verbatim text together. Check product, currency, unit, side, observation time, availability and sampling granularity before claiming an observed fact. A model assumption or research plan may establish what was proposed. Its conditions establish neither account facts nor a market observation.
 Unknown first-touch probability permits an explicitly conditional tactical plan. Risk reduction need not promise a lower repurchase.
+Review each exit alternative against its own stated purpose, support and counterevidence. Only tactical reentry relies on a repurchase path. A terminal price direction, touching a level before expiry, and clearing a cost-inclusive break-even level are separate events. Check each claimed event against its own horizon, price side and comparison. The chosen exit can differ from the terminal market forecast.
 Model-proposed levels are not existing user stop rules. Missing a stop does not establish that holding is safe.
 Separate market/account observations from analyst interpretations and generated review plans. Quote existence does not prove truth.
 Use the prior_decision source to explain continuity in reasoning. Support current market facts, account facts, executions and authority with their respective current sources.
@@ -484,25 +490,59 @@ def parse_review(raw:str,request:dict) -> dict:
 
 
 def alternative_contract(proposal:dict, *, schema_version=REVIEW_SCHEMA_VERSION) -> dict:
-    if type(schema_version) is not int or schema_version not in (2, REVIEW_SCHEMA_VERSION):
+    if type(schema_version) is not int or schema_version not in (2, 3, REVIEW_SCHEMA_VERSION):
         return {"valid":False,"reason":"unsupported_verifier_contract"}
     alternatives=proposal.get("alternatives")
     if not isinstance(alternatives,list):return {"valid":False,"reason":"typed_alternatives_missing"}
-    allowed=REQUIRED_ALTERNATIVES|{"THESIS_EXIT","LIQUIDITY_EXIT"}
+    allowed = {"HOLD_EXISTING", "ADD"} | EXIT_INTENTS.keys()
     if any(not isinstance(entry,dict) or not isinstance(entry.get("kind"),str)
            or entry["kind"] not in allowed for entry in alternatives):
         return {"valid":False,"reason":"alternative_kind"}
     kinds=[entry["kind"] for entry in alternatives]
-    if not REQUIRED_ALTERNATIVES<=set(kinds) or len(kinds)!=len(set(kinds)):
+    required = allowed - {"LIQUIDITY_EXIT"}
+    if schema_version < 4:
+        required.remove("THESIS_EXIT")
+    if not required <= set(kinds) or len(kinds) != len(set(kinds)):
         return {"valid":False,"reason":"alternative_coverage_or_duplicates"}
     for entry in alternatives:
-        if not isinstance(entry,dict) or entry.get("applicability") not in ("applicable","not_applicable","unknown"):
+        if entry.get("applicability") not in ("applicable","not_applicable","unknown"):
             return {"valid":False,"reason":"alternative_applicability"}
-        if schema_version == REVIEW_SCHEMA_VERSION and entry.get("market_evaluation") not in (
+        if schema_version >= 3 and entry.get("market_evaluation") not in (
                 "favorable", "unfavorable", "mixed", "unknown"):
             return {"valid":False,"reason":"alternative_market_evaluation","kind":entry["kind"]}
-        expected={"REDUCE_RISK":"risk_reduction","TACTICAL_REENTRY":"tactical_reentry", "THESIS_EXIT":"thesis_invalidated","LIQUIDITY_EXIT":"liquidity_need"}.get(entry["kind"])
-        if expected and entry.get("exit_intent")!=expected:return {"valid":False,"reason":"alternative_exit_intent"}
+        expected = EXIT_INTENTS.get(entry["kind"])
+        if (expected or schema_version >= 4) and entry.get("exit_intent") != expected:
+            return {"valid": False, "reason": "alternative_exit_intent", "kind": entry["kind"]}
+        if expected and schema_version >= 4:
+            for key in ("support", "counterevidence"):
+                evidence = entry.get(key)
+                items = evidence if isinstance(evidence, list) else [evidence]
+                if not items or not all(isinstance(item, str) and item.strip() for item in items):
+                    return {"valid": False, "reason": "alternative_" + key, "kind": entry["kind"]}
+    if schema_version < 4:
+        return {"valid": True}
+
+    market = proposal.get("market_assessment")
+    if (not isinstance(market, dict)
+            or market.get("event") != "terminal_return"
+            or market.get("direction") not in ("bullish", "bearish", "uncertain", "unknown")
+            or not isinstance(market.get("horizon"), str) or not market["horizon"].strip()):
+        return {"valid": False, "reason": "market_forecast_binding"}
+    action = proposal.get("verdict")
+    if action not in ("BUY", "ACCUMULATE", "HOLD", "TRIM", "SELL", "UNCLEAR"):
+        return {"valid": False, "reason": "chosen_action_missing"}
+    intent = proposal.get("exit_intent")
+    if action in ("TRIM", "SELL"):
+        if not any(intent == EXIT_INTENTS[kind] for kind in kinds if kind in EXIT_INTENTS):
+            return {"valid": False, "reason": "chosen_exit_intent"}
+        if intent == "tactical_reentry":
+            if proposal.get("trim_reason") in ("stop_loss", "concentration"):
+                return {"valid": False, "reason": "tactical_exit_reason_conflict"}
+            if not all(isinstance(proposal.get(key), str) and proposal[key].strip()
+                       for key in ("reentry_condition", "expected_path")):
+                return {"valid": False, "reason": "tactical_exit_path_missing"}
+    elif intent is not None:
+        return {"valid": False, "reason": "chosen_exit_intent"}
     return {"valid":True}
 
 

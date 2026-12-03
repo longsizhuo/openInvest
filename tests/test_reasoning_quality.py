@@ -268,9 +268,10 @@ def test_unavailable_review_does_not_override_input_failure_or_claim_judgment_er
 
 
 def test_risk_reduction_and_conditional_tactical_plan_can_both_be_applicable():
-    proposal={"alternatives":[{"kind":kind,"market_evaluation":"unknown","applicability":"unknown" if kind=="TACTICAL_REENTRY" else "applicable",
-        "exit_intent":{"REDUCE_RISK":"risk_reduction","TACTICAL_REENTRY":"tactical_reentry"}.get(kind)}
-        for kind in ["HOLD_EXISTING","ADD","REDUCE_RISK","TACTICAL_REENTRY"]]}
+    from tests.integrity_helpers import exit_alternatives
+    proposal={"verdict":"TRIM","exit_intent":"risk_reduction","alternatives":exit_alternatives(applicability="applicable"),
+              "market_assessment":{"event":"terminal_return","direction":"uncertain","horizon":"five sessions"}}
+    proposal["alternatives"][-1]["applicability"] = "unknown"
     assert alternative_contract(proposal)["valid"]
     proposal["alternatives"][2]["exit_intent"]="tactical_reentry"
     assert not alternative_contract(proposal)["valid"]
