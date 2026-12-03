@@ -1105,6 +1105,30 @@ def load_context(
     return payload
 
 
+def _bank_decision_clocks(inputs, final, completed_at):
+    """Seal the clock of each proposed review against the exact prepared posting."""
+    from openinvest.calc.decision_clock import DecisionClock
+    from openinvest.utils.market_observation import native_bank_posting_deadline, utc_time
+
+    quote = inputs["native_bank_quote"]
+    published = datetime.fromisoformat(quote["observed_at"])
+    received = datetime.fromisoformat(quote["received_at"])
+    quote_expiry = native_bank_posting_deadline(published)
+    evaluation = inputs.get("forecast_evaluation") or {}
+    assessment = final.get("market_assessment")
+    endpoint = None
+    if isinstance(assessment, dict) and evaluation and assessment.get("forecast_target") == evaluation["target"]:
+        endpoint = utc_time(evaluation.get("forecast_endpoint"))
+    reviews = {name: utc_time(plan.get("expires_at"))
+               for name in ("review_plan", "risk_review_plan", "reassessment_plan")
+               if isinstance(plan := final.get(name), dict) and plan}
+    # Even an assessment without a review plan retains its original quote clock.
+    return {name: DecisionClock(source_published_at=published, system_visible_at=received,
+                                decision_completed_at=completed_at, quote_expires_at=quote_expiry,
+                                review_expires_at=expiry, forecast_endpoint=endpoint).as_dict()
+            for name, expiry in (reviews or {"market_assessment": None}).items()}
+
+
 def record_decision(
     memory_root: Path,
     symbol: str,
@@ -1149,6 +1173,8 @@ def record_decision(
         "source_validity": "pending_review",
         "allowed_uses": ["audit"],
     }
+    if prepared_context is not None and prepared_context["inputs"].get("native_bank_quote") is not None:
+        payload["decision_clocks"] = _bank_decision_clocks(prepared_context["inputs"], final, recorded_at)
     record = _write_once(Path(memory_root) / ".evidence/decisions" / f"{decision_id}.json", payload)
     if not historical and not defer_generation:
         _activate_sealed_decision(memory_root, record)

@@ -65,6 +65,45 @@ def _write_current_quote(store, at):
     return quote, key
 
 
+@pytest.mark.parametrize("has_plans", [True, False])
+def test_sealed_bank_decision_retains_independent_deadlines_after_posting_expiry(
+        tmp_path, native_bank_session_clock, has_plans):
+    from openinvest.core.decision_evidence import load_context, prepare_context, record_decision
+
+    store = MemoryStore(tmp_path / "memory")
+    published = native_bank_session_clock[0]
+    quote, _ = _write_current_quote(store, published)
+    target = {"instrument": SYMBOL, "currency": "CNY", "unit": "g", "feed": quote["source_id"],
+              "roll_rule": "fixed", "horizon_sessions": 5, "anchor_sha256": "a" * 64}
+    endpoint = (published + timedelta(days=7)).isoformat()
+    prepared = prepare_context(store.root, SYMBOL, {
+        "native_bank_quote": quote, "forecast_evaluation": {"target": target, "forecast_endpoint": endpoint},
+    })
+    frozen = load_context(store.root, prepared["context_id"], SYMBOL)
+    native_bank_session_clock[0] += timedelta(minutes=26)
+    decision = {"verdict": "HOLD", "market_assessment": {"event": "terminal_return", "direction": "bearish"}}
+    if has_plans:
+        decision["market_assessment"]["forecast_target"] = target
+        for name, hours in (("review_plan", 1), ("risk_review_plan", 2)):
+            decision[name] = {"conditions": [{"metric": "bank_bid", "op": "<", "value": 730, "unit": "CNY/g"}],
+                              "expires_at": (published + timedelta(hours=hours)).isoformat()}
+    result = record_decision(store.root, SYMBOL, {}, decision, {}, context_id=prepared["context_id"],
+                             prepared_context=frozen, defer_generation=True)
+    path = store.root / ".evidence/decisions" / (result["decision_id"] + ".json")
+    payload = json.loads(path.read_text())["payload"]
+    assert payload["execution"] == "unknown"
+    clocks = payload["decision_clocks"]
+    assert set(clocks) == ({"review_plan", "risk_review_plan"} if has_plans else {"market_assessment"})
+    for name, clock in clocks.items():
+        assert clock == {
+            "source_published_at": quote["observed_at"], "system_visible_at": quote["received_at"],
+            "decision_completed_at": native_bank_session_clock[0].isoformat(),
+            "quote_expires_at": (published + timedelta(minutes=25)).isoformat(),
+            "review_expires_at": decision[name]["expires_at"] if has_plans else None,
+            "forecast_endpoint": endpoint if has_plans else None,
+        }
+
+
 def test_approved_bank_input_is_dated_close_only_and_revocable(tmp_path):
     store = MemoryStore(tmp_path / "memory")
     cutoff = datetime(2025, 2, 8, 2, tzinfo=TAIPEI)

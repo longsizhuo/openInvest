@@ -231,7 +231,7 @@ def validate_published_bank_prefix(store, inputs, *, as_of):
     if prefix is None:
         return
     quote = inputs.get("native_bank_quote")
-    if (not isinstance(quote, dict) or not isinstance(prefix, list) or len(prefix) < 2
+    if (not isinstance(quote, dict) or not isinstance(prefix, list) or not prefix
             or prefix != load_published_bank_prefix(store, quote, as_of=as_of)):
         raise EvidenceUnavailable("referenced_intraday_bank_posting_changed_or_unqualified")
 

@@ -41,15 +41,15 @@ def _json_output_addendum() -> str:
   "exit_intent": "risk_reduction|thesis_invalidated|liquidity_need|tactical_reentry" 或 null,
   "hold_reason": "maintain_position|wait_for_entry_quote|wait_for_market_evidence|wait_for_edge|user_constraint|data_untrusted" 或 null,
   "holder_direction": {"basis": "market_only_for_holder|bank_entry_cost|account_specific|unknown", "support_citation": "exact ID of the market quote supporting the chosen action", "counter_citation": "different exact ID of substantive counterevidence"},
-  "market_assessment": {"direction": "bullish|bearish|uncertain|unknown", "horizon": "判断期限或未知", "support": "本次市场支持证据", "counterevidence": "实质反证及局限", "execution_data_gaps": "只列执行资料缺口，不作为市场看空证据"},
-  "alternatives": 数组；必须分别列 HOLD_EXISTING、ADD、REDUCE_RISK、TACTICAL_REENTRY，可增加 THESIS_EXIT、LIQUIDITY_EXIT；每项含 kind、applicability（applicable|not_applicable|unknown，依据持仓、可用资金与明确约束；不偏好不等于不适用）、market_evaluation（每项必填 favorable|unfavorable|mixed|unknown，只衡量市场依据）、exit_intent、support、counterevidence、constraint_refs、assumptions、data_gaps；不能合并风险退出与择时买回,
+  "market_assessment": {"event": "terminal_return", "direction": "bullish|bearish|uncertain|unknown", "horizon": "判断期限或未知", "support": "本次市场支持证据", "counterevidence": "实质反证及局限", "execution_data_gaps": "只列执行资料缺口，不作为市场看空证据"},
+  "alternatives": 数组；必须分别列 HOLD_EXISTING、ADD、REDUCE_RISK、THESIS_EXIT、TACTICAL_REENTRY，可增加 LIQUIDITY_EXIT；每项含 kind、applicability（applicable|not_applicable|unknown，依据持仓、可用资金与明确约束；不偏好不等于不适用）、market_evaluation（每项必填 favorable|unfavorable|mixed|unknown，只衡量市场依据）、exit_intent、support、counterevidence、constraint_refs、assumptions、data_gaps；每个退出项按各自目的填写支持证据与反证，未知项写明缺口；TRIM/SELL 的 exit_intent 绑定所选退出项，择时再入场须单列 reentry_condition 和 expected_path,
   "review_plan": 按上述结构给出条件、单位、带时区有效期和变更理由的对象，或 null,
   "scenario_analysis": 数组或空数组；每项只给 scenario_id、position_ref（逐字引用 typed position facts）、target_price、currency、unit、assumption="no_trade"、reason。金额由后端复算，不自填损失、未实现或已实现盈亏；缺数据保持未知，不以缺少场景为方向门槛,
   "market_citations": 数组或[]；每项仅含citation_id（ASCII字母开头，仅字母/数字/下划线/连字符，最长64字符）、source_id（market|macro|events）、source_quote（逐字引用本次原始市场来源，不得含账户/资金/数量/成本/损益内容）；context_ref可省略或null，有值必须逐字等于本次context_id。backend派生hash与context binding，不自填资格字段,
   "risk_review_plan": 独立的下行风险复核计划，同 review_plan 结构，或 null；不得只在 memo 中承诺监控,
-  "reentry_price": 择时买回型 TRIM 用低于现价的数字，资产报价币种、与现价同单位；stop_loss / concentration 或 risk_reduction / thesis_invalidated / liquidity_need 退出或非 TRIM 可用 null,
-  "reentry_condition": 择时买回条件；stop_loss / concentration 或 risk_reduction / thesis_invalidated / liquidity_need 退出或非 TRIM 可用 null,
-  "expected_path": 择时买回型 TRIM 的路径依据；风险/需求退出或非 TRIM 可用 null,
+  "reentry_price": 择时退出用低于现价的数字，资产报价币种、与现价同单位；stop_loss / concentration 或 risk_reduction / thesis_invalidated / liquidity_need 退出及未择时的动作可用 null,
+  "reentry_condition": 择时买回条件；stop_loss / concentration 或 risk_reduction / thesis_invalidated / liquidity_need 退出及未择时的动作可用 null,
+  "expected_path": 择时退出的回补路径依据；非择时动作可用 null,
   "memo": "多段定性市场分析；个人资金金额、持仓数量、成本及损益数字只放对应结构化字段/后端表，不写自由财务计算。市场百分比、RSI等可描述；含货币数值的市场报道只放market_citations的逐字source_quote，memo/support/counterevidence用[citation_id]引用，不在其中重复货币数值"
 }
 市场引用只证明原文存在，不证明来源真实、时效或独立性；不能成为持仓原生报价、账户算术、用户授权或交易/学习许可。不得引用账户上下文、分析员模型意见或生成计划。没有来源catalog时用[]；不可凭空编造来源或把引用数字变成个人资金金额。
@@ -65,15 +65,15 @@ Ignore the `VERDICT: / CONFIDENCE: ...` text format above. Output **a single JSO
   "exit_intent": "risk_reduction|thesis_invalidated|liquidity_need|tactical_reentry" or null,
   "hold_reason": "maintain_position|wait_for_entry_quote|wait_for_market_evidence|wait_for_edge|user_constraint|data_untrusted" or null,
   "holder_direction": {"basis": "market_only_for_holder|bank_entry_cost|account_specific|unknown", "support_citation": "exact ID of the market quote supporting the chosen action", "counter_citation": "different exact ID of substantive counterevidence"},
-  "market_assessment": {"direction": "bullish|bearish|uncertain|unknown", "horizon": "horizon or unknown", "support": "market support", "counterevidence": "material counterevidence and limitations", "execution_data_gaps": "execution gaps, not bearish market evidence"},
-  "alternatives": an array with separate HOLD_EXISTING, ADD, REDUCE_RISK and TACTICAL_REENTRY entries; optional THESIS_EXIT and LIQUIDITY_EXIT. Each includes kind, applicability (applicable|not_applicable|unknown based on holdings, available funds and stated constraints; an unchosen option may be applicable), market_evaluation (required for each option; favorable|unfavorable|mixed|unknown based on market evidence only), exit_intent, support, counterevidence, constraint_refs, assumptions and data_gaps. Risk reduction and tactical reentry must not be merged,
+  "market_assessment": {"event": "terminal_return", "direction": "bullish|bearish|uncertain|unknown", "horizon": "horizon or unknown", "support": "market support", "counterevidence": "material counterevidence and limitations", "execution_data_gaps": "execution gaps, not bearish market evidence"},
+  "alternatives": an array with separate HOLD_EXISTING, ADD, REDUCE_RISK, THESIS_EXIT and TACTICAL_REENTRY entries; optional LIQUIDITY_EXIT. Each includes kind, applicability (applicable|not_applicable|unknown based on holdings, available funds and stated constraints; an unchosen option may be applicable), market_evaluation (required for each option; favorable|unfavorable|mixed|unknown based on market evidence only), exit_intent, support, counterevidence, constraint_refs, assumptions and data_gaps. Give each exit its own purpose, support and counterevidence, naming any evidence gap. Bind a TRIM or SELL to the selected exit_intent. A tactical exit requires its own reentry_condition and expected_path,
   "review_plan": conditions, units, timezone-aware expiry and explicit replacement reason using the structure above, or null,
   "scenario_analysis": array or []; each entry contains scenario_id, position_ref (exact sealed typed position ref), target_price, currency, unit, assumption="no_trade", reason. The backend calculates amounts; do not supply loss/unrealized/realized PnL. Missing scenario data does not select an action,
   "market_citations": array or []; each entry contains only citation_id (ASCII letter first, letters/digits/underscore/hyphen, maximum 64 characters), source_id (market|macro|events), source_quote (verbatim original market input, excluding account/funds/quantity/cost/PnL content); context_ref may be omitted or null, otherwise it must exactly match the current context_id. Backend hashes and context binding must not be supplied as authority fields,
   "risk_review_plan": a separate downside-risk review plan using the same structure, or null; monitoring promised in prose must have structured conditions,
-  "reentry_price": number below the current price only for a tactical round-trip TRIM, in the asset's quote currency and unit; null is allowed for stop_loss / concentration or risk_reduction / thesis_invalidated / liquidity_need exits and non-TRIM verdicts,
-  "reentry_condition": tactical reentry condition; null is allowed for stop_loss / concentration or risk_reduction / thesis_invalidated / liquidity_need exits and non-TRIM verdicts,
-  "expected_path": path evidence for tactical reentry; null is allowed for risk/needs exits and non-TRIM,
+  "reentry_price": number below the current price for a tactical exit, in the asset's quote currency and unit; null is allowed for stop_loss / concentration or risk_reduction / thesis_invalidated / liquidity_need exits and other non-tactical actions,
+  "reentry_condition": tactical reentry condition; null is allowed for stop_loss / concentration or risk_reduction / thesis_invalidated / liquidity_need exits and other non-tactical actions,
+  "expected_path": path evidence for tactical reentry; null is allowed for non-tactical actions,
   "memo": "multi-paragraph qualitative analysis; personal funds, position quantities, cost and PnL belong only in their typed fields/backend tables, never free prose. Market percentages and RSI may be described. Currency-valued market reports belong only in verbatim market_citations.source_quote; memo/support/counterevidence refer to [citation_id] without repeating those monetary figures"
 }
 Market citations prove quotation existence only, not truth, freshness or evidence independence. They cannot become native position quotes, account arithmetic, user authority or trade/learning permission. Do not cite account context, analyst model opinions or generated plans. Use [] without a source catalog; never invent a source or turn a cited number into a personal financial amount.
@@ -252,7 +252,7 @@ def build_cio_prompt(asset: Dict[str, Any], json_mode: bool = False) -> str:
             "若继续等待，写明具体反证或尚缺的成交后收益证据。"
             "仅由银行卖出价升高带来的中点上涨，不能证明持有人可卖出价已经修复。仍须列出支持和反证。\n"
             "- 在 ADD.counterevidence 写明反弹失败时新增敞口承担的下行。用同一期限比较 ADD、HOLD_EXISTING 与 REDUCE_RISK。"
-            "有合格的同银行匹配路径时，分别引用扣除点差和已知费用后的增减仓相对结果，以及已提供的途中下行幅度。"
+            "有合格的同银行匹配路径时，分别引用按双边挂牌逐腿计价并计入已知价外费用的增减仓相对结果，以及已提供的途中下行幅度。"
             "全样本只作背景；途中幅度缺失时保持未知，不能从终点收益反推。\n"
             "- 如选择 HOLD，在 HOLD_EXISTING.counterevidence 写明等待会放弃的当前入场机会或继续承担的下行。"
             "新增或更换复核线时，在对应计划的 change_reason 说明它会提供哪条当前缺少的证据，以及这条证据会怎样改变建议。"
@@ -299,8 +299,8 @@ def build_cio_prompt(asset: Dict[str, Any], json_mode: bool = False) -> str:
             "or establish continuation after entry. If waiting, identify the specific contrary evidence or missing post-entry payoff evidence. "
             "A midpoint increase driven only by a higher ask does not establish a recovery in the bid. Cite support and counterevidence.\n"
             "- In ADD.counterevidence, describe the added downside if the rebound fails. Compare ADD, HOLD_EXISTING and REDUCE_RISK "
-            "over the same horizon. Where provided, use qualified matched paths from the same bank: spread- and known-fee-adjusted "
-            "results for adding or reducing versus holding, and observed interim downside. Keep pooled history as background and "
+            "over the same horizon. Use qualified matched paths from the same bank when available. Compare adding or reducing "
+            "against holding using each leg's posted side and known outside fees. Include observed interim downside. Keep pooled history as background and "
             "unknown interim downside unknown. Terminal returns do not supply interim downside.\n"
             "- For HOLD, use HOLD_EXISTING.counterevidence to state the entry opportunity forfeited or downside retained by waiting. "
             "For a new or replacement review level, state in the plan's change_reason which missing evidence it would add and how it "

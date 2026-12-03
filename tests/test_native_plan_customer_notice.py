@@ -243,13 +243,13 @@ def _review_and_persist_fixture_response(store, facts, context, model, *, condit
     support = "Latest available bank bid 735.25000; bank ask 741.75000;"
     counter = "The next bid and ask are unknown."
     assert support in market and counter in market
-    alternatives = [{"kind": name, "market_evaluation": "mixed", "applicability": "unknown",
-        "exit_intent": {"REDUCE_RISK": "risk_reduction", "TACTICAL_REENTRY": "tactical_reentry"}.get(name)}
-        for name in ("HOLD_EXISTING", "ADD", "REDUCE_RISK", "TACTICAL_REENTRY")]
+    from tests.integrity_helpers import exit_alternatives
     memo = "Synthetic private debate marker. The observation supports adding exposure, subject to a future quote."
     fields = {"verdict": direction, "confidence": .6, "dominant_view": "quant",
               "suggested_alloc_cny": -1733 if direction == "TRIM" else 1733,
-              "alternatives": alternatives, "holder_direction": {"basis": "market_only_for_holder",
+              "market_assessment": {"event": "terminal_return", "direction": "bullish", "horizon": "five sessions"},
+              "alternatives": exit_alternatives(market="mixed", support="[positive]", counterevidence="[counter]"),
+              "holder_direction": {"basis": "market_only_for_holder",
               "support_citation": "positive", "counter_citation": "counter"},
               "market_citations": [{"source_id": "market", "citation_id": name, "source_quote": text}
                                     for name, text in (("positive", support), ("counter", counter))]}
@@ -264,7 +264,7 @@ def _review_and_persist_fixture_response(store, facts, context, model, *, condit
         wire = "\n".join([
             "VERDICT: ACCUMULATE", "CONFIDENCE: 0.6", "DOMINANT_VIEW: quant", "SUGGESTED_ALLOC_CNY: 1733",
             *[f"{field.upper()}_JSON: {json.dumps(fields[field])}"
-              for field in ("alternatives", "holder_direction", "market_citations")],
+              for field in ("alternatives", "holder_direction", "market_citations", "market_assessment")],
             "", memo,
         ])
         verdict = parse_cio_memo(wire)

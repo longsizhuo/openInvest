@@ -290,15 +290,16 @@ def _native_plan_condition_met(record, quote, observations, processed_at):
     spec = record["spec"]
     if spec.get("next_bank_posting") is not True:
         return check_conditions(spec, observations)
-    from openinvest.utils.market_observation import utc_time
+    from openinvest.calc.decision_clock import is_review_successor
+    from openinvest.utils.market_observation import native_bank_posting_deadline, utc_time
 
-    created, observed, processed = map(utc_time, (record.get("created_at"), quote["observed_at"], processed_at))
-    return bool(
-        created
-        and observed
-        and processed
-        and created < observed
-        and processed < _next_bank_review_deadline(spec, quote)
+    return is_review_successor(
+        plan_created_at=utc_time(record["created_at"]),
+        source_published_at=utc_time(quote["observed_at"]),
+        system_visible_at=utc_time(quote["received_at"]),
+        quote_expires_at=native_bank_posting_deadline(quote["observed_at"]),
+        review_expires_at=utc_time(spec["expires_at"]),
+        processed_at=utc_time(processed_at),
     )
 
 

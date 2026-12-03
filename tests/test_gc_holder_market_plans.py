@@ -63,17 +63,16 @@ def run_direct(monkeypatch, proxy_source):
             pm.store.write("strategy", "Synthetic", {**strategy.metadata, "target_assets": targets}, "Synthetic")
             pm = PortfolioManager(pm.store)
             monkeypatch.setattr(jd_gold_quote, "capture_jd_gold_quote", lambda: jd_observation)
-        scopes = {"HOLD_EXISTING": None, "ADD": None, "REDUCE_RISK": "risk_reduction",
-                  "TACTICAL_REENTRY": "tactical_reentry"}
+        from tests.integrity_helpers import exit_alternatives
         direction_basis = {"basis": "market_only_for_holder", "support_citation": "support", "counter_citation": "counter"}
         proposal = {
             "verdict": "TRIM", "confidence": .68, "dominant_view": "quant", "suggested_alloc_cny": raw_amount,
             "exit_intent": "risk_reduction",
             "holder_direction": direction_basis,
-            "market_assessment": {"direction": "uncertain", "horizon": "five completed sessions",
+            "market_assessment": {"event": "terminal_return", "direction": "uncertain", "horizon": "five completed sessions",
                                   "support": "[support]", "counterevidence": "[counter]"},
-            "alternatives": [{"kind": kind, "applicability": "applicable", "market_evaluation": "mixed",
-                              "exit_intent": intent} for kind, intent in scopes.items()],
+            "alternatives": exit_alternatives(applicability="applicable", market="mixed", support="[support]",
+                                              counterevidence="[counter]"),
             "market_citations": [{"citation_id": ident, "source_id": "market", "source_quote": line}
                                  for ident, line in (("support", DOWN), ("counter", UP))],
             "scenario_analysis": [],

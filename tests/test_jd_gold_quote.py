@@ -241,7 +241,7 @@ def test_current_gold_direction_expires_only_with_a_bound_jd_citation(monkeypatc
         "title": quote_line.split(" Quote time ", 1)[0],
     }.get(use_quote, DOWN)
     citations = {"support": support, "counter": UP}
-    market_assessment = {"direction": "uncertain", "horizon": "five completed sessions",
+    market_assessment = {"event": "terminal_return", "direction": "uncertain", "horizon": "five completed sessions",
                          "support": "[support]", "counterevidence": "[counter]"}
     if use_quote == "alternative":
         citations["jd"] = quote_line

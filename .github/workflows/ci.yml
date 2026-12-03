@@ -208,6 +208,7 @@ jobs:
           uv run python -c "from openinvest.remote_dispatch import maybe_dispatch_remote"
           # calc 计算层 + 域绑定纯模块（ADR-026；旧路径 façade 行在上面继续存在，专职验兼容）
           uv run python -c "from openinvest.calc.regime import classify_regime, format_regime_brief, get_thresholds, THRESHOLDS"
+          uv run python -c "import openinvest.calc.cashflow, openinvest.calc.decision_clock"
           uv run python -c "from openinvest.calc.market_metrics import compute_metrics, TRADING_DAYS_2Y, _calc_price_quantile"
           uv run python -c "from openinvest.calc.strategy_metrics import evaluate_strategy, total_return_pct, max_drawdown_pct, sortino_ratio, vs_benchmark"
           uv run python -c "from openinvest.calc.backtest_reward import compute_strategy_reward"

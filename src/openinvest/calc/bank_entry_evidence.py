@@ -5,9 +5,13 @@ from decimal import Decimal, InvalidOperation
 from itertools import pairwise
 from statistics import median, quantiles
 
+from openinvest.calc.cashflow import CashflowLeg, Posting, compare_to_hold
+from openinvest.calc.decision_clock import posting_seconds_remaining
+
 _BANK_ZONE = timezone(timedelta(hours=8))
 _HORIZON = 5
 _MIN_MATCHED = 5
+_UNIT = Decimal(1)
 
 
 def _decimal(value):
@@ -22,16 +26,29 @@ def _decimal(value):
     return result
 
 
-def _price_evidence(bid, ask, fee):
-    midpoint = (bid + ask) / 2
-    breakeven = ask * (1 + fee) / (1 - fee)
+def _unit_charge(price, rate):
+    return None if rate is None else price * rate
+
+
+def _price_evidence(posting, fee_rate, previous_high=None):
+    bid, ask = posting.bid, posting.ask
+    # A quote-only hurdle remains observable when off-quote charges are unknown.
+    breakeven = ask if fee_rate is None else ask * (1 + fee_rate) / (1 - fee_rate)
+    round_trip = compare_to_hold(
+        posting, posting, opening_quantity=_UNIT, tranche_quantity=_UNIT,
+        trades=(CashflowLeg("sell", posting, _UNIT, _unit_charge(bid, fee_rate)),
+                CashflowLeg("buy", posting, _UNIT, _unit_charge(ask, fee_rate))),
+        terminal_fee_per_unit=None,
+    )
     return {
         "current_bank_bid": float(bid),
         "current_bank_ask": float(ask),
-        "spread_pct_of_mid": float(100 * (ask - bid) / midpoint),
+        "spread_pct_of_mid": float(100 * (ask - bid) / posting.midpoint),
+        "same_posting_round_trip": round_trip.explanation(),
         "ask_premium_over_bid_pct": float(100 * (ask / bid - 1)),
         "breakeven_sale_bid_at_current_ask": float(breakeven),
         "required_bid_change_pct": float(100 * (breakeven / bid - 1)),
+        "highest_bid_shortfall": float(breakeven - previous_high) if previous_high is not None else None,
     }
 
 
@@ -155,12 +172,9 @@ def _format_intraday_changes(postings):
 
 
 def _format_intraday_path(prior_completed, postings):
-    if len(postings) < 2:
+    if not postings:
         return []
     first_at, first_bid, first_ask = postings[0]
-    latest_at, latest_bid, latest_ask = postings[-1]
-    low_bid_at, low_bid, _ = min(postings, key=lambda row: row[1])
-    low_ask_at, _, low_ask = min(postings, key=lambda row: row[2])
 
     def change(start_bid, start_ask, end_bid, end_ask):
         bid_change, ask_change = end_bid - start_bid, end_ask - start_ask
@@ -168,17 +182,22 @@ def _format_intraday_path(prior_completed, postings):
                 f"midpoint {(bid_change + ask_change) / 2:+.5f}.")
 
     lines = []
-    if prior_completed:
+    if prior_completed and (prior_completed[-1].get("date") or prior_completed[-1].get("day")):
         row = prior_completed[-1]
-        try:
-            day = date.fromisoformat(row.get("date") or row["day"])
-            close_bid, close_ask = _decimal(row["bid"]), _decimal(row["ask"])
-            if day < first_at.astimezone(_BANK_ZONE).date() and 0 < close_bid <= close_ask:
-                lines.append(f"Last completed posting {day} to first posting in the intraday prefix "
-                             f"at {first_at.isoformat()} (CNY/g): "
-                             + change(close_bid, close_ask, first_bid, first_ask))
-        except (AttributeError, KeyError, TypeError, ValueError):
-            pass
+        day = date.fromisoformat(row.get("date") or row["day"])
+        close_bid, close_ask = _decimal(row["bid"]), _decimal(row["ask"])
+        if day < first_at.astimezone(_BANK_ZONE).date() and 0 < close_bid <= close_ask:
+            lines.append(f"Last completed posting {day} to first posting in the intraday prefix "
+                         f"at {first_at.isoformat()} (CNY/g): "
+                         + change(close_bid, close_ask, first_bid, first_ask))
+    if len(postings) == 1:
+        lines.append("One verified posting is visible in this session. Intraday change requires a second posting.")
+        return lines
+    latest_at, latest_bid, latest_ask = postings[-1]
+    low_bid_at, low_bid, _ = min(postings, key=lambda row: row[1])
+    low_ask_at, _, low_ask = min(postings, key=lambda row: row[2])
+    high_bid_at, high_bid, _ = max(postings, key=lambda row: row[1])
+    high_ask_at, _, high_ask = max(postings, key=lambda row: row[2])
     lines.extend([
         f"First to latest in the verified intraday prefix ({len(postings)} postings, "
         f"{first_at.isoformat()} to {latest_at.isoformat()}, CNY/g): "
@@ -186,6 +205,9 @@ def _format_intraday_path(prior_completed, postings):
         f"Latest vs each side's lowest observed posting in this prefix (CNY/g): "
         f"bank bid {latest_bid - low_bid:+.5f} vs {low_bid:.5f} at {low_bid_at.isoformat()}; "
         f"bank ask {latest_ask - low_ask:+.5f} vs {low_ask:.5f} at {low_ask_at.isoformat()}.",
+        f"Latest vs each side's highest observed posting in this prefix (CNY/g): "
+        f"bank bid {latest_bid - high_bid:+.5f} vs {high_bid:.5f} at {high_bid_at.isoformat()}; "
+        f"bank ask {latest_ask - high_ask:+.5f} vs {high_ask:.5f} at {high_ask_at.isoformat()}.",
     ])
     shared_low_at = next((at for at, bid, ask in postings if bid == low_bid and ask == low_ask), None)
     if shared_low_at is None:
@@ -243,9 +265,8 @@ def _format_intraday_recovery(prior_completed, postings):
 
 
 def _midpoint_move_in_spreads(previous, posting):
-    _, bid, ask, midpoint = posting
-    spread = ask - bid
-    return abs(midpoint - previous[3]) / spread if spread > 0 else None
+    spread = posting.ask - posting.bid
+    return abs(posting.midpoint - previous.midpoint) / spread if spread > 0 else None
 
 
 def _disjoint_matches(candidates, *, newest_first):
@@ -294,25 +315,32 @@ def historical_bank_entry_evidence(rows, *, as_of, fee_bps_per_side=None, verifi
                 raise ValueError("same-day bank close receipt is unverified")
         elif session >= cutoff_day:
             raise ValueError("bank quote dates must be earlier than the cutoff and strictly increasing")
-        if tape and session <= tape[-1][0]:
+        if tape and session <= tape[-1].at:
             raise ValueError("bank quote dates must be earlier than the cutoff and strictly increasing")
         bid, ask = _decimal(row["bid"]), _decimal(row["ask"])
-        if not 0 < bid <= ask:
-            raise ValueError("bank quote must contain positive noncrossed sides")
-        tape.append((session, bid, ask, (bid + ask) / 2))
+        tape.append(Posting("BOT-CNY-GOLD", "completed_after_hours", session, bid, ask))
     if not tape:
         raise ValueError("no bank quotes")
-    fee = _decimal(fee_bps_per_side) / 10000 if fee_bps_per_side is not None else Decimal(0)
-    if not 0 <= fee < 1:
+    fee = _decimal(fee_bps_per_side) / 10000 if fee_bps_per_side is not None else None
+    if fee is not None and not 0 <= fee < 1:
         raise ValueError("invalid fee")
-    _, bid, ask, _ = tape[-1]
-    prices = _price_evidence(bid, ask, fee)
+    bid, ask = tape[-1].bid, tape[-1].ask
     recent = tape[-21:-1]
-    previous_high = max((r[1] for r in recent), default=None)
-    latest_postings = [{"bid": row[1], "ask": row[2]} for row in tape[-3:]]
+    previous_high = max((r.bid for r in recent), default=None)
+    prices = _price_evidence(tape[-1], fee, previous_high)
+    latest_postings = [{"bid": row.bid, "ask": row.ask} for row in tape[-3:]]
 
     def direction(idx):
-        return tuple((tape[idx][3] > tape[idx-d][3]) - (tape[idx][3] < tape[idx-d][3]) for d in (1, _HORIZON))
+        midpoint = tape[idx].midpoint
+        return tuple((midpoint > tape[idx-d].midpoint) - (midpoint < tape[idx-d].midpoint) for d in (1, _HORIZON))
+
+    def one_unit(origin, terminal, side, entry):
+        price = entry.ask if side == "buy" else entry.bid
+        return compare_to_hold(
+            origin, terminal, opening_quantity=_UNIT, tranche_quantity=_UNIT,
+            trades=(CashflowLeg(side, entry, _UNIT, _unit_charge(price, fee)),),
+            terminal_fee_per_unit=_unit_charge(terminal.bid, fee),
+        )
 
     history, matches, matched_entry_returns = [], [], []
     phase_add_returns = [[] for _ in range(_HORIZON + 1)]
@@ -329,19 +357,16 @@ def historical_bank_entry_evidence(rows, *, as_of, fee_bps_per_side=None, verifi
         # sampling sensitivity. Within each offset the outcomes do not overlap.
         last_origin = last - _HORIZON
         for origin in range(last_origin, _HORIZON - 1, -1):
-            _, next_bid, next_ask, _ = tape[origin + 1]
-            _, final_bid, _, final_midpoint = tape[origin + _HORIZON]
-            origin_bid = tape[origin][1]
-            bid_change = 100 * (final_bid - origin_bid) / origin_bid
-            reference = tape[origin][3]
-            entry = next_ask * (1 + fee)
-            delayed_entry = tape[origin + 2][2] * (1 + fee)
-            held_exit_proceeds = final_bid * (1 - fee)
-            delayed_add = 100 * (held_exit_proceeds - delayed_entry) / reference
-            delay_minus_first = 100 * (entry - delayed_entry) / reference
-            add_return = 100 * (held_exit_proceeds - entry) / reference
-            reduce_proceeds = next_bid * (1 - fee)
-            reduce_return = 100 * (reduce_proceeds - held_exit_proceeds) / reference
+            start, first, second = tape[origin:origin + 3]
+            terminal = tape[origin + _HORIZON]
+            bid_change = 100 * (terminal.bid - start.bid) / start.bid
+            reference = start.midpoint
+            added = one_unit(start, terminal, "buy", first)
+            trimmed = one_unit(start, terminal, "sell", first)
+            add_return = added.origin_midpoint_pct
+            reduce_return = trimmed.origin_midpoint_pct
+            delayed_add = one_unit(start, terminal, "buy", second).origin_midpoint_pct
+            delay_minus_first = delayed_add - add_return
             phase = (last_origin - origin) % (_HORIZON + 1)
             matching = current is not None and direction(origin) == current
             if matching:
@@ -349,24 +374,26 @@ def historical_bank_entry_evidence(rows, *, as_of, fee_bps_per_side=None, verifi
                 matched_candidates.append((origin, add_return, reduce_return, delayed_add, delay_minus_first, bid_change))
             if phase != 0:
                 continue
-            low_bid = min(row[1] for row in tape[origin + 1:origin + _HORIZON + 1])
-            interim_bid_dip = any(row[1] < next_bid for row in tape[origin + 2:origin + _HORIZON])
-            next_midpoint = (next_bid + next_ask) / 2
-            low_proceeds = low_bid * (1 - fee)
-            path = {"bid_change": bid_change, "midpoint": 100 * (final_midpoint - reference) / reference,
-                    "before_next_quote": 100 * (next_midpoint - reference) / reference,
-                    "after_next_quote": 100 * (final_midpoint - next_midpoint) / reference,
-                    "break_even_ask_premium": 100 * (held_exit_proceeds / (next_bid * (1 + fee)) - 1),
+            lowest = min(tape[origin + 1:origin + _HORIZON + 1], key=lambda posting: posting.bid)
+            interim_bid_dip = any(row.bid < first.bid for row in tape[origin + 2:origin + _HORIZON])
+            paid = -added.legs[0].cash_after_known_fees
+            proceeds = added.legs[-1].cash_after_known_fees
+            # Maximum entry ask yielding zero at this endpoint, on the historical entry-bid basis.
+            buy_multiplier = paid / first.ask
+            path = {"bid_change": bid_change, "midpoint": 100 * (terminal.midpoint - reference) / reference,
+                    "before_next_quote": 100 * (first.midpoint - reference) / reference,
+                    "after_next_quote": 100 * (terminal.midpoint - first.midpoint) / reference,
+                    "break_even_ask_premium": 100 * (proceeds / (first.bid * buy_multiplier) - 1),
                     "add": add_return, "delayed_add": delayed_add, "delay_minus_first": delay_minus_first,
                     "reduce": reduce_return,
-                    "retain_low": 100 * (low_proceeds - reduce_proceeds) / reference,
-                    "add_low": 100 * (low_proceeds - entry) / reference,
+                    "retain_low": -one_unit(start, lowest, "sell", first).origin_midpoint_pct,
+                    "add_low": one_unit(start, lowest, "buy", first).origin_midpoint_pct,
                     "interim_bid_dip": interim_bid_dip,
-                    "bid_reclaimed_after_interim_dip": interim_bid_dip and final_bid >= next_bid}
+                    "bid_reclaimed_after_interim_dip": interim_bid_dip and terminal.bid >= first.bid}
             history.append(path)
             if matching:
                 matches.append(path)
-                matched_entry_returns.append(100 * (held_exit_proceeds / entry - 1))
+                matched_entry_returns.append(100 * added.difference_after_known_fees / paid)
                 move = _midpoint_move_in_spreads(tape[origin - 1], tape[origin])
                 if move is not None:
                     matched_moves.append(move)
@@ -381,12 +408,10 @@ def historical_bank_entry_evidence(rows, *, as_of, fee_bps_per_side=None, verifi
     ]
     result = {
         **prices,
-        "posting_as_of": tape[-1][0].isoformat(),
-        "previous_five_same_side_range": _same_side_range([(row[1], row[2]) for row in tape[-6:-1]], bid, ask),
+        "posting_as_of": tape[-1].at.isoformat(),
+        "previous_five_same_side_range": _same_side_range([(row.bid, row.ask) for row in tape[-6:-1]], bid, ask),
         "latest_pullback_recovery": bank_pullback_recovery(latest_postings[:-1], latest_postings[-1]),
         "previous_twenty_highest_bank_bid": float(previous_high) if previous_high is not None else None,
-        "highest_bid_shortfall": (float(ask * (1 + fee) / (1 - fee) - previous_high)
-                                  if previous_high is not None else None),
         "charge_supplied": fee_bps_per_side is not None,
         "historical_observations": len(history),
         "matched_history": matched,
@@ -412,6 +437,7 @@ def historical_bank_entry_evidence(rows, *, as_of, fee_bps_per_side=None, verifi
 
 
 def _format_prices(evidence, heading, *, quote_label="Latest available"):
+    round_trip = evidence.get("same_posting_round_trip")
     lines = [
         heading,
         f"{quote_label} bank bid {evidence['current_bank_bid']:.5f}; bank ask {evidence['current_bank_ask']:.5f}; "
@@ -421,6 +447,19 @@ def _format_prices(evidence, heading, *, quote_label="Latest available"):
         f"{evidence['breakeven_sale_bid_at_current_ask']:.5f} "
         f"({evidence['required_bid_change_pct']:+.3f}% from the observed bid).",
     ]
+    if round_trip:
+        sale, repurchase = round_trip["legs"]
+        net = round_trip["net_difference"]
+        if net is None:
+            lines.append("The break-even bid above excludes unknown off-quote charges.")
+        lines.append(
+            f"Hypothetical round trip of {round_trip['tranche_quantity']} g at this single posting. "
+            f"Sell at {sale['quote_side']} {sale['unit_price']}, "
+            f"buy back at {repurchase['quote_side']} {repurchase['unit_price']}. "
+            f"Quoted difference {round_trip['quoted_difference']} CNY, "
+            f"including the spread once; net after off-quote fees {net if net is not None else 'unknown'}. "
+            "For a later buyback, use its own ask when observed."
+        )
     if evidence.get("posting_as_of"):
         bid = evidence['current_bank_bid']
         ask = evidence['current_bank_ask']
@@ -436,15 +475,14 @@ def format_bank_posting_clock(quote, *, as_of, valid_until):
             datetime.fromisoformat(value) if isinstance(value, str) else value
             for value in (quote["observed_at"], quote["received_at"], as_of, valid_until)
         ]
-        if any(not isinstance(stamp, datetime) or stamp.utcoffset() is None for stamp in clocks):
-            return ""
+        remaining = posting_seconds_remaining(clocks[0], clocks[1], as_of=clocks[2], quote_expires_at=clocks[3])
         observed, received, cutoff, deadline = (stamp.astimezone(_BANK_ZONE) for stamp in clocks)
-        if not observed <= received <= cutoff or received >= deadline:
+        if received >= deadline:
             return ""
     except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
         return ""
-    status = ("Expired at analysis cutoff." if cutoff >= deadline else
-              f"Valid for price evidence at analysis cutoff ({(deadline - cutoff).total_seconds():g} seconds remain).")
+    status = ("Expired at analysis cutoff." if remaining <= 0 else
+              f"Valid for price evidence at analysis cutoff ({remaining:g} seconds remain).")
     return (
         "BANK POSTING CLOCK (all times in Taipei UTC+08:00): "
         f"observed {observed.isoformat()}, received {received.isoformat()}, "
@@ -455,7 +493,10 @@ def format_bank_posting_clock(quote, *, as_of, valid_until):
 def format_current_bank_entry_evidence(quote, *, prior_completed=(), intraday_postings=(), as_of=None, valid_until=None):
     """Render a previously verified public quotation alongside completed sessions."""
     bid, ask = _decimal(quote["bid"]), _decimal(quote["ask"])
-    prices = _price_evidence(bid, ask, Decimal(0))
+    observed = quote["observed_at"]
+    stamp = datetime.fromisoformat(observed) if isinstance(observed, str) else observed
+    posting = Posting("BOT-CNY-GOLD", "intraday_posting", stamp, bid, ask)
+    prices = _price_evidence(posting, None)
     prices['posting_as_of'] = quote['observed_at']
     lines = _format_prices(prices, f"CURRENT BANK POSTING (CNY per gram, observed at {quote['observed_at']}).")
     clock = format_bank_posting_clock(quote, as_of=as_of, valid_until=valid_until)

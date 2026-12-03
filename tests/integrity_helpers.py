@@ -7,6 +7,15 @@ from tests.test_evidence_eligibility import approve
 import pytest
 
 
+def exit_alternatives(*, applicability="unknown", market="unknown", support="Support unknown",
+                      counterevidence="Counterevidence unknown"):
+    return [{"kind": kind, "applicability": applicability, "market_evaluation": market,
+             "exit_intent": purpose, "support": support, "counterevidence": counterevidence}
+            for kind, purpose in (("HOLD_EXISTING", None), ("ADD", None),
+                                  ("REDUCE_RISK", "risk_reduction"), ("THESIS_EXIT", "thesis_invalidated"),
+                                  ("TACTICAL_REENTRY", "tactical_reentry"))]
+
+
 @pytest.fixture
 def reviewed_event_storage(monkeypatch):
     """Opt-in only: independently reviewed synthetic inputs for storage contracts."""

@@ -243,8 +243,15 @@ def test_earlier_published_quotes_are_available_only_by_cutoff_and_retractable(t
     with pytest.raises(ValueError, match="referenced_intraday_bank_posting_changed_or_unqualified"):
         validate_published_bank_prefix(store, inputs, as_of=now)
     current_only = load_committee_history("BOT-CNY-GOLD", "2y", store, fetch=_forbidden_fetch, as_of=now)
-    assert "native_bank_intraday_quotes" not in current_only.attrs
+    single = {key: current_only.attrs[key] for key in ("native_bank_quote", "native_bank_intraday_quotes")}
+    assert single["native_bank_intraday_quotes"] == [last["quote"]]
+    validate_published_bank_prefix(store, single, as_of=now)
+    assert "Last completed posting" in current_only.attrs["native_bank_entry_brief"]
+    assert "Intraday change requires a second posting" in current_only.attrs["native_bank_entry_brief"]
     assert "lost one or both sides" not in current_only.attrs["native_bank_entry_brief"]
+    Eligibility(store.data_root).revoke(last["review_id"], "synthetic latest posting withdrawal")
+    with pytest.raises(ValueError, match="referenced_intraday_bank_posting_changed_or_unqualified"):
+        validate_published_bank_prefix(store, single, as_of=now)
 
 
 def test_verified_intraday_prefix_retains_narrower_spread_below_old_reference(tmp_path):
@@ -283,7 +290,7 @@ def test_verified_intraday_prefix_retains_narrower_spread_below_old_reference(tm
         validate_published_bank_prefix(store, inputs, as_of=cutoff)
     current_only = load_committee_history("BOT-CNY-GOLD", "2y", store, fetch=_forbidden_fetch, as_of=cutoff)
     assert current_only.attrs["native_bank_quote"] == latest["quote"]
-    assert "native_bank_intraday_quotes" not in current_only.attrs
+    assert current_only.attrs["native_bank_intraday_quotes"] == [latest["quote"]]
 
 
 def test_quote_received_after_close_cannot_establish_an_in_session_trigger(tmp_path):

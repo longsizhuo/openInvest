@@ -5,19 +5,16 @@ import json
 from openinvest.core.committee.reasoning_quality import CHECKS
 from openinvest.core.decision_evidence import prepare_context
 from openinvest.core.memory_store import MemoryStore
+from tests.integrity_helpers import exit_alternatives
 from openinvest.core.runner.coordinator import save_committee_transcript
 
 
 def transcript(alternatives=None):
     if alternatives is None:
-        alternatives = [
-            {"kind": kind, "market_evaluation": "unknown", "applicability": "unknown",
-             "exit_intent": {"REDUCE_RISK": "risk_reduction", "TACTICAL_REENTRY": "tactical_reentry"}.get(kind)}
-            for kind in ["HOLD_EXISTING", "ADD", "REDUCE_RISK", "TACTICAL_REENTRY"]
-        ]
+        alternatives = exit_alternatives()
     roles={"MACRO":"SIGNAL: neutral\nSTRENGTH: 4","QUANT_R1":"SIGNAL: neutral\nSTRENGTH: 4",
            "QUANT_R2":"ADJUSTED_SIGNAL: neutral\nSTRENGTH: 4","RISK_R1":"SIGNAL: concerned\nSTRENGTH: 4\nMARKET_RISK: elevated\nLIQUIDITY: available",
-           "RISK_R2":"ADJUSTED_SIGNAL: concerned\nSTRENGTH: 4\nMARKET_RISK: elevated\nLIQUIDITY: available","CIO":"VERDICT: HOLD\nCONFIDENCE: 0.6\nDOMINANT_VIEW: risk\nSUGGESTED_ALLOC_CNY: 0\nALTERNATIVES_JSON: "+json.dumps(alternatives)}
+           "RISK_R2":"ADJUSTED_SIGNAL: concerned\nSTRENGTH: 4\nMARKET_RISK: elevated\nLIQUIDITY: available","CIO":"VERDICT: HOLD\nCONFIDENCE: 0.6\nDOMINANT_VIEW: risk\nSUGGESTED_ALLOC_CNY: 0\nMARKET_ASSESSMENT_JSON: "+json.dumps({"event": "terminal_return", "direction": "unknown", "horizon": "unknown"})+"\nALTERNATIVES_JSON: "+json.dumps(alternatives)}
     return "\n\n".join("=== "+name+" ===\n"+body for name,body in roles.items())
 
 
@@ -165,9 +162,9 @@ def test_billed_empty_verifier_does_not_automatically_charge_same_request_again(
     from openinvest.core.committee.reasoning_quality import make_request
     from openinvest.services.reasoning_review import review_once
     monkeypatch.setattr('openinvest.paths.INVEST_ROOT',tmp_path)
-    alternatives=[{'kind':kind,'market_evaluation':'unknown','applicability':'unknown','exit_intent':{'REDUCE_RISK':'risk_reduction','TACTICAL_REENTRY':'tactical_reentry'}.get(kind)}
-        for kind in ('HOLD_EXISTING','ADD','REDUCE_RISK','TACTICAL_REENTRY')]
-    req=make_request(sources={},proposal={'fields':{'alternatives':alternatives},'memo':'synthetic qualitative judgment'})
+    req=make_request(sources={},proposal={'fields':{'verdict':'HOLD','alternatives':exit_alternatives(),
+        'market_assessment':{'event':'terminal_return','direction':'unknown','horizon':'unknown'}},
+        'memo':'synthetic qualitative judgment'})
     called=[]
     def ask(*args):called.append(1);return ''
     first=review_once(req,memory_root=tmp_path/'memory',agent_factory=lambda *a,**kw:object(),ask=ask,asset='TEST')

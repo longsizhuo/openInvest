@@ -432,7 +432,8 @@ def run_committee(
             "`market_assessment.forecast_target` field (inside MARKET_ASSESSMENT_JSON for text output). "
             "The target is the given market anchor to the close after the named number of sessions. "
             "Assess that exact feed, currency, unit and horizon. Use `unknown` when evidence is insufficient. "
-            "Omit `forecast_target` when describing a different price or timeframe. This target grants no trade authority.\n"
+            "Bind only the terminal_return event for this exact price and horizon. An uncertain or unknown answer can bind the question. "
+            "Keep first-touch conditions and cost-inclusive break-even events separate. This target grants no trade authority.\n"
             + json.dumps(forecast_evaluation, ensure_ascii=False, sort_keys=True)
         )
     if len(quant_history) > 1:
