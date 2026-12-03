@@ -160,7 +160,7 @@ uv run python scripts/import_commsec.py --lookback 30 --apply
 2. **REM Sleep** — 按 `(asset, verdict, regime)` 聚合事后命中率；HOLD 用波动率感知阈值 + 机会成本方向区分（踏空 vs 躲跌）→ `.dreams/candidates.json`
 3. **Deep Sleep** — 阈值门 `score≥0.8 / count≥3` 通过的 → 写 `insights/*.md` + 更新 `MEMORY.md` 索引
 
-> 完整设计见 [docs/wiki/03-dreaming.md](wiki/03-dreaming.md)。改源/阈值/窗口请同步更新该文档，避免脱节。
+> 完整设计见 [docs/wiki/03-dreaming.md](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/03-dreaming.md)。改源/阈值/窗口请同步更新该文档，避免脱节。
 
 详见 [OpenClaw Dreaming Guide](https://dev.to/czmilo/openclaw-dreaming-guide-2026-background-memory-consolidation-for-ai-agents-585e)。
 
