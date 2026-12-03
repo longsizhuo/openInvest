@@ -1,8 +1,7 @@
 """多时间维度切片分析（calc 层，ADR-026）
 
 从 utils/exchange_fee.py 拆出的纯计算核：所有函数吃传入的 DataFrame，零 fetch。
-注意 `_calc_max_drawdown` / `_calc_volatility` 与 calc/market_metrics 的同名系
-函数**口径不同**（本模块吃 Series、market_metrics 吃 OHLC df），禁止合并。
+阶段最大回撤在各切片内计算。波动率与 calc/market_metrics 共用相邻收盘价收益口径。
 """
 from __future__ import annotations
 
@@ -90,8 +89,12 @@ def _calc_max_drawdown(series: pd.Series) -> float:
 
 
 def _calc_volatility(series: pd.Series) -> float:
-    if len(series) < 2: return 0.0
-    return series.pct_change().std() * np.sqrt(252)
+    if len(series) < 2:
+        return 0.0
+    from openinvest.calc.market_metrics import _calc_volatility_annualized
+
+    value = _calc_volatility_annualized(series)
+    return float("nan") if value is None else value
 
 
 def _analyze_slice(df_slice: pd.DataFrame, label: str, current_price: float) -> str:
@@ -113,7 +116,7 @@ def analyze_multi_timeframe(hist: pd.DataFrame, title: str, *, include_source_ti
     本函数只负责：拿 metrics dict + 切窗口算阶段收益 + 拼成给 LLM 看的字符串。
     任何 MA / RSI / 分位 / ATR 改动 → 改 calc/market_metrics.py，不要在这里加。
     """
-    from openinvest.calc.market_metrics import compute_metrics
+    from openinvest.calc.market_metrics import TRADING_DAYS_2Y, compute_metrics
 
     if hist.empty:
         return f"数据缺失: {title}"
@@ -137,16 +140,8 @@ def analyze_multi_timeframe(hist: pd.DataFrame, title: str, *, include_source_ti
     pos = metrics["price_quantile_2y"]
     rvol = metrics.get("rvol")
 
-    slices = {
-        "1-Week": hist.tail(5),
-        "1-Month": hist.tail(21),
-        "6-Months": hist.tail(126),
-        "1-Year": hist.tail(252),
-        # 504 交易日 ≈ 2 年。用整个 hist（get_history_df(days=730) ≈ 730 交易日
-        # ≈ 2.9 日历年）会把 2Y Ret/MaxDD 窗口高估 ~45%；2026-06-13 修 price_quantile
-        # 时加了 tail(504) 但漏了这个兄弟切片（CR 命中）。
-        "2-Years": hist.tail(504),
-    }
+    # N close-to-close changes span N+1 closing observations.
+    horizons = {"1-Week": 5, "1-Month": 21, "6-Months": 126, "1-Year": 252, "2-Years": TRADING_DAYS_2Y}
 
     rsi_str = f"{rsi_14:.2f}" if rsi_14 is not None else "N/A"
     # CONTAMINATION CHANNEL (ADR-022): 绝对价位/宏观点位逐字进 prompt → 记忆过历史的 LLM 可反推年代;归一化能压低但杀纪律规则(VIX>20=fear 吃绝对值),不可消除。
@@ -158,16 +153,24 @@ def analyze_multi_timeframe(hist: pd.DataFrame, title: str, *, include_source_ti
 
     if pos is not None:
         # 真百分位排名：历史 X% 的交易日收盘价 ≤ 当前价（不是区间归一位置）
+        sample_count = min(hist["Close"].count(), TRADING_DAYS_2Y)
+        window = "2y" if sample_count == TRADING_DAYS_2Y else f"{sample_count} observed closes"
         report_lines.append(
-            f"Price Percentile (2y): {pos:.0%} (历史 {pos:.0%} 交易日收盘价 ≤ 当前价)"
+            f"Price Percentile ({window}): {pos:.0%} (历史 {pos:.0%} 交易日收盘价 ≤ 当前价)"
         )
     if rvol is not None:
         # 相对成交量：> 1 放量，< 1 缩量（依赖 DB 补存 Volume）
         report_lines.append(f"RVOL(20): {rvol:.2f}x (当日量 / 前 20 日均量)")
 
     report_lines.append("**Timeframe Performance:**")
-    for label, df_slice in slices.items():
-        report_lines.append(_analyze_slice(df_slice, label, current_price))
+    for label, sessions in horizons.items():
+        window = hist.tail(sessions + 1)
+        close = window["Close"]
+        valid = np.isfinite(close) & (close > 0)
+        if len(window) < sessions + 1 or not valid.all():
+            report_lines.append(f"- **{label}**: N/A ({int(valid.sum())}/{sessions + 1} valid closes)")
+        else:
+            report_lines.append(_analyze_slice(window, label, current_price))
 
     report_lines.append("**Key Levels:**")
     if ma_120 is not None:
