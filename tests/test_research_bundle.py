@@ -240,3 +240,15 @@ def test_malformed_signed_conditional_distributions_are_rejected(tmp_path, resea
         research_publication(tmp_path, schema_version=2, input_as_of='2025-01-02T00:00:00Z',
                              fields={'return_distribution': field})
     assert not (tmp_path / 'research_bundles/public-us/v1.json').exists()
+
+
+def test_shared_research_grants_respect_ledger_exclusions(tmp_path, research_publication, monkeypatch):
+    public, ledger = tmp_path / 'public', tmp_path / 'ledger'
+    ref = research_publication(public)
+    monkeypatch.setenv("INVEST_PUBLIC_RESEARCH_ROOT", str(public))
+    assert get_research_bundle('public-us', AS_OF, 'v1', root=ledger) == ref
+    assert resolve_research_view(ref, AS_OF, 'advice', root=ledger)['status'] == 'available'
+    assert not (ledger / 'integrity/eligibility.json').exists()
+    Eligibility(ledger).revoke('test:dataset', 'ledger-specific exclusion')
+    assert resolve_research_view(ref, AS_OF, 'advice', root=ledger)['reason'] == 'revoked'
+    assert resolve_research_view(ref, AS_OF, 'advice', root=public)['status'] == 'available'

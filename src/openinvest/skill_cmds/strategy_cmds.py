@@ -87,6 +87,17 @@ def _parse_alerts(items) -> dict:
     return out
 
 
+def allocation_changes(args: argparse.Namespace) -> dict:
+    from openinvest.core.schemas import ActionPlanPolicy
+    policy_file = getattr(args, "action_plan_policy", None)
+    return {
+        "target_allocation_stock": args.stock, "target_allocation_cash": args.cash,
+        "target_pcts": _parse_target_pcts(getattr(args, "target_pct", None)) or None,
+        "alerts": _parse_alerts(getattr(args, "alert", None)) or None,
+        "action_plan_policy": ActionPlanPolicy.model_validate_json(policy_file.read_bytes()) if policy_file else None,
+    }
+
+
 def cmd_set_allocations(args: argparse.Namespace) -> None:
     """改资产配置目标：股票/现金配比和/或按标的的目标权重 / 报警线。示例:
         skill set_allocations --stock 0.8 --cash 0.2
@@ -97,14 +108,12 @@ def cmd_set_allocations(args: argparse.Namespace) -> None:
         skill set_allocations --alert GC=F:price_below=none                        # 清掉一条；GC=F=none 清空该标的全部
     """
     from openinvest.services import strategy_write as svc
-
     try:
-        pcts = _parse_target_pcts(getattr(args, "target_pct", None))
-        alerts = _parse_alerts(getattr(args, "alert", None))
-    except ValueError as e:
+        changes = allocation_changes(args)
+    except (OSError, ValueError) as e:
         _print_json({"status": "error", "error": str(e)})
         sys.exit(1)
-    _run(svc.set_allocations, args.stock, args.cash, target_pcts=pcts or None, alerts=alerts or None)
+    _run(svc.set_allocations, **changes)
 
 
 def cmd_track_asset(args: argparse.Namespace) -> None:

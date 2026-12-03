@@ -393,6 +393,38 @@ def adjusted_with_raw(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _save_completed_native_closes(symbol, frame, metadata, received_at):
+    from openinvest.utils.market_observation import history_observation, utc_time
+
+    if (metadata.get("symbol") != symbol or metadata.get("instrumentType") not in ("EQUITY", "ETF", "CRYPTOCURRENCY")
+            or not metadata.get("currency") or not {"CloseRaw", "Stock Splits", "Dividends", "Volume"}.issubset(frame)):
+        return
+    evidence = history_observation(frame, metadata=metadata, now=received_at, received_at=received_at)
+    completed = set(evidence["completed_session_dates"])
+    latest = evidence["session_date"]
+    if latest in completed and latest in evidence["completion_ends"]:
+        close_time = utc_time(evidence["completion_ends"][latest])
+        last_trade = utc_time(metadata.get("regularMarketTime"))
+        if last_trade is None or last_trade < close_time:
+            completed.discard(latest)
+    if not completed:
+        return
+    zone = evidence["exchange_timezone"]
+    rows = []
+    previous = previous_close = None
+    for stamp, bar in frame.iterrows():
+        day = (stamp.tz_convert(zone) if stamp.tzinfo else stamp).date().isoformat()
+        if day in completed and previous and bar["Volume"] > 0 and math.isfinite(bar["CloseRaw"]) and bar["CloseRaw"] > 0:
+            actions = [bar["Dividends"], bar["Stock Splits"], bar.get("Capital Gains", 0)]
+            corporate_action = int(any(actions)) if all(math.isfinite(v) for v in actions) else None
+            rows.append((symbol, day, previous, metadata["currency"], metadata["instrumentType"], zone,
+                         float(bar["CloseRaw"]), corporate_action, evidence["completion_ends"].get(day), received_at,
+                         previous_close))
+        previous, previous_close = day, float(bar["CloseRaw"])
+    if rows:
+        _STORE.save_completed_closes(rows)
+
+
 def history_with_raw(ticker, **kwargs) -> pd.DataFrame:
     """``ticker.history(auto_adjust=False, **kwargs)`` 经 :func:`adjusted_with_raw` 折成「旧 close 语义 + CloseRaw」。
     get_history_data / scripts.backfill_history / backfill_raw_close 共用这一条抓取口径。"""
@@ -513,6 +545,7 @@ def get_history_data(
             if not df_yf.empty:
                 from openinvest.utils.market_observation import provider_metadata
                 selected_metadata = provider_metadata(ticker)
+                _save_completed_native_closes(symbol, df_yf, selected_metadata, selected_received_at)
                 if "price_basis" in df_yf.attrs:
                     selected_basis = df_yf.attrs["price_basis"]
                     tail = df_yf["Close"].tail(2)

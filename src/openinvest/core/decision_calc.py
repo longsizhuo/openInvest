@@ -90,7 +90,8 @@ def history_as_trades(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "units": a.raw.get("units"), "price": a.raw.get("price"), "status": status,
             "source": a.source, "evidence_basis": a.evidence_basis,
             "execution_domain": domain,
-            "fee_status": a.fee_status,
+            "fee_status": a.fee_status, "trade_date": a.trade_date, "fill_currency": a.raw.get("currency"),
+            "fee": a.fee, "fee_currency": a.raw.get("currency"),
             "source_reference": a.source_reference,
         })
     return out
@@ -143,7 +144,7 @@ def trade_identity(trade: dict) -> str:
 def decision_trade_evidence(
     trades: list[dict], decision_id: str | None, date: str, symbol: str, verdict: str, *,
     allow_legacy: bool = True, citations: dict[int | str, str | None] | None = None,
-    disputed: Collection[int | str] = (),
+    disputed: Collection[int | str] = (), allow_divergence: bool = False,
 ) -> dict:
     """Attribute explicitly linked fills and verify that cited IDs still identify the same trade."""
     citations = citations or {}
@@ -167,7 +168,9 @@ def decision_trade_evidence(
             continue
         if grade == "unknown":
             continue
-        if trade.get("symbol") != symbol or not direction or trade.get("direction") != direction:
+        if trade.get("symbol") != symbol or trade.get("direction") not in ("BUY", "SELL") or (
+            not allow_divergence and trade["direction"] != direction
+        ):
             conflict = True
             continue
         missing.discard(ref)

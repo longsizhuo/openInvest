@@ -220,7 +220,7 @@ add `Authorization: Bearer $INVEST_API_TOKEN` when curling.
 ## Tool lookup (MCP first; long tail in references/tools.md)
 
 **MCP users** (auto-registered once the plugin is installed; same for Claude Code / Codex): doctor / status / strategy /
-history / live_prices / what_if / rebalance_plan / discipline / decisions / explain_decision /
+history / live_prices / what_if / rebalance_plan / user_action_plan / user_alpha_scoreboard / confirm_position_limits / discipline / decisions / explain_decision /
 record_feedback / record_execution / ingest_event / buy / record_existing_position / record_balance_observation / sell / deposit / withdraw /
 record_dividend / record_fee / record_split / record_return_of_capital /
 place_fund_order / confirm_fund_order / cancel_fund_order /

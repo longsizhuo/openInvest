@@ -9,6 +9,9 @@ If both local and hosted ledgers are available and the user's intended ledger is
 1. Call `doctor` first. If it returns `needs_setup`, follow the packaged `invest-setup` skill.
 2. Use `status`, `strategy`, `history`, `decisions`, and `explain_decision` for the corresponding questions. Use `live_prices` before interpreting current prices, and report their dates and currencies.
 3. Use `quality_status` and `source_snapshot` when evidence is missing, stale, disputed, or restricted. Historical records are not automatically qualified as current evidence. Keep untrusted, constrained and incomplete analyses distinct from a market HOLD.
+4. For “what do I do now?”, call `user_action_plan`. Show the proposed units, fee, and change in portfolio risk. If the plan is blocked, explain the missing input or constraint.
+5. For “how did my choices compare?”, call `user_alpha_scoreboard`. Compare all three net results in the same currency and window, identify the execution evidence, and leave unavailable outcomes unscored.
+6. To link the plan, pass the displayed row's `plan_ref` and decision ID to `record_feedback` or `record_execution`. A decline records intent. Once the user confirms retaining the position without trading, record `executed=false`. For a trade, cite its ledger IDs or provide the user’s actual per-fill quantities, prices, currencies, fees and execution times via `reported_fills`. Record a zero fee only when confirmed.
 
 ## Ledger changes
 

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime
 from functools import partial, wraps
 from inspect import iscoroutinefunction
 from typing import Annotated, Any, Dict, List, Literal, Optional
@@ -38,6 +39,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from openinvest.calc.news_reaction import ReleaseComparison
 from openinvest.core.decision_calc import FeedbackReason, FeedbackStatus, FillStatus
+from openinvest.core.schemas import ActionPlanPolicy, ReportedFill
 from openinvest.utils.advisory import is_advisory_mode, require_research_account
 from openinvest.utils.symbols import safe_symbol
 
@@ -342,6 +344,31 @@ def rebalance_plan(
 
 
 @_tool(annotations=_RO)
+def user_action_plan() -> Dict[str, Any]:
+    """Show the account's current action plan with whole-lot quantities, costs, risk
+    before and after the proposed trades, and plain-language reasons or blockers.
+    This is a preview and places no orders.
+    """
+    _check_advisory()
+    from openinvest.services.action_plan import build_action_plan
+    return build_action_plan()
+
+
+@_tool(annotations=_RO)
+def user_alpha_scoreboard(
+    days: Annotated[int, Field(ge=1, le=3650, description="Decision lookback in calendar days.")] = 90,
+    window_days: Literal[1, 7, 30] = 30,
+) -> Dict[str, Any]:
+    """Compare the net result of following each recommendation, the user's reported
+    or confirmed action, and passive holding over the same window. Read results by
+    evidence level. Missing observations and immature windows carry no implied return.
+    """
+    _check_advisory()
+    from openinvest.services.user_alpha import user_alpha_scorecard
+    return user_alpha_scorecard(days=days, window_days=window_days)
+
+
+@_tool(annotations=_RO)
 def discipline() -> Dict[str, Any]:
     """Get the committee's discipline ledger: how often it chose inaction
     (HOLD ratio), how many impulsive user trades its rules intercepted, and
@@ -459,12 +486,14 @@ def event_history(hours: Annotated[int,Field(ge=1,description="Current qualified
 @_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
 def record_execution(
     decision_id: Annotated[str, Field(description="Decision UUID, or an unambiguous legacy <date>/<symbol>.")],
-    executed: Annotated[bool, Field(strict=True, description="Whether the user reports having executed this decision.")],
+    executed: Annotated[bool, Field(strict=True, description="True for a reported trade. False when the user confirms retaining the position without trading on this decision. For intent alone use record_feedback.")],
     reason: Optional[str] = None,
     trade_ids: Annotated[Optional[List[StrictInt | StrictStr]], Field(description="Explicit trades.db IDs or history:<index> references.")] = None,
     context_id: Optional[str] = None,
     idempotency_key: Annotated[Optional[str], Field(description="Reuse for retries of this same report.")] = None,
     fill_status: Optional[FillStatus] = None,
+    plan_ref: Annotated[Optional[str], Field(description="Exact plan_ref from the proposed row shown to the user.")] = None,
+    reported_fills: Annotated[list[ReportedFill] | None, Field(description="User-reported fills in this instrument, as an alternative to linked ledger trade IDs. These record evidence for scoring only.")] = None,
 ) -> Dict[str, Any]:
     """Record an execution report. Omit fill_status when the extent of the fill is unknown.
     The ledger derives evidence strength from linked trades. Use record_feedback for intent.
@@ -472,7 +501,7 @@ def record_execution(
     _check_advisory()
     from openinvest.core.decision_ledger import record_execution as _rec
     return _rec(decision_id, executed, reason=reason, trade_ids=trade_ids, context_id=context_id,
-                idempotency_key=idempotency_key, fill_status=fill_status)
+                idempotency_key=idempotency_key, fill_status=fill_status, plan_ref=plan_ref, reported_fills=reported_fills)
 
 
 @_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
@@ -483,12 +512,13 @@ def record_feedback(
     context_id: Optional[str] = None,
     display_confirmed: Annotated[Optional[StrictBool], Field(description="Whether display to the user was verified. Omit if unknown.")] = None,
     idempotency_key: Annotated[Optional[str], Field(description="Reuse for retries. Use a new key for a correction.")] = None,
+    plan_ref: Annotated[Optional[str], Field(description="Exact plan_ref from the proposed row shown to the user.")] = None,
 ) -> Dict[str, Any]:
     """Record the user's response to a recommendation independently of any execution."""
     _check_advisory()
     from openinvest.core.decision_ledger import record_feedback as _rec
     return _rec(decision_id, feedback_status, reason=reason, context_id=context_id,
-                display_confirmed=display_confirmed, idempotency_key=idempotency_key)
+                display_confirmed=display_confirmed, idempotency_key=idempotency_key, plan_ref=plan_ref)
 
 
 @_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
@@ -1161,11 +1191,26 @@ _STRAT_W = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotent
 
 
 @_tool(annotations=_STRAT_W)
+def confirm_position_limits(
+    symbol: str, held_units: float, sellable_units: float, lot_size: int, currency: str,
+    kind: Literal["equity", "etf"], observed_at: datetime,
+) -> Dict[str, Any]:
+    """Confirm the held and sellable shares, shares per lot, currency and timestamp
+    actually shown by the broker. The quantity must match this ledger. Explicit zero
+    can confirm a tracked stock or ETF has no position. Cash and fills are untouched.
+    """
+    _check_advisory()
+    return _pm().confirm_position_limits(symbol, held_units=held_units, sellable_units=sellable_units,
+                                         lot_size=lot_size, currency=currency, kind=kind, observed_at=observed_at)
+
+
+@_tool(annotations=_STRAT_W)
 def set_allocations(
     target_allocation_stock: Annotated[Optional[float], Field(description="Stock weight in [0, 1], e.g. 0.7. Pass together with target_allocation_cash (they must sum to ~1.0); omit both to leave the stock/cash split unchanged.", ge=0, le=1)] = None,
     target_allocation_cash: Annotated[Optional[float], Field(description="Cash weight in [0, 1], e.g. 0.3. Pass together with target_allocation_stock; omit both to leave the split unchanged.", ge=0, le=1)] = None,
     target_pcts: Annotated[Optional[Dict[str, Optional[float]]], Field(description="Per-asset target weights as {symbol: fraction of total assets in [0, 1]}, e.g. {'510300.SS': 0.3, 'GC=F': 0.2}. Symbols must already be tracked (see track_asset). A null value clears that asset's target (back to an equal split). The weights must sum to <= target_allocation_stock (the new one if you pass it in the same call).")] = None,
     alerts: Annotated[Optional[Dict[str, Optional[Dict[str, Optional[float]]]]], Field(description="Per-asset alert lines as {symbol: {rule: value}}, rule in price_above / price_below / day_drop_pct / day_rise_pct / drawdown_from_cost_pct, e.g. {'GC=F': {'price_below': 900, 'day_drop_pct': 2}}. Rules you name overwrite, a null rule value clears just that rule, rules you don't mention stay; a null for the whole symbol clears all its alerts. Symbols must already be tracked. *_pct values are percentage points (3 = 3%), unlike target_pct. Alerts are only delivered when INVEST_EVENT_ALERT=1 is set on the server.")] = None,
+    action_plan_policy: Annotated[Optional[ActionPlanPolicy], Field(description="Replace the action plan limits and confirmed all-in proportional fee schedule. Use the user's stated constraints and exact tickers.")] = None,
 ) -> Dict[str, Any]:
     """Update the strategy's target allocation: the stock/cash ratio and/or
     the per-asset target weights that `rebalance_plan` reads, and/or the
@@ -1193,7 +1238,7 @@ def set_allocations(
     from openinvest.services import strategy_write as svc
     try:
         return svc.set_allocations(target_allocation_stock, target_allocation_cash,
-                                   target_pcts=target_pcts, alerts=alerts)
+                                   target_pcts=target_pcts, alerts=alerts, action_plan_policy=action_plan_policy)
     except ValueError as e:
         return {"status": "error", "error": str(e)}
 

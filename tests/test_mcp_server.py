@@ -19,7 +19,7 @@ EXPECTED_TOOLS = {
     # 日报：agent 模式只读当天交卷，没交卷的列 missing_verdicts
     "daily_report",
     # 再平衡清单：只出清单不下单（读持仓，顾问模式拒绝）
-    "rebalance_plan",
+    "rebalance_plan", "user_action_plan", "user_alpha_scoreboard", "confirm_position_limits",
     # 补录用系统前就持有的仓位（不扣现金）：独立工具，老 server 上 Unknown tool 而不是静默扣现金
     "record_existing_position", "record_balance_observation",
     # 账本活动（ADR-027 PR2）：interest 并入 record_dividend 的 kind、tax 并入 record_fee 的 kind
@@ -107,7 +107,7 @@ READONLY_TOOLS = {
     "event_history",
     "committee_review",
     "doctor", "quality_status", "status", "strategy", "history", "live_prices", "what_if", "discipline",
-    "decisions", "explain_decision", "news_sources", "rebalance_plan",
+    "decisions", "explain_decision", "news_sources", "rebalance_plan", "user_action_plan", "user_alpha_scoreboard",
 }
 # destructive 桶：动钱 4 件 + 账本活动 4 件（动现金 / 改持仓数量与成本）+ 场外基金两段式 3 件 + untrack_asset / remove_news_source（删配置条目，client 该弹确认）
 MONEY_TOOLS = {"buy", "sell", "deposit", "withdraw", "record_existing_position", "record_balance_observation",
@@ -195,7 +195,9 @@ def test_advisory_mode_blocks_non_whitelisted_tools(monkeypatch):
     calls = {
         "doctor": {}, "status": {}, "history": {}, "strategy": {}, "discipline": {}, "decisions": {},
         "what_if": {"symbol": "GC=F"},
-        "rebalance_plan": {},
+        "rebalance_plan": {}, "user_action_plan": {}, "user_alpha_scoreboard": {},
+        "confirm_position_limits": {"symbol": "AAA", "kind": "equity", "currency": "USD", "held_units": 0,
+                                    "sellable_units": 0, "lot_size": 1, "observed_at": "2026-05-08T22:00:00Z"},
         "buy": {"symbol": "GC=F", "units": 1, "price": 1},
         "record_existing_position": {"symbol": "GC=F", "units": 1, "price": 1},
         "record_balance_observation": {'reference_symbol':'SYNTHETIC','as_of':'2026-11-08T00:00:00+00:00',

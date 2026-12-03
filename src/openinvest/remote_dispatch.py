@@ -187,6 +187,50 @@ def _h_strategy(_: argparse.Namespace) -> None:
     _print_response_or_die(_request("GET", "/api/skill/strategy"))
 
 
+def _h_user_action_plan(_: argparse.Namespace) -> None:
+    _print_response_or_die(_request("GET", "/api/user_action_plan", timeout=120))
+
+
+def _h_user_alpha_scoreboard(args: argparse.Namespace) -> None:
+    _print_response_or_die(_request("GET", "/api/user_alpha_scoreboard", params={
+        "days": args.days, "window_days": args.window_days,
+    }))
+
+
+def _h_record_execution(args: argparse.Namespace) -> None:
+    _print_response_or_die(_request("POST", "/api/decisions/execution", json_body={
+        "decision_id": args.decision_id, "executed": not args.rejected, "reason": args.reason,
+        "trade_ids": args.trade_ids, "reported_fills": args.reported_fills, "fill_status": args.fill_status, "context_id": args.context_id,
+        "plan_ref": args.plan_ref, "idempotency_key": args.idempotency_key,
+    }, idempotency_key=args.idempotency_key))
+
+
+def _h_record_feedback(args: argparse.Namespace) -> None:
+    _print_response_or_die(_request("POST", "/api/decisions/feedback", json_body={
+        "decision_id": args.decision_id, "feedback_status": args.feedback_status, "reason": args.reason,
+        "display_confirmed": args.display_confirmed, "context_id": args.context_id,
+        "plan_ref": args.plan_ref, "idempotency_key": args.idempotency_key,
+    }, idempotency_key=args.idempotency_key))
+
+
+def _h_set_allocations(args: argparse.Namespace) -> None:
+    from openinvest.skill_cmds.strategy_cmds import allocation_changes
+    try:
+        body = allocation_changes(args)
+    except (OSError, ValueError) as exc:
+        _die({"status": "error", "error": str(exc)})
+    if body["action_plan_policy"] is not None:
+        body["action_plan_policy"] = body["action_plan_policy"].model_dump()
+    _print_response_or_die(_request("PUT", "/api/strategy/allocations", json_body=body))
+
+
+def _h_confirm_position_limits(args: argparse.Namespace) -> None:
+    _print_response_or_die(_request("PUT", "/api/position_limits", json_body={
+        "symbol": args.symbol, "held_units": args.held_units, "sellable_units": args.sellable_units,
+        "currency": args.currency, "lot_size": args.lot_size, "kind": args.kind, "observed_at": args.observed_at.isoformat(),
+    }))
+
+
 def _h_history(args: argparse.Namespace) -> None:
     _print_response_or_die(_request("GET", "/api/skill/history", params={"n": args.n}))
 
@@ -492,6 +536,12 @@ def _h_run_committee(args: argparse.Namespace) -> None:
 _HANDLERS: Dict[str, Callable[[argparse.Namespace], None]] = {
     "status": _h_status,
     "strategy": _h_strategy,
+    "user_action_plan": _h_user_action_plan,
+    "user_alpha_scoreboard": _h_user_alpha_scoreboard,
+    "record_execution": _h_record_execution,
+    "record_feedback": _h_record_feedback,
+    "confirm_position_limits": _h_confirm_position_limits,
+    "set_allocations": _h_set_allocations,
     "history": _h_history,
     "what_if": _h_what_if,
     "doctor": _h_doctor,

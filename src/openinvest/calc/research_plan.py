@@ -6,9 +6,11 @@ from fractions import Fraction
 
 
 def _amount(value, field):
-    """JSON numbers expressed in decimal units. None denotes an unqualified fact."""
+    """Decimal JSON numbers or an exact internally computed account balance."""
     if value is None:
         return None
+    if isinstance(value, Fraction) and value >= 0:
+        return value
     if type(value) not in (int, float) or value < 0:
         raise ValueError(f'{field} must be a nonnegative finite number')
     return Fraction(str(value))
@@ -24,6 +26,8 @@ def preview_constrained_plan(view: dict, account_snapshot: dict, user_policy: di
     currency, history_price_basis/history_basis_qualified, units, sellable_units
     and lot_size. Use None for an unqualified amount, explicit zero for no holding.
     fee_rate is the snapshot's proportional transaction cost (0 for fee-free).
+    Alternatively fee_rates maps symbols to explicit buy/sell all-in proportions.
+    Per-symbol trade_amount_caps include buy fees; risk_value_caps bound notional.
 
     Policy: cash_floor, remaining_loss_budget for *additional* exposure, and
     stress_loss_fraction for the common downside scenario. prohibited_buys and
@@ -79,16 +83,17 @@ def preview_constrained_plan(view: dict, account_snapshot: dict, user_policy: di
 
     equity = _amount(account_snapshot.get('equity'), 'equity')
     rate = _amount(account_snapshot.get('fee_rate'), 'fee_rate')
+    schedules = account_snapshot.get('fee_rates')
     if not equity:
         result['constraints'].append('equity_unverified_or_zero')
-    if rate is None:
+    if rate is None and schedules is None:
         result['constraints'].append('fee_rate_unknown')
     if account_snapshot.get('currency') != view['currency']:
         result['constraints'].append('account_currency_mismatch')
     if result['constraints']:
         result.update(decision_status='REVIEW_REQUIRED', data_status='account_unverified')
         return result
-    if rate >= 1:
+    if rate is not None and rate >= 1:
         raise ValueError('fee_rate must be less than one')
     cash_eligible = account_snapshot.get('allocation_cash_eligible') is True
     cash = _amount(account_snapshot.get('available_cash'), 'available_cash')
@@ -110,6 +115,7 @@ def preview_constrained_plan(view: dict, account_snapshot: dict, user_policy: di
     sell_values = {}
     values_after = {}
     lots = {}
+    rates = {}
     review = False
     for symbol, weight in sorted(targets.items()):
         position = positions[symbol]
@@ -130,6 +136,24 @@ def preview_constrained_plan(view: dict, account_snapshot: dict, user_policy: di
         if symbol in prohibited[action]:
             reasons.append(f'{action.lower()}_prohibited')
             continue
+        rates[symbol] = (rate if schedules is None else
+                         _amount(schedules.get(symbol, {}).get(action.lower()), 'fee_rate'))
+        if rates[symbol] is None:
+            reasons.append('fee_rate_unknown')
+            review = True
+            continue
+        if rates[symbol] >= 1:
+            raise ValueError('fee_rate must be less than one')
+        cap = _amount(user_policy.get('trade_amount_caps', {}).get(symbol), 'trade_amount_caps')
+        if cap is not None and action == 'BUY':
+            cap /= 1 + rates[symbol]
+        if cap is not None and abs(gap) > cap:
+            gap = cap if action == 'BUY' else -cap
+            reasons.append('committee_amount_limit')
+        risk_cap = _amount(user_policy.get('risk_value_caps', {}).get(symbol), 'risk_value_caps')
+        if risk_cap is not None and abs(gap) > risk_cap:
+            gap = risk_cap if action == 'BUY' else -risk_cap
+            reasons.append('risk_budget_limit')
         lots[symbol] = _amount(position.get('lot_size'), 'lot_size')
         if not lots[symbol]:
             reasons.append('lot_size_unverified')
@@ -151,7 +175,7 @@ def preview_constrained_plan(view: dict, account_snapshot: dict, user_policy: di
                 reasons.append('cash_floor_unknown')
             if budget is None or stress is None:
                 reasons.append('loss_budget_or_stress_unknown')
-            if reasons:
+            if not cash_eligible or cash is None or reserve is None or budget is None or stress is None:
                 review = True
             else:
                 buy_needs[symbol] = gap
@@ -166,8 +190,9 @@ def preview_constrained_plan(view: dict, account_snapshot: dict, user_policy: di
     requested = sum(buy_needs.values())
     buy_scale = 1
     if requested:
-        cash_scale = max(cash - reserve, 0) / ((1 + rate) * requested)
-        risk_scale = budget / ((stress + rate) * requested)
+        buy_fees = sum(gap * rates[symbol] for symbol, gap in buy_needs.items())
+        cash_scale = max(cash - reserve, 0) / (requested + buy_fees)
+        risk_scale = budget / (stress * requested + buy_fees)
         buy_scale = min(1, cash_scale, risk_scale)
         for symbol in buy_needs:
             if cash_scale == buy_scale < 1:
@@ -176,7 +201,7 @@ def preview_constrained_plan(view: dict, account_snapshot: dict, user_policy: di
                 rows[symbol]['constraints'].append('loss_budget_limit')
 
     planned = {**sell_values, **{s: gap * buy_scale for s, gap in buy_needs.items()}}
-    spent = fees = Fraction(0)
+    spent = fees = buy_fees = Fraction(0)
     for symbol, amount in planned.items():
         row = rows[symbol]
         lot, price = lots[symbol], prices[symbol]
@@ -186,9 +211,10 @@ def preview_constrained_plan(view: dict, account_snapshot: dict, user_policy: di
             row['constraints'].append('lot_rounding')
         buying = row['market_action'] == 'BUY'
         values_after[symbol] += value if buying else -value
-        fees += value * rate
+        fees += value * rates[symbol]
         if buying:
             spent += value
+            buy_fees += value * rates[symbol]
         row.update(units=float(units), amount=float(value),
                    execution_permitted=bool(units) and user_policy.get('execution_authorized') is True)
     for symbol, value in values_after.items():
@@ -197,6 +223,6 @@ def preview_constrained_plan(view: dict, account_snapshot: dict, user_policy: di
                   'CONSTRAINED' if any(row['constraints'] for row in rows.values()) else 'READY',
                   data_status='account_unverified' if review else 'qualified',
                   allocatable_amount=float(spent),
-                  estimated_incremental_stress_loss=float(spent * (stress + rate)) if stress is not None else None,
+                  estimated_incremental_stress_loss=float(spent * stress + buy_fees) if stress is not None else None,
                   execution_permitted=any(row['execution_permitted'] for row in rows.values()))
     return result

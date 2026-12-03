@@ -134,6 +134,11 @@ def _add_idempotency_key(p: argparse.ArgumentParser) -> None:
                         "远端模式不传会自动生成 uuid4，出错时回显供重试")
 
 
+def _trade_ids(value: str) -> list[int | str]:
+    refs = (item.strip() for item in value.split(","))
+    return [ref if ref.startswith("history:") else int(ref) for ref in refs]
+
+
 def build_parser() -> argparse.ArgumentParser:
     """全部子命令的 argparse 定义（tests/test_mcp_server.py 的 CLI↔MCP 对等测试也读它）。"""
     from openinvest.core.decision_calc import FeedbackReason, FeedbackStatus, FillStatus
@@ -151,6 +156,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_brief)
     sub.add_parser("live_prices").set_defaults(func=cmd_live_prices)
     sub.add_parser("discipline", help="委员会纪律台账(不作为率+拦冲动+反事实损益)").set_defaults(func=cmd_discipline)
+    sub.add_parser("user_action_plan", help="查看当前建议、整手数量、费用、交易前后风险和阻塞原因").set_defaults(func=cmd_user_action_plan)
+    p = sub.add_parser("user_alpha_scoreboard", help="按执行证据比较系统方案、用户操作与持有的净结果")
+    p.add_argument("--days", type=int, default=90, help="回看决策的天数（1–3650）")
+    p.add_argument("--window-days", type=int, choices=(1, 7, 30), default=30, help="比较窗口的日历天数")
+    p.set_defaults(func=cmd_user_alpha_scoreboard)
+    p = sub.add_parser("confirm_position_limits", help="记录券商显示的实际持仓数量、可卖数量和每手数量")
+    p.add_argument("symbol")
+    p.add_argument("--held-units", required=True, type=float)
+    p.add_argument("--sellable-units", required=True, type=float)
+    p.add_argument("--lot-size", required=True, type=int)
+    p.add_argument("--currency", required=True)
+    p.add_argument("--kind", required=True, choices=("equity", "etf"))
+    p.add_argument("--observed-at", required=True, type=datetime.fromisoformat, help="观察这些券商数据的时间（含时区）")
+    p.set_defaults(func=cmd_confirm_position_limits)
 
     p = sub.add_parser("decisions",
         help="统一决策视图：决议↔干预↔执行↔结果 join + 采纳率（等价 GET /api/decisions）")
@@ -169,10 +188,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("record_execution",
         help="记录某条决议的实际执行声明和原因（等价 POST /api/decisions/execution）")
     p.add_argument("decision_id", help='decisions 返回的 UUID，也接受能唯一定位的旧日期/标的键')
-    p.add_argument("--rejected", action="store_true", help="标记为未执行（默认=已执行）")
+    p.add_argument("--rejected", action="store_true", help="确认本决策未发生交易、维持原仓。只表态拒绝请用 record_feedback")
     p.add_argument("--reason", help="原因（估值过高/资金不足/不同意委员会/...），宿主 Agent 采集")
-    p.add_argument("--trade-ids", help="逗号分隔的 trades.db 整数 ID 或 history:<序号>")
+    p.add_argument("--trade-ids", type=_trade_ids, help="逗号分隔的 trades.db 整数 ID 或 history:<序号>")
+    p.add_argument("--reported-fills", type=json.loads, help="自报成交的 JSON 数组，每笔含 side、units、price、currency、fee 和带时区的 executed_at")
     p.add_argument("--fill-status", choices=get_args(FillStatus))
+    p.add_argument("--plan-ref", help="用户看到的 user_action_plan 行引用")
     p.add_argument("--context-id")
     p.add_argument("--idempotency-key")
     p.set_defaults(func=cmd_record_execution)
@@ -181,6 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("feedback_status", choices=get_args(FeedbackStatus))
     p.add_argument("--reason", choices=get_args(FeedbackReason))
     p.add_argument("--display-confirmed", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--plan-ref", help="用户看到的 user_action_plan 行引用")
     p.add_argument("--context-id")
     p.add_argument("--idempotency-key")
     p.set_defaults(func=cmd_record_feedback)
@@ -461,6 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ---- strategy 写操作（issue #179：读写对等，与 MCP 工具同名同语义）----
     p = sub.add_parser("set_allocations", help="改股票/现金目标配比（两者和必须 ≈1）和/或按标的的目标权重 --target-pct、报警线 --alert")
     p.add_argument("--stock", type=float, default=None, help="股票目标比例 0~1（与 --cash 一起传）")
+    p.add_argument("--action-plan-policy", type=Path, help="替换方案约束与已确认的券商比例费用（JSON 文件）")
     p.add_argument("--cash", type=float, default=None, help="现金目标比例 0~1（与 --stock 一起传）")
     p.add_argument("--target-pct", action="append", metavar="SYMBOL=PCT", default=None,
                    help="按标的设目标权重（占总资产的 0~1 小数，可重复，如 --target-pct 510300.SS=0.3；"

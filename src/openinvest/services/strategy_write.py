@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from openinvest.core.memory_store import MemoryStore
-from openinvest.core.schemas import validate_strategy
+from openinvest.core.schemas import ActionPlanPolicy, validate_strategy
 from openinvest.services.symbol_map import resolve_symbol
 
 
@@ -143,6 +143,7 @@ def set_allocations(
     *,
     target_pcts: Optional[Dict[str, Optional[float]]] = None,
     alerts: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
+    action_plan_policy: ActionPlanPolicy | None = None,
     store: Optional[MemoryStore] = None,
 ) -> Dict[str, Any]:
     """改资产配置目标：stock/cash 比例（两者之和必须 ≈ 1，要传就一起传）和/或按标的的 target_pct / alerts。
@@ -155,10 +156,12 @@ def set_allocations(
     """
     if (target_allocation_stock is None) != (target_allocation_cash is None):
         raise ValueError("target_allocation_stock 与 target_allocation_cash 要么都传要么都不传（两者之和必须 ≈ 1）")
-    if target_allocation_stock is None and not target_pcts and not alerts:
-        raise ValueError("至少传 stock + cash 一组配比，或 target_pcts（按标的权重），或 alerts（按标的报警线）")
+    if target_allocation_stock is None and not target_pcts and not alerts and action_plan_policy is None:
+        raise ValueError("至少传 stock + cash 一组配比、target_pcts、alerts 或 action_plan_policy")
     with _store(store).transaction("strategy") as tx:
         before = _targets(tx.metadata)
+        if action_plan_policy is not None:
+            tx["action_plan_policy"] = action_plan_policy.model_dump()
         if target_allocation_stock is not None:
             tx["target_allocation_stock"] = target_allocation_stock
             tx["target_allocation_cash"] = target_allocation_cash
@@ -183,6 +186,8 @@ def set_allocations(
         _validate_or_raise(dict(tx.metadata), before)
         final_meta = dict(tx.metadata)
     parts = []
+    if action_plan_policy is not None:
+        parts.append("已保存方案约束和费率")
     if target_allocation_stock is not None:
         parts.append(f"股 {target_allocation_stock:.0%} / 现 {target_allocation_cash:.0%}")
     if target_pcts:
