@@ -371,7 +371,7 @@ def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
         return [json.loads(line) for line in stream if line.strip()]
 
 
-def _append_revision(path, decision, event, context_id, idempotency_key):
+def _append_revision(path, decision, event, context_id, idempotency_key, plan_ref):
     """Serialize revision numbers, trade ownership and retry receipts in one journal."""
     from openinvest.core.memory_store import _file_lock
     from openinvest.utils import oslock
@@ -382,6 +382,10 @@ def _append_revision(path, decision, event, context_id, idempotency_key):
         raise ValueError("idempotency_key must not be blank")
     record = {"schema": 3, "decision_id": decision["decision_id"],
               "context_id": decision["context_id"], "idempotency_key": idempotency_key, **event}
+    if plan_ref is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", plan_ref):
+            raise ValueError("invalid plan_ref")
+        record["plan_ref"] = plan_ref
     if "/" in decision["decision_id"]:
         record["legacy_transcript_sha256"] = decision["legacy_transcript_sha256"]
     aliases = {decision["decision_id"]}
@@ -394,6 +398,8 @@ def _append_revision(path, decision, event, context_id, idempotency_key):
         oslock.flock(stream, oslock.LOCK_EX)
         stream.seek(0)
         latest = None
+        bound = None
+        bound_at = None
         revision = 0
         line = ""
         for line in stream:
@@ -407,10 +413,15 @@ def _append_revision(path, decision, event, context_id, idempotency_key):
                         or identities.intersection(previous.get("trade_identities", {}).values())):
                     raise ValueError("trade is already linked to another decision")
                 continue
+            if previous.get("plan_receipt"):
+                bound = previous["plan_receipt"]
+                bound_at = datetime.fromisoformat(previous["recorded_at"])
+                if plan_ref is not None and bound["plan_ref"] != plan_ref:
+                    raise ValueError("another plan is already registered for this decision")
             if previous.get("kind", "execution") != event["kind"]:
                 continue
             if idempotency_key is not None and previous.get("idempotency_key") == idempotency_key:
-                if any(previous.get(k) != v for k, v in record.items()):
+                if previous.get("plan_ref") != plan_ref or any(previous.get(k) != v for k, v in record.items()):
                     raise ValueError("idempotency_key already used for a different report")
                 return previous
             if event["kind"] == "execution" and _execution_domain(previous) != event["execution_domain"]:
@@ -419,6 +430,21 @@ def _append_revision(path, decision, event, context_id, idempotency_key):
             revision += 1
         if latest is not None and all(latest.get(k) == v for k, v in record.items()):
             return latest
+        now = datetime.now().astimezone()
+        for fill in event.get("reported_fills", ()):
+            at = datetime.fromisoformat(fill["executed_at"])
+            if at > now:
+                raise ValueError("reported fill time is in the future")
+            if (bound_at is not None and at <= bound_at) or (plan_ref is not None and bound_at is None):
+                raise ValueError("record feedback with the plan_ref before execution to bind fills to this plan")
+        if plan_ref is not None and bound is None:
+            from openinvest.services.action_plan import resolve_plan_receipt
+
+            receipt = resolve_plan_receipt(decision["decision_id"], plan_ref)
+            if ((receipt["decision_id"], receipt["context_id"], receipt["symbol"], receipt["plan_ref"])
+                    != (decision["decision_id"], decision["context_id"], decision["symbol"], plan_ref)):
+                raise ValueError("plan receipt does not belong to this decision")
+            record["plan_receipt"] = receipt
         record.update(revision=revision + 1, recorded_at=datetime.now().astimezone().isoformat())
         if line and not line.endswith("\n"):
             stream.write("\n")
@@ -429,7 +455,7 @@ def _append_revision(path, decision, event, context_id, idempotency_key):
 def record_feedback(
     decision_id: str, feedback_status: FeedbackStatus, *, reason: FeedbackReason | None = None,
     context_id: str | None = None, display_confirmed: bool | None = None,
-    idempotency_key: str | None = None, path: Path | None = None,
+    idempotency_key: str | None = None, path: Path | None = None, plan_ref: str | None = None,
 ) -> Dict[str, Any]:
     """Append an explicit feedback revision, independently of execution."""
     from openinvest.core.memory_store import MemoryStore
@@ -444,10 +470,10 @@ def record_feedback(
     return _append_revision(path or _executions_path(), decision, {
         "kind": "feedback", "feedback_status": feedback_status, "reason": reason,
         "display_confirmed": display_confirmed,
-    }, context_id, idempotency_key)
+    }, context_id, idempotency_key, plan_ref)
 
 
-def _linked_fill_evidence(memory_root, decision, trade_ids, evidence_basis):
+def _linked_fill_evidence(memory_root, decision, trade_ids, evidence_basis, *, allow_divergence=False):
     """Validate cited SQLite IDs / portfolio history rows against the exact decision."""
     from openinvest.db.trades_db import TradesDB
 
@@ -471,7 +497,8 @@ def _linked_fill_evidence(memory_root, decision, trade_ids, evidence_basis):
         if trade is None:
             raise ValueError(f"trade_id {ref!r} not found")
         if (trade["symbol"] != decision["symbol"]
-                or trade["direction"] != _VERDICT_DIRECTION.get(decision["verdict"])):
+                or trade["direction"] not in ("BUY", "SELL")
+                or not allow_divergence and trade["direction"] != _VERDICT_DIRECTION.get(decision["verdict"])):
             raise ValueError(f"trade_id {ref!r} does not match the recommendation")
         bound = trade.get("verdict_id")
         if bound and not _vid_matches(bound, decision["decision_id"], decision["date"], decision["symbol"],
@@ -499,10 +526,12 @@ def record_execution(
     trade_ids: Optional[List[int | str]] = None, path: Optional[Path] = None, *,
     execution_domain: str = "client_reported", evidence_basis: Optional[str] = None,
     source_reference: Optional[str] = None, context_id: str | None = None,
-    fill_status: FillStatus | None = None, idempotency_key: str | None = None,
+    fill_status: FillStatus | None = None, idempotency_key: str | None = None, plan_ref: str | None = None,
+    reported_fills: list | None = None,
 ) -> Dict[str, Any]:
     """Record a report of execution. Only an explicitly linked live broker fill verifies it."""
     from openinvest.core.ledger_provenance import DOMAINS
+    from openinvest.core.schemas import ReportedFill
     from openinvest.core.memory_store import MemoryStore
 
     if type(executed) is not bool:
@@ -513,12 +542,19 @@ def record_execution(
         raise ValueError("fill_status requires a positive execution report and a valid fill status")
     if trade_ids and not executed:
         raise ValueError("trade_ids require a positive execution report")
+    if reported_fills is not None:
+        if not isinstance(reported_fills, list) or not reported_fills:
+            raise ValueError("reported_fills must be a nonempty list")
+        if not executed or execution_domain != "client_reported" or trade_ids is not None:
+            raise ValueError("reported_fills requires a positive client_reported execution without trade_ids")
+        reported_fills = [ReportedFill.model_validate(fill).model_dump(mode="json") for fill in reported_fills]
     root = MemoryStore().root
     decision = resolve_decision(root, decision_id)
     domain = execution_domain
     identities = {}
     if trade_ids:
-        grade, linked_domain, identities = _linked_fill_evidence(root, decision, trade_ids, evidence_basis)
+        grade, linked_domain, identities = _linked_fill_evidence(root, decision, trade_ids, evidence_basis,
+                                                                  allow_divergence=plan_ref is not None)
         if domain not in {"client_reported", linked_domain}:
             raise ValueError("execution_domain conflicts with linked fills")
         domain = linked_domain
@@ -544,11 +580,13 @@ def record_execution(
         "fill_status": fill_status, "evidence_basis": evidence_basis, "source_reference": source_reference,
         "reason": reason, "trade_ids": trade_ids,
     }
+    if reported_fills is not None:
+        record["reported_fills"] = reported_fills
     if identities:
         record["trade_identities"] = identities
     if grade == "paper":
         record["simulated_execution"] = executed
-    return _append_revision(path or _executions_path(), decision, record, context_id, idempotency_key)
+    return _append_revision(path or _executions_path(), decision, record, context_id, idempotency_key, plan_ref)
 
 
 def _related(rows: list[dict], decisions: dict) -> dict:
@@ -574,7 +612,19 @@ def _related(rows: list[dict], decisions: dict) -> dict:
 def _execution_view(row: dict, records: list[dict], trades: list[dict], disputed: set) -> dict:
     declarations = {}
     feedback = display = claim = simulation = None
+    plan = None
     for rec in records:
+        if "plan_receipt" in rec:
+            from openinvest.calc.user_alpha import make_plan_receipt
+
+            receipt = rec["plan_receipt"]
+            ref = receipt["plan_ref"]
+            if (plan or ref != rec["plan_ref"]
+                    or (receipt["decision_id"], receipt["context_id"], receipt["symbol"])
+                    != (row["decision_id"], row["context_id"], row["symbol"])
+                    or make_plan_receipt(**{k: v for k, v in receipt.items() if k != "plan_ref"}) != receipt):
+                raise ValueError("registered plan receipt integrity failure")
+            plan = {"bound_at": rec["recorded_at"], "receipt": receipt}
         if rec.get("kind") == "feedback":
             feedback = rec
             if rec.get("display_confirmed") is not None:
@@ -599,7 +649,7 @@ def _execution_view(row: dict, records: list[dict], trades: list[dict], disputed
                  for r in declarations.values() for ref in r.get("trade_ids") or ()}
     fills = decision_trade_evidence(trades, row["decision_id"], row["date"], row["symbol"],
                                    row["parsed"]["verdict"], allow_legacy=row["allow_legacy"],
-                                   citations=citations, disputed=disputed)
+                                   citations=citations, disputed=disputed, allow_divergence=plan is not None)
     level = fills["execution_evidence"]
     executed = claim["executed"] if claim is not None else None
     simulated = simulation["simulated_execution"] if simulation is not None else None
@@ -619,7 +669,7 @@ def _execution_view(row: dict, records: list[dict], trades: list[dict], disputed
     elif simulation is not None:
         level = "paper"
     return {
-        **fills, "feedback": feedback,
+        **fills, "feedback": feedback, "registered_plan": plan,
         "feedback_status": feedback["feedback_status"] if feedback else "no_response",
         "display_confirmed": display, "execution_evidence": level, "executed": executed,
         "execution": claim, "simulated_execution": simulation, "simulated_executed": simulated,
@@ -627,18 +677,19 @@ def _execution_view(row: dict, records: list[dict], trades: list[dict], disputed
     }
 
 
-def list_decisions(days: int = 90) -> List[Dict[str, Any]]:
+def list_decisions(days: int = 90, *, root: Path | None = None, trades: list[dict] | None = None,
+                   as_of: datetime | None = None) -> List[Dict[str, Any]]:
     """Join explicit recommendation links, independent feedback and market outcomes."""
     from openinvest.core.memory_store import MemoryStore
 
-    root = MemoryStore().root
+    root = root if root is not None else MemoryStore().root
     dreams = root / ".dreams"
     interventions = _load_jsonl(dreams / "interventions.jsonl")
     reviews = [r for r in _load_jsonl(dreams / "verdict_review.jsonl") if r.get("source") == "live"]
-    trades = _all_trades(root)
+    trades = _all_trades(root) if trades is None else trades
     trades = [{**t, "execution_domain": _execution_domain(t), "evidence_basis": execution_basis(t)}
               for t in trades]
-    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    cutoff = ((as_of or datetime.now()) - timedelta(days=days)).strftime("%Y-%m-%d")
     rows = decision_transcripts(root, cutoff=cutoff, known_symbols=(
         {r.get("asset") for r in interventions + reviews} | {t.get("symbol") for t in trades}))
 
@@ -651,7 +702,7 @@ def list_decisions(days: int = 90) -> List[Dict[str, Any]]:
         if "legacy_transcript_sha256" in row:
             versions[(f"{row['date']}/{row['symbol']}", row["legacy_transcript_sha256"])].append(row)
     aliases.update({key: matches[0] for key, matches in versions.items() if len(matches) == 1})
-    journal = _load_jsonl(_executions_path())
+    journal = _load_jsonl(dreams / "executions.jsonl")
     records = _related(journal, aliases)
     owners = defaultdict(set)
     for event in journal:

@@ -1501,6 +1501,15 @@ def current_decision(
         return False
 
 
+def current_plan_decision(memory_root, symbol):
+    """Read the execution-qualified head and its sealed research binding."""
+    head = _read_order(_sequence_path(memory_root, symbol)).get("head") or {}
+    if not current_decision(memory_root, head, symbol):
+        return None
+    return read_sealed_record(memory_root / ".evidence/decisions" / (head["decision_id"] + ".json"),
+                              id_field="decision_id")["payload"]
+
+
 def latest_display_decision(memory_root, symbol, *, for_continuation=False):
     """Current, account-scoped facts for continuing a previous analysis."""
     head = _read_order(_sequence_path(memory_root, symbol)).get("head") or {}

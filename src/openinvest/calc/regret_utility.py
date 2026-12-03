@@ -33,6 +33,13 @@ def regret_precision() -> Iterator[Context]:
         yield ctx
 
 
+def tranche_pct(amount: Decimal, origin_notional: Decimal) -> Decimal:
+    """Percentage points of the common fixed decision tranche."""
+    if not origin_notional.is_finite() or origin_notional <= 0:
+        raise ValueError("positive finite origin notional required")
+    return 100 * amount / origin_notional
+
+
 @regret_precision()
 def score_regret(
     origin: Posting,
@@ -111,11 +118,11 @@ def score_regret(
             peak = max(peak, wealth)
             drawdown = max(drawdown, peak - wealth)
 
-        loss = 100 * drawdown / notional
-        miss = 100 * (best - excess[action]) / notional
-        excess_5d = 100 * comparison.net_difference / notional
+        loss = tranche_pct(drawdown, notional)
+        miss = tranche_pct(best - excess[action], notional)
+        excess_5d = tranche_pct(comparison.net_difference, notional)
         avoided = max(Decimal(0), excess_5d) if action == "TRIM" else Decimal(0)
-        excess_xd = 100 * excess[action] / notional
+        excess_xd = tranche_pct(excess[action], notional)
         opportunity = max(Decimal(0), excess_xd) if action == "ADD" else Decimal(0)
         scores[action] = RegretScore(loss, miss, avoided, opportunity, excess_5d, excess_xd,
                                      avoided + opportunity - lambda_loss * loss - lambda_miss * miss)

@@ -14,6 +14,7 @@ from openinvest.connectors.web_api.models import (
     HoldingsImportRequest,
     HoldingsImportResponse,
     HoldingV2,
+    PositionLimitsRequest,
 )
 from openinvest.connectors.web_api.deps import get_pm
 
@@ -21,6 +22,15 @@ log = logging.getLogger("web_api")
 from openinvest.connectors.web_api.routers.read import _build_holding_v2
 
 router = APIRouter()
+
+
+@router.put("/api/position_limits", tags=["holdings_write"])
+def put_position_limits(body: PositionLimitsRequest, pm: PortfolioManager = Depends(get_pm)) -> dict:
+    """记录券商观察到的可卖数量与每手数量。"""
+    try:
+        return pm.confirm_position_limits(**body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/api/holdings/import", response_model=HoldingsImportResponse, tags=["holdings_write"])

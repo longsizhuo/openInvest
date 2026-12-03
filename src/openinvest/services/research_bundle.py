@@ -10,6 +10,7 @@ from datetime import datetime
 from hashlib import sha256
 import json
 import math
+import os
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -222,7 +223,7 @@ def get_research_bundle(universe_id: str, as_of: datetime | str, version: str, *
     """Fetch the whole public release into the local immutable cache and return its pinned reference."""
     at = utc_instant(as_of)
     selector = _Selector(universe_id=universe_id, version=version)
-    authority = _authority(root)
+    authority = _authority(Path(os.environ.get("INVEST_PUBLIC_RESEARCH_ROOT", root)))
     if universe_id not in authority.universes:
         raise ValueError('unknown public universe')
     relative = f'{universe_id}/{version}.json'
@@ -247,7 +248,8 @@ def resolve_research_view(bundle_ref: dict, as_of: datetime | str, use: str, *, 
         raise ValueError('unknown research use')
     at = utc_instant(as_of)
     ref = _Reference.model_validate(bundle_ref)
-    authority = _authority(root)
+    authority_root = Path(os.environ.get("INVEST_PUBLIC_RESEARCH_ROOT", root))
+    authority = _authority(authority_root)
     path = root / 'research_bundles' / ref.universe_id / f'{ref.version}.json'
     payload, content_hash = _verified(path.read_bytes(), ref, authority)
     if ref.sha256 != content_hash:
@@ -255,8 +257,9 @@ def resolve_research_view(bundle_ref: dict, as_of: datetime | str, use: str, *, 
     view = {**payload.model_dump(exclude_unset=True, exclude={'fields', 'author', 'schema_version', 'universe_id', 'version'}),
             'bundle_ref': ref.model_dump(), 'as_of': at.isoformat(), 'use': use, 'status': 'available',
             'assets': {}, 'fields': {}, 'shadow': {}}
-    evidence = Eligibility(root)
-    denied = evidence.excluded_ids()
+    evidence = Eligibility(authority_root)
+    local_denied = Eligibility(root).excluded_ids() if root != authority_root else set()
+    denied = evidence.excluded_ids() | local_denied
     protocol_id = f'research_protocol:{payload.protocol_sha256}'
     hashes = {content_hash, payload.protocol_sha256, *payload.parent_hashes.values()}
     if (hashes.intersection(authority.revoked_sha256) or hashes.intersection(denied)
@@ -274,7 +277,7 @@ def resolve_research_view(bundle_ref: dict, as_of: datetime | str, use: str, *, 
         reason = 'future_advice_as_of'
     elif use != 'audit' and not evidence.allows_digests(
         [(protocol_id, payload.protocol_sha256), *payload.parent_hashes.items()], use,
-        as_of=at, excluded_hashes=set(authority.revoked_sha256),
+        as_of=at, excluded_hashes=set(authority.revoked_sha256), excluded_ids=local_denied,
     ):
         reason = 'parent_unqualified'
     else:

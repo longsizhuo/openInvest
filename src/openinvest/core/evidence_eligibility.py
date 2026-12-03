@@ -176,7 +176,7 @@ class Eligibility:
         return self.allows_digests([(artifact_id, content_sha256)], use)
 
     def allows_digests(self, references: Iterable[tuple[str, str]], use: str, *, as_of: datetime | None = None,
-                       excluded_hashes: Collection[str] = ()) -> bool:
+                       excluded_hashes: Collection[str] = (), excluded_ids: Collection[str] = ()) -> bool:
         """Qualify content references and ancestors against the same current registry and exclusions."""
         if use == "audit":
             return True
@@ -184,6 +184,7 @@ class Eligibility:
             return False
         try:
             artifacts, revoked = self._state()
+            revoked.update(excluded_ids)
 
             def check(key: str, expected_hash: str, visiting: set[str]) -> bool:
                 if key in revoked or expected_hash in revoked or key in visiting or expected_hash in excluded_hashes:

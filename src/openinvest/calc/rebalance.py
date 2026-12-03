@@ -87,6 +87,28 @@ def _resolve_targets(positions: List[Dict[str, Any]], stock_pct: float) -> Tuple
     return tgt, src
 
 
+def settle_rounded_orders(rows, values, cash, total):
+    """Settle rounded notionals and known charges in one currency before computing NAV weights."""
+    after = dict(values)
+    buys, sales, fees = [], [], []
+    for row in rows:
+        if row['action'] not in ('BUY', 'SELL'):
+            continue
+        amount = row['amount']
+        if row['action'] == 'BUY':
+            buys.append(amount)
+            after[row['symbol']] += amount
+        else:
+            sales.append(amount)
+            after[row['symbol']] -= amount
+        fees.append(row['fee'])
+    buy, sell, fee = math.fsum(buys), math.fsum(sales), math.fsum(fees)
+    if total <= fee:
+        raise ValueError("费用已耗尽组合净资产")
+    return after, {'cash_before': cash, 'cash_after': cash + sell - buy - fee,
+                   'buy_total': buy, 'sell_total': sell, 'fees': fee, 'total_value_after': total - fee}
+
+
 def plan_rebalance(
     positions: List[Dict[str, Any]],
     *,
@@ -181,7 +203,7 @@ def plan_rebalance(
     budget = max(0.0, avail + proceeds - sell_fees)
     weight = {s: tgt[s] for s in under}
     alloc = _fill(buy_cost, weight, budget)
-    spent = buy_fees = 0.0
+    spent = 0.0
     for s, need in under.items():
         i, row = info[s], info[s]["row"]
         d = f"低配 {row['drift_pct']:+.1f}pp（目标 {row['target_pct']:.1f}%）"
@@ -198,9 +220,10 @@ def plan_rebalance(
                    reason=d + ("，买入回到目标" if got >= need - 1e-6
                                else f"，资金不足（缺口 {fmt(need)}，分到 {fmt(got)}），按目标权重分配"))
         row["fee"] = amt * i["buy_rate"]
-        buy_fees += row["fee"]
         spent += amt
 
+    _, settlement = settle_rounded_orders(
+        [i["row"] for i in info.values()], {s: i["value"] for s, i in info.items()}, cash, total)
     rows = []
     for i in info.values():
         r = i["row"]
@@ -210,11 +233,7 @@ def plan_rebalance(
         rows.append(r)
     rows.sort(key=lambda r: _RANK[r["action"]])
 
-    fees = sell_fees + buy_fees
-    cash_after = cash + proceeds - spent - fees
-    nav_after = total - fees
-    if nav_after <= 0:
-        raise ValueError("费用已耗尽组合净资产")
+    fees, cash_after, nav_after = (settlement[k] for k in ("fees", "cash_after", "total_value_after"))
     warnings: List[str] = []
     tsum = sum(tgt.values()) + target_cash_pct
     if abs(tsum - 1.0) > 0.02:
@@ -243,4 +262,4 @@ def plan_rebalance(
 
 
 # 完整历史导出面（calc 纪律：façade `import *` 的完备性依赖本列表）
-__all__ = ["MODES", "infer_lot_size", "plan_rebalance"]
+__all__ = ["MODES", "infer_lot_size", "plan_rebalance", "settle_rounded_orders"]

@@ -32,7 +32,14 @@ __all__ = [
     "cmd_confirm_fund_order",
     "cmd_cancel_fund_order",
     "cmd_record_balance_observation",
+    "cmd_confirm_position_limits",
 ]
+
+
+def cmd_confirm_position_limits(args):
+    _run_record(lambda: _resolve_pm().confirm_position_limits(
+        args.symbol, held_units=args.held_units, sellable_units=args.sellable_units,
+        lot_size=args.lot_size, currency=args.currency, kind=args.kind, observed_at=args.observed_at))
 
 
 def cmd_record_balance_observation(args):

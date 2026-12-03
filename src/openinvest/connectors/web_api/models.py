@@ -1,11 +1,13 @@
 """Pydantic 请求/响应模型 — 从 web_api.py 拆分（定义不变）。"""
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
-from openinvest.core.decision_calc import ExecutionEvidence, FeedbackStatus, FillStatus
+from openinvest.core.decision_calc import ExecutionEvidence, FeedbackReason, FeedbackStatus, FillStatus
+from openinvest.core.schemas import ActionPlanPolicy, ReportedFill
 
 
 
@@ -354,8 +356,11 @@ class EventCheckResponse(BaseModel):
 
 class AllocationsRequest(BaseModel):
     """PUT /api/strategy/allocations body"""
-    target_allocation_stock: float = Field(..., ge=0, le=1)
-    target_allocation_cash: float = Field(..., ge=0, le=1)
+    target_allocation_stock: float | None = Field(None, ge=0, le=1)
+    target_allocation_cash: float | None = Field(None, ge=0, le=1)
+    target_pcts: dict[str, float | None] | None = None
+    alerts: dict[str, dict[str, float | None] | None] | None = None
+    action_plan_policy: ActionPlanPolicy | None = None
 
 
 class TargetAssetCreate(BaseModel):
@@ -799,6 +804,7 @@ class DecisionExecution(BaseModel):
     reason: Optional[str] = None
     trade_ids: Optional[List[StrictInt | StrictStr]] = None
     recorded_at: Optional[str] = None
+    plan_ref: str | None = None
 
 
 class DecisionRecord(BaseModel):
@@ -850,6 +856,31 @@ class RecordExecutionRequest(BaseModel):
     reason: Optional[str] = Field(None, max_length=2000,
                                   description="未执行原因 / 执行备注（宿主 Agent 采集）")
     trade_ids: Optional[List[StrictInt | StrictStr]] = None
+    reported_fills: list[ReportedFill] | None = None
+    fill_status: FillStatus | None = None
+    plan_ref: str | None = None
+    context_id: str | None = None
+    idempotency_key: str | None = None
+
+
+class RecordFeedbackRequest(BaseModel):
+    decision_id: str = Field(max_length=256)
+    feedback_status: FeedbackStatus
+    reason: FeedbackReason | None = None
+    display_confirmed: StrictBool | None = None
+    plan_ref: str | None = None
+    context_id: str | None = None
+    idempotency_key: str | None = None
+
+
+class PositionLimitsRequest(BaseModel):
+    symbol: str
+    kind: Literal["equity", "etf"]
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    held_units: float = Field(ge=0, allow_inf_nan=False)
+    sellable_units: float = Field(ge=0, allow_inf_nan=False)
+    lot_size: StrictInt = Field(gt=0)
+    observed_at: datetime
 
 
 class SkillWhatIfRequest(BaseModel):
