@@ -151,7 +151,7 @@ def _review(request,*,agent_factory,ask,asset,external_raw,backend_allowed):
                 'source_qualification_granted':False,'trade_authorized':False}
     verifier = request.get("verifier_contract")
     version = verifier.get("schema_version") if isinstance(verifier, dict) else None
-    contract=alternative_contract(request["proposal"].get("fields") or {}, schema_version=version)
+    contract=alternative_contract(request["proposal"].get("fields") or {}, schema_version=version, sources=request["sources"])
     if not contract["valid"]:
         return {"status":"failed","policy":POLICY,"request_sha256":request["request_sha256"],
                 "contract_error":contract["reason"],**({"alternative_kind":contract["kind"]} if "kind" in contract else {}),

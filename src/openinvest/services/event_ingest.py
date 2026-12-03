@@ -84,6 +84,8 @@ def ingest_events(items: List[Dict[str, Any]], *, ingested_by: str = "host-agent
                       "source_regression":bool(bound.get("source_regression")) if bound else False,
                       "normalized_by":ingested_by},
         ))
+        if it.get("release_comparison") is not None and not (it.get("one_line_claim") or "").strip():
+            return {"status": "error", "error": "release_comparison requires a normalized one_line_claim, stance and severity"}
         if (it.get("one_line_claim") or "").strip():
             stance = str(it.get("stance") or "").lower()
             severity = str(it.get("severity") or "").lower()
@@ -111,6 +113,7 @@ def ingest_events(items: List[Dict[str, Any]], *, ingested_by: str = "host-agent
             "severity": f["severity"], "event_type": f.get("event_type"),
             "entities": f.get("entities") or [], "affected_symbols": f.get("affected_symbols") or [],
             "ts": f.get("ts") or item.published_at or "",
+            "release_comparison": f.get("release_comparison"),
         }, offset=0)
         ne.raw_item = item
         if authorize_source_use:

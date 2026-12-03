@@ -438,11 +438,16 @@ def test_new_provider_metadata_cannot_date_an_old_unobserved_cache_price(tmp_pat
     positive = response in {'direct','rebuild','only_rebuild'}
     assert result['Close'].iloc[-1] == (98.0 if positive else 55.0)
     assert observed['latest_price_observed'] is positive and observed['quote_fresh'] is positive
+    pair = {d.date().isoformat(): v for d, v in cached['Close'].tail(2).items()}
+    assert (observed.get('daily_close_pair') == pair) is (response == 'direct')
+    if response == 'direct':
+        assert observed['price_basis'] == 'raw_close'
     if not positive:
         assert observed['daily_alert_eligible'] is False
         assert NOW.date().isoformat() not in observed['completed_session_dates']
     before = list(calls)
     again = evidence.frame_observation(source.get_history_data('SYNTH'))
+    assert again.get('daily_close_pair') == observed.get('daily_close_pair')
     assert again['quote_fresh'] is positive and calls == before
     store.conn.close()
 

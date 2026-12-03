@@ -546,6 +546,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--symbols", help="受影响的 ticker，逗号分隔（如 GC=F,NDQ.AX）")
     p.add_argument("--entities", help="关键实体，逗号分隔")
     p.add_argument("--source-snapshot-id",help="绑定 pending_news 的原始来源快照，不改写原文")
+    p.add_argument("--release-comparison", type=json.loads, metavar="JSON",
+                   help="随 --claim 提交同口径实际值、发布前预期及逐字引文，可另附发行人指引对照")
     p.set_defaults(func=cmd_ingest_event)
 
     p = sub.add_parser("pending_news",

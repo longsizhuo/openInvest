@@ -36,6 +36,7 @@ from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
+from openinvest.calc.news_reaction import ReleaseComparison
 from openinvest.core.decision_calc import FeedbackReason, FeedbackStatus, FillStatus
 from openinvest.utils.advisory import is_advisory_mode, require_research_account
 from openinvest.utils.symbols import safe_symbol
@@ -505,6 +506,11 @@ def ingest_event(
     affected_symbols: Annotated[Optional[List[str]], Field(description="yfinance tickers the event materially affects, e.g. ['GC=F'].")] = None,
     entities: Annotated[Optional[List[str]], Field(description="Key entities (countries, companies, central banks), lowercase.")] = None,
     source_snapshot_id: Annotated[Optional[str], Field(description="Exact pending_news source snapshot to bind. Original source fields remain immutable; labels are your interpretation.")] = None,
+    release_comparison: Annotated[ReleaseComparison | None, Field(
+        description="With a normalized claim, copy the reported actual and prior consensus for the same metric, "
+        "period and unit from the source. Include guidance only when the issuer also compares its new and "
+        "previous guidance for the same period. Each quote must contain both original values."
+    )] = None,
 ) -> Dict[str, Any]:
     """Feed a finance news item you (the host agent) found into the event
     ledger, graded and mapped to affected symbols, stored for committee RAG
@@ -545,7 +551,9 @@ def ingest_event(
                            "source": source, "published_at": published_at,
                            "one_line_claim": one_line_claim, "stance": stance, "severity": severity,
                            "event_type": event_type, "affected_symbols": affected_symbols,
-                           "entities": entities,"source_snapshot_id":source_snapshot_id}],
+                           "entities": entities,"source_snapshot_id":source_snapshot_id,
+                           "release_comparison": release_comparison.model_dump(exclude_none=True)
+                           if release_comparison is not None else None}],
                          ingested_by=ingested_by)
 
 

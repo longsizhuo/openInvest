@@ -79,7 +79,20 @@ def _proposal(attempt, record, lineage):
     raise ValueError(f"sealed CIO response missing: {attempt}")
 
 
-def paired_windows(root: Path, costs: Path) -> Iterator[tuple[dict, ResearchWindow]]:
+def sealed_market(root: Path, costs: Path, files: dict):
+    """Load registered daily session calendars and per-side fee assumptions."""
+    before = root / RUNS["before"]
+    history = json.loads(_verified(before / "frozen-price-history-full.json", files["frozen-price-history-full.json"]))
+    symbols = ("GC=F", "NDQ.AX")
+    calendars = {symbol: _marks(symbol, history[symbol]) for symbol in symbols}
+    hashes = json.loads((root / "cross-asset-baseline-dec02/baseline_provenance.json").read_bytes())["source_hashes"]
+    cost_hash, = (v for k, v in hashes.items() if k.endswith("/experiments/signal-eval/out/signals_per_asset.json"))
+    cost_records = json.loads(_verified(costs, cost_hash), parse_float=Decimal)["results"]
+    rates = {r["asset"]: r["cost_per_side"] for r in cost_records}
+    return calendars, rates
+
+
+def paired_windows(root: Path, costs: Path, *, include_input: bool = False) -> Iterator[tuple[dict, ResearchWindow]]:
     """Yield the original before/after proposals on the same one-unit comparison window."""
     audit = root / AUDIT
     checksums = json.loads((audit / "artifact-manifest.json").read_bytes())
@@ -95,13 +108,7 @@ def paired_windows(root: Path, costs: Path) -> Iterator[tuple[dict, ResearchWind
             or set(lineage) != {(r["case_id"], arm) for r in pairs for arm in RUNS}):
         raise ValueError("case comparison or arm lineage differs from the registered selection")
 
-    history = json.loads(_verified(before / "frozen-price-history-full.json", files["frozen-price-history-full.json"]))
-    symbols = ("GC=F", "NDQ.AX")
-    calendars = {symbol: _marks(symbol, history[symbol]) for symbol in symbols}
-    hashes = json.loads((root / "cross-asset-baseline-dec02/baseline_provenance.json").read_bytes())["source_hashes"]
-    cost_hash, = (v for k, v in hashes.items() if k.endswith("/experiments/signal-eval/out/signals_per_asset.json"))
-    cost_records = json.loads(_verified(costs, cost_hash), parse_float=Decimal)["results"]
-    rates = {r["asset"]: r["cost_per_side"] for r in cost_records}
+    calendars, rates = sealed_market(root, costs, files)
     for case in pairs:
         cid, symbol = case["case_id"], case["symbol"]
         days, marks = calendars[symbol]
@@ -115,7 +122,7 @@ def paired_windows(root: Path, costs: Path) -> Iterator[tuple[dict, ResearchWind
             if not (case["same_bundle_bytes"] and row["input_sha256"] == case["input_sha256"]
                     and row["attempt"] == comparison["attempt"] and row["matches"]["cio"]):
                 raise ValueError(f"unmatched paired input, attempt or CIO: {cid}/{arm}")
-            _verified(root / run / "input-bundles" / f"{cid}.json", case["input_sha256"])
+            bundle = _verified(root / run / "input-bundles" / f"{cid}.json", case["input_sha256"])
             attempt = root / run / "runs" / cid / Path(row["attempt"]).name
             result = json.loads(_verified(attempt / "result.json", row["result_sha256"]))
             proposal, source = _proposal(attempt, result, row)
@@ -125,6 +132,7 @@ def paired_windows(root: Path, costs: Path) -> Iterator[tuple[dict, ResearchWind
             ):
                 raise ValueError(f"case, direction or disposition differs from sealed pair: {cid}/{arm}")
             yield {
+                **({"sealed_input": json.loads(bundle)} if include_input else {}),
                 "case_id": cid, "cohort": "paired", "arm": arm, "product": symbol,
                 "archive_cohort": case["cohort"], "action": proposal["verdict"], "disposition": status,
                 "terminal_status": row["terminal"], "model_output_valid": result["model_output_valid"],

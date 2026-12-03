@@ -374,6 +374,7 @@ def cmd_ingest_event(args) -> None:
         "affected_symbols": _csv(getattr(args, "symbols", None)),
         "entities": _csv(getattr(args, "entities", None)),
         "source_snapshot_id":getattr(args,"source_snapshot_id",None),
+        "release_comparison": args.release_comparison,
     }], ingested_by=getattr(args, "ingested_by", "host-agent") or "host-agent")
     _print_json(result)
     if result.get("status") == "error":

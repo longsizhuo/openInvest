@@ -377,10 +377,16 @@ def narrative_schema_errors(fields):
     if alternatives is not None:
         if not isinstance(alternatives,list):fail('alternatives')
         else:
-            allowed={'kind','applicability','market_evaluation','exit_intent','support','counterevidence','constraint_refs','assumptions','data_gaps'}
+            allowed={'kind','applicability','market_evaluation','exit_intent','support','counterevidence','constraint_refs','assumptions','data_gaps','regret_horizon','opportunity_cost'}
             for i,item in enumerate(alternatives):
                 if not isinstance(item,dict):fail(f'alternatives.{i}');continue
-                if set(item)-allowed or any(not _text_shape(v) for v in item.values()):fail(f'alternatives.{i}.shape')
+                if set(item)-allowed or any(not _text_shape(v) for k,v in item.items() if k != 'opportunity_cost'):
+                    fail(f'alternatives.{i}.shape')
+                if 'opportunity_cost' in item:
+                    cost = item['opportunity_cost']
+                    if (not isinstance(cost, dict) or set(cost) != {'versus','on_recovery','on_failure'}
+                            or any(not isinstance(value, str) or not value.strip() for value in cost.values())):
+                        fail(f'alternatives.{i}.opportunity_cost')
                 refs=item.get('constraint_refs') or []
                 if not isinstance(refs,list) or any(not isinstance(ref,str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.:/#-]*',ref) for ref in refs):
                     fail(f'alternatives.{i}.constraint_refs')

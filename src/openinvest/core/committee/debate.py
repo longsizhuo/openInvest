@@ -74,10 +74,11 @@ class CommitteeReport:
     market_reference: Dict[str,Any] = field(default_factory=dict)
     cio_model_memo: str = ""
     research_view: dict | None = None
+    news_reaction: dict | None = None
 
     def to_cio_brief(self) -> str:
         """组装给 CIO 看的输入 - 含 cross-challenge round 后的调整"""
-        from openinvest.core.committee.evidence import cio_source_context, research_context
+        from openinvest.core.committee.evidence import cio_source_context, news_reaction_context, research_context
         from openinvest.services.position_facts import (
             market_reference_context, position_facts_context, position_inputs_at, position_scenario_context,
         )
@@ -86,7 +87,8 @@ class CommitteeReport:
             f"=== ASSET: {self.asset.get('display_name', self.asset.get('symbol'))} ===",
             cio_source_context(self.market_data, self.regime_brief, self.analysis_as_of,
                                macro_data=self.source_macro_data, event_brief=self.source_event_brief,
-                               historical_qualification=self.historical_qualification) + research_context(self.research_view),
+                               historical_qualification=self.historical_qualification) + research_context(self.research_view)
+            + news_reaction_context(self.news_reaction),
             f"\n=== MACRO STRATEGIST (跨资产共享) ===\n{self.macro_view}",
         ]
         if position:
@@ -148,6 +150,7 @@ def run_committee(
     source_macro_data: str = "",
     source_event_brief: str = "",
     research_view: dict | None = None,
+    news_reaction: dict | None = None,
     verification_memory_root=None,
     execution_constraint_facts=None,
     historical_qualification=None,
@@ -213,7 +216,7 @@ def run_committee(
         historical_qualification=historical_qualification or {},
         position_facts=position_facts or {},
         market_reference=market_reference or {},
-        research_view=research_view,
+        research_view=research_view, news_reaction=news_reaction,
     )
     from openinvest.core.committee.agent_io import worker_output_status
     worker_calls=[];worker_outputs=[]
@@ -261,8 +264,8 @@ def run_committee(
 
     quant_history: List[str] = []   # Round 1, 2, ..., N
     risk_history: List[str] = []
-    from openinvest.core.committee.evidence import historical_reference_context, research_context
-    research_block = research_context(research_view)
+    from openinvest.core.committee.evidence import historical_reference_context, news_reaction_context, research_context
+    research_block = research_context(research_view) + news_reaction_context(news_reaction)
     regime_section = (
         f"# 市场 Regime (规则分类结果，不代表风险正常):\n{historical_reference_context(regime_brief,qualification=historical_qualification,kind='regime')}\n\n"
         if regime_brief else ""
@@ -428,7 +431,10 @@ def run_committee(
     cio_brief+="\n\n"+constraint_context
     market_inputs = {'market_data': market_data, 'macro_data': source_macro_data, 'event_brief': source_event_brief,
                      'market_reference': market_reference, 'native_bank_quote': (input_health or {}).get('native_bank_quote'),
-                     'analysis_as_of': report.analysis_as_of}
+                     'analysis_as_of': report.analysis_as_of, 'symbol': sym, 'low_price': (input_health or {}).get("low_price")}
+    from openinvest.core.committee.evidence import allocation_review
+    if comparison := allocation_review(sym, market_inputs["low_price"], research_view):
+        cio_brief += "\nALLOCATION_REVIEW_JSON: " + json.dumps(comparison, ensure_ascii=False)
     citation_sources = market_citation_catalog(market_inputs)
     cio_brief+='\n\n=== MARKET CITATION CATALOG ===\n'+json.dumps({
         'context_ref':(input_health or {}).get('context_id'),'sources':citation_sources},ensure_ascii=False,sort_keys=True)

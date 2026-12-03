@@ -73,3 +73,22 @@ SKILL.md 渲染时 `{{few_shot_examples}}` 替换成空字符串，CIO 用纯 SK
   BUY 维度的 accuracy 信噪比较弱。后续可 oversample 少数类。
 - 训练时 `asset_pct` 没启用进 `verdict_oracle_accuracy`（保留接口），未来调阈值用。
 - DSPy 没装进 pyproject.toml 依赖，要用 `uv run --with dspy`。
+
+## C3 后悔值与封存轨迹校准
+
+`scripts.research.rl_optimize_regret` 用 DSPy Evaluate 编译确定性的 ADD/HOLD/TRIM 规则。将 `ARCHIVE` 设为本地封存的 research-runs 根目录，在仓库根目录运行。依赖来自本地 uv 缓存。
+
+```bash
+export LITELLM_LOCAL_MODEL_COST_MAP=true
+for cohort in paired closed-loop; do
+  uv run --offline --with dspy==3.2.1 python -m scripts.research.rl_optimize_regret \
+    --root "$ARCHIVE" --cohort "$cohort" --out "/tmp/regret-$cohort.json"
+done
+```
+
+DSPy 的输入只有决策截面上的证据。评分使用 C3 的同一笔假设调仓，按每个动作取四象限总效用（百分点）。两种手续费假设与 C3 封存研究一致。D20 与 D60 均按交易场次计，每个期限先取训练均值，再给两期限等权。四个候选指令分别决定有支撑的回撤是否加一批、已确认的下行是否减一批，其余维持 HOLD。并列时保留改动较少的动作。报告中的示例只解释研究候选，生产 CIO 仍需针对当次证据列出 `support`、`counterevidence`、`regret_horizon` 和 `opportunity_cost`。
+
+- **paired** 取 C3 已核验的 before-v2 配对原稿，每个市场窗口只入组一次。分割点为 2026-08-06，跨界成熟的训练标签逐期限剔除。取封存输入的 60 日历日同状态中位数、MA20、MA120、历史分位与防御状态。30 个原工具简报无该结构化分布，单列覆盖缺口。
+- **closed-loop** 使用 DSPy v1 的 2024 年 66 份归档编译，训练终点须早于 2025-01-01。在 Git 封存的闭环实验基线原稿中，完整取 2025 年与 C3 冻结价格和费用均能对齐的两个标的。取 C4 同状态已成熟的 20/60 日历日中位数，仅纳入类比窗终点在决策日或之前的价格。以下一场次收盘作为入场价，买卖两腿分别扣费。缺失值沿原日历保留。旧五档动作按方向统一为 C3 一单位场景。冻结价格与 regime 参数来自较晚保存的同一版本，无法证明当时的数据修订版本。
+- **验收** 分别计算短窗加仓净差额不大于零但长窗转正且 ADD 总效用独优的机会，以及 D5 加仓净差额为正、Xd 转负的假反弹。严格通过要求找回至少一次前一类窗口中的原 HOLD，且每个期限有假反弹样本并且其中零 ADD。逐期输出原稿、全 HOLD 对照和候选的动作数、四象限效用与风险。两个期限的窗口重叠，样本数与效用均不可相加为组合表现。
+- **结果** 两次封存验证的 `acceptance.accepted` 均为 `false`。2026 年候选通过假反弹检查，未找回原 HOLD 的机会。2025 年候选在 D60 找回 1 次原 HOLD，但分别在 47 个 D20 假反弹中加仓 10 次、36 个 D60 假反弹中加仓 18 次。候选作为研究结果存档。两组历史均无可逐条核验的 C5 新闻预期差字段，实测范围限于行情与研究分布的决策校准。[2026 配对结果](sandbox/regret_calibration_paired.json) · [独立 2025 结果](sandbox/regret_calibration_closed_loop.json)

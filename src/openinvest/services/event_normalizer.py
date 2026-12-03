@@ -62,6 +62,16 @@ For each input item, return a JSON object with these EXACT fields:
 - affected_symbols: yfinance tickers actually moved by this event (e.g. ["NVDA", "NDQ.AX"]). May be empty.
 - ts: ISO 8601 timestamp from the input's "published" field; if missing, copy "fetched_at"
 
+- release_comparison: optional, ONLY if the source reports both an actual release and pre-release consensus.
+  Use {"symbol": affected ticker, "headline": {"metric", "actual", "reference", "quote"}}. Supported metrics
+  are eps, revenue, operating_margin, inflation_rate, policy_rate and unemployment_rate. For issuer data
+  use the reporting issuer's own ticker, never its ETF, peers or supplier. For macro use an affected ticker.
+  Copy actual and consensus amounts verbatim WITH explicit matching units (e.g. "$1.05" and "$1.00").
+  Copy one exact headline/snippet excerpt containing BOTH amounts. If explicitly reported, include a second
+  "guidance" pair using eps, revenue or operating_margin, with new and prior issuer guidance for the same
+  fiscal period/metric/basis. Never substitute a reported result, analyst estimate, range endpoint,
+  or prior-year result for prior guidance. Omit any comparison with ambiguous roles, units or fiscal periods.
+
 Rules:
 - A "risk" event creates probable downside for the listed symbols; "opportunity" creates upside.
 - "neutral" means routine reporting (e.g. analyst restate, generic market summary). Use it liberally — most news is neutral.
@@ -168,6 +178,19 @@ def normalize(
             ne.raw_idx=indexes[ne.raw_idx]
             raw = originals[ne.raw_idx] if 0 <= ne.raw_idx < len(originals) else None
             ne.raw_item = raw
+            comparison = ne.event.pop("release_comparison", None)
+            if comparison is not None:
+                from openinvest.calc.news_reaction import ReleaseComparison
+                try:
+                    parsed = ReleaseComparison.from_source(comparison, ne.event["affected_symbols"], raw.title, raw.snippet)
+                except ValueError as exc:
+                    # Preserve a qualified first-order risk even when the model
+                    # failed to extract an auditable second-order comparison.
+                    log.warning("Rejected release comparison at input %d: %s", ne.raw_idx, exc)
+                    if stats is not None:
+                        stats["rejected_release_comparisons"] = stats.get("rejected_release_comparisons", 0) + 1
+                else:
+                    ne.event["release_comparison"] = parsed.model_dump(exclude_none=True)
             if not skip_embedding:
                 if authorize_source_use:
                     authorize_source_use([raw])
@@ -355,4 +378,6 @@ def _sanitize_event(raw: Dict[str, Any], *, offset: int) -> Optional[NormalizedE
         "entities": entities,
         "affected_symbols": affected,
     }
+    if raw.get("release_comparison") is not None:
+        event["release_comparison"] = raw["release_comparison"]
     return NormalizedEvent(raw_idx=idx, event=event)
