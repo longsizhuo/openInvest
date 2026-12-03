@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Dict, Sequence
 
 if TYPE_CHECKING:
     from openinvest.core.portfolio_manager import PortfolioManager
+    from openinvest.utils.gold_price import GoldPriceSnapshot
 
 
 _READABLE_LEDGER_STATUSES = frozenset({"client_recorded", "simulation_only", "requires_reconciliation"})
@@ -53,6 +54,9 @@ def portfolio_summary_text(
     total_assets: float,
     current_prices: Dict[str, float],
     excluded: Sequence[str] = (),
+    *,
+    gold_reference: GoldPriceSnapshot | None = None,
+    gold_reference_with_offset: bool = False,
 ) -> str:
     """详细的用户上下文，给 Risk Officer 压力测试用（含当前市价 + 浮盈 + 集中度）
 
@@ -64,6 +68,8 @@ def portfolio_summary_text(
         total_assets: 已经计算好的总资产（按基准币种 utils.base_currency 折算，调用方用同一基准算）
         current_prices: {symbol: 当前价} dict（per asset 币种）
         excluded: 没计入总资产的条目（fx.unvalued：缺汇率 / 缺价），总资产旁明说
+        gold_reference: GC=F 估值使用的期货与汇率快照，用于披露两腿的时点
+        gold_reference_with_offset: current_prices 使用含配置点差的估算值
 
     Returns:
         多行字符串，结尾带 \\n
@@ -167,7 +173,7 @@ def portfolio_summary_text(
         if not source_available:
             continue
         # NaN 价等同缺价：不写进 holding_values（否则 NaN 市值会污染下游展示）
-        if cur is None or not math.isfinite(cur):
+        if not has_market_price(sym):
             continue
         local_value = units * cur
         # live valuation: as_of_date intentionally not threaded (no historical caller).
@@ -204,12 +210,16 @@ def portfolio_summary_text(
             continue
 
         cur = current_prices.get(sym)
+        gold_proxy = sym == "GC=F" and h.get("proxy_kind") == "gold_cny_per_gram"
+        bank_pnl_unknown = "银行买卖报价及实际成交盈亏未知"
+        amount = f"{units:.4f} {unit_label}, 均价 {cost:.2f} {ccy}/{unit_label}"
         # NaN 价等同缺价：只显示持仓量 + 均价，不算浮盈/集中度
-        if cur is None or not math.isfinite(cur) or cost <= 0:
+        if not has_market_price(sym) or cost <= 0:
             # 缺价 / 无成本时仅显示持仓量
+            unavailable = f"；黄金估值参考暂不可用；{bank_pnl_unknown}" if gold_proxy else ""
             lines.append(
                 f"  - **{display}** ({sym}){channel_str}: "
-                f"{units:.4f} {unit_label}, 均价 {cost:.2f} {ccy}/{unit_label}",
+                f"{amount}{unavailable}",
             )
             lines.extend(observation_lines)
             continue
@@ -217,13 +227,36 @@ def portfolio_summary_text(
         pnl_pct = ((cur / cost) - 1) * 100
         pnl_local = (cur - cost) * units
         ccy_symbol = "¥" if ccy == "CNY" else ("$" if ccy in ("USD", "AUD") else "")
-        line = (
-            f"  - **{display}** ({sym}){channel_str}: "
-            f"{units:.4f} {unit_label}, "
-            f"均价 {ccy_symbol}{cost:.2f}, "
-            f"现价 {ccy_symbol}{cur:.2f}, "
-            f"{'模拟浮盈' if paper else '浮盈'} {pnl_pct:+.2f}% (≈ {ccy_symbol}{pnl_local:+,.2f} {ccy})"
-        )
+        if gold_proxy:
+            ref = gold_reference
+            reference_price = None
+            if ref is not None:
+                reference_price = ref.bank_cny_per_gram if gold_reference_with_offset else ref.spot_cny_per_gram
+            basis = "黄金估值参考（换算来源及时点未核）"
+            if ref is not None and cur == reference_price:
+                from openinvest.utils.market_observation import utc_time
+
+                gold_at = utc_time(getattr(ref, "gold_asof", None))
+                fx_at = utc_time(getattr(ref, "fx_asof", None))
+                source = getattr(ref, "source_observation", None) or {}
+                freshness = ("，时效未核" if ref.is_stale or not gold_at or not fx_at
+                             or source.get("freshness") != "fresh_reference" else "")
+                offset = "含配置点差估算" if gold_reference_with_offset else ""
+                basis = (f"期货×汇率换算参考{offset}（GC=F {gold_at.isoformat() if gold_at else '时点未知'}，"
+                         f"USD/CNY {fx_at.isoformat() if fx_at else '时点未知'}{freshness}）")
+            line = (
+                f"  - **{display}** ({sym}){channel_str}: {amount}，"
+                f"{basis} ¥{cur:.2f} CNY/g，按参考价估算的盈亏 {pnl_pct:+.2f}%"
+                f"（≈ ¥{pnl_local:+,.2f} CNY）；{bank_pnl_unknown}"
+            )
+        else:
+            line = (
+                f"  - **{display}** ({sym}){channel_str}: "
+                f"{units:.4f} {unit_label}, "
+                f"均价 {ccy_symbol}{cost:.2f}, "
+                f"现价 {ccy_symbol}{cur:.2f}, "
+                f"{'模拟浮盈' if paper else '浮盈'} {pnl_pct:+.2f}% (≈ {ccy_symbol}{pnl_local:+,.2f} {ccy})"
+            )
         # 该腿汇率拉不到时 value=None：市值 / 集中度 / 压力测试都标"暂不可计算"，不当 0 用
         value = holding_values.get(sym)
         # 集中度 = 该 asset 基准币种市值 / total_assets —— 仅 lens 开启时渲染（ADR-020）
@@ -232,20 +265,20 @@ def portfolio_summary_text(
                 conc_pct = value / total_assets * 100
                 line += (
                     f", **集中度 {conc_pct:.1f}%** "
-                    f"({base} 市值 {money(value, base)} / 总资产 {money(total_assets, base)})"
+                    f"({base} {'估算市值' if gold_proxy else '市值'} {money(value, base)} / 总资产 {money(total_assets, base)})"
                 )
             else:
                 # total 或该腿汇率不可用：绝不伪造 0.0%，输出可见降级标记促人工复核
                 mv = f"；{base} 市值 {money(value, base)}" if value is not None else ""
                 line += f", **集中度 暂不可计算**（总资产或汇率不可用，请勿估算占比{mv}）"
         elif value is not None:
-            line += f", {base} 市值 {money(value, base)}"
+            line += f", {base} {'估算市值' if gold_proxy else '市值'} {money(value, base)}"
         # 压力测试用绝对金额，两种 lens 都给：Risk 模板的最坏情景字段照抄它。
         # 2026-10-11：lens 关时没有市值数字，Risk 为填"跌 20% 整体损失 %"自己编占比
         # （虚构画像真值 16.7% 编成 1.7%，CIO 照抄"仓位仅占 1.7%"）
         if value is not None:
             a, b, c = (money(value * k, base) for k in (0.10, 0.20, 0.35))
-            line += f"，现价再跌 10% / 20% / 35% 损失 {a} / {b} / {c}"
+            line += f"，{'参考价' if gold_proxy else '现价'}再跌 10% / 20% / 35% 损失 {a} / {b} / {c}"
         lines.append(line)
         lines.extend(observation_lines)
 

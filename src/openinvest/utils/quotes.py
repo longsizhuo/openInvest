@@ -22,7 +22,7 @@ from typing import Any, Dict, Optional
 
 from openinvest.utils.exchange_fee import get_history_data
 from openinvest.utils.eastmoney_fund import extract_fund_code, fetch_fund_nav
-from openinvest.utils.gold_price import get_gold_snapshot
+from openinvest.utils.gold_price import GOLD_OZ_PER_GRAM, GOLD_QUOTE_REL_TOL, get_gold_snapshot
 from openinvest.utils.market_observation import DEFAULT_QUOTE_MAX_AGE, frame_observation, utc_time, observation_now
 
 log = logging.getLogger(__name__)
@@ -212,6 +212,93 @@ def _quote_gold(symbol: str, holding: Dict[str, Any]) -> Optional[QuoteSnapshot]
             "gold_asof":getattr(snap,'gold_asof',None), "fx_asof":getattr(snap,'fx_asof',None),
         },
     )
+
+
+_GOLD_REFERENCE_LEGS = {"GC=F": ("USD", "oz", "adjusted_close"), "USDCNY=X": ("CNY", "USD", "fx_rate")}
+
+
+def _positive_price(value):
+    if type(value) not in (int, float):
+        return None
+    try:
+        price = float(value)
+    except OverflowError:
+        return None
+    return price if 0 < price < math.inf else None
+
+
+def validate_gold_reference_plan_observation(observation, as_of):
+    """Recompute a sealed market-only observation at its original plan cutoff."""
+    cutoff = utc_time(as_of)
+    if (cutoff is None or not isinstance(observation, dict)
+            or set(observation) != {"instrument", "price", "currency", "unit", "legs"}
+            or (observation["instrument"], observation["currency"], observation["unit"]) != ("GC=F", "CNY", "g")):
+        return None
+    value = _positive_price(observation["price"])
+    legs = observation["legs"]
+    if value is None or not isinstance(legs, dict) or set(legs) != set(_GOLD_REFERENCE_LEGS):
+        return None
+    checked = {}
+    for symbol, (currency, unit, _) in _GOLD_REFERENCE_LEGS.items():
+        leg = legs[symbol]
+        if (not isinstance(leg, dict)
+                or set(leg) != {"symbol", "price", "currency", "unit", "observed_at", "received_at"}
+                or (leg["symbol"], leg["currency"], leg["unit"]) != (symbol, currency, unit)):
+            return None
+        price = _positive_price(leg["price"])
+        observed, received = (utc_time(leg[key]) if isinstance(leg[key], str) else None
+                              for key in ("observed_at", "received_at"))
+        if (price is None or observed is None or received is None or not observed <= received <= cutoff
+                or cutoff - observed > DEFAULT_QUOTE_MAX_AGE):
+            return None
+        checked[symbol] = {**leg, "price": price, "observed_at": observed.isoformat(), "received_at": received.isoformat()}
+    computed = checked["GC=F"]["price"] / GOLD_OZ_PER_GRAM * checked["USDCNY=X"]["price"]
+    if _positive_price(computed) is None or not math.isclose(computed, value, rel_tol=1e-12):
+        return None
+    return {**observation, "legs": checked, "price": computed}
+
+
+def gold_reference_plan_observation(quote, as_of):
+    """Bind an unadjusted CNY/g futures/FX reference to both original public quotes."""
+    cutoff = utc_time(as_of)
+    if (cutoff is None or not isinstance(quote, QuoteSnapshot) or quote.symbol != "GC=F"
+            or quote.price_basis != "futures_fx_reference" or quote.is_stale is not False
+            or quote.is_reference is not True or quote.currency != "CNY" or quote.unit not in ("g", "克", "gram", "grams")):
+        return None
+    source = quote.source_observation
+    if (not isinstance(source, dict) or source.get("provider") != "derived_futures_fx"
+            or source.get("fetch_status") != "ok" or source.get("freshness") != "fresh_reference"
+            or source.get("bank_quote_observed") is not False):
+        return None
+    composite_receipt = utc_time(source.get("received_at"))
+    legs = source.get("legs")
+    if composite_receipt is None or composite_receipt > cutoff or not isinstance(legs, dict):
+        return None
+
+    values = {}
+    for symbol, (currency, unit, basis) in _GOLD_REFERENCE_LEGS.items():
+        leg = legs.get(symbol)
+        if (not isinstance(leg, dict) or leg.get("contract") != "openinvest.market_observation.v1"
+                or leg.get("provider") != "yfinance" or leg.get("fetch_status") != "ok"
+                or leg.get("symbol") != symbol or leg.get("provider_symbol") != symbol
+                or leg.get("currency") != currency or leg.get("quote_unit") != f"{currency}/{unit}"
+                or leg.get("price_basis") != basis or leg.get("market_state") != "open" or leg.get("quote_fresh") is not True
+                or leg.get("latest_price_observed") is not True):
+            return None
+        price = _positive_price(leg.get("price"))
+        provider_price = _positive_price(leg.get("provider_quote_price"))
+        received = utc_time(leg.get("received_at"))
+        if (price is None or provider_price is None or received is None or received > composite_receipt
+                or not math.isclose(price, provider_price, rel_tol=GOLD_QUOTE_REL_TOL)):
+            return None
+        values[symbol] = {"symbol": symbol, "price": price, "currency": currency, "unit": unit,
+                          "observed_at": leg.get("quote_asof"), "received_at": leg.get("received_at")}
+    observed = {"instrument": quote.symbol, "price": quote.price, "currency": quote.currency,
+                "unit": "g", "legs": values}
+    validated = validate_gold_reference_plan_observation(observed, cutoff)
+    if validated is None or utc_time(quote.observed_at) != min(utc_time(row["observed_at"]) for row in values.values()):
+        return None
+    return validated
 
 
 def _quote_fx(symbol: str, proxy_symbol: str, holding: Dict[str, Any]) -> Optional[QuoteSnapshot]:

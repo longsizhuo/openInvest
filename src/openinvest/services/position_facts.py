@@ -9,12 +9,15 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
+from decimal import Decimal
 
 from openinvest.core.evidence_eligibility import digest
 from openinvest.calc.position_scenarios import canonical_unit as _unit
 
 
 SCHEMA = 'openinvest.position_facts.v1'
+BANK_ENTRY_COST_BASIS = 'bank_entry_cost'
+BANK_ENTRY_COST_CONDITION = 'all_in_entry_cost_below_book_cost'
 
 
 def _number(value, *, positive=False):
@@ -90,6 +93,67 @@ def _native_quote(symbol, frame, current_price, holding):
             'status': 'qualified', 'source_ref': reference, 'price_basis': source.get('price_basis')}
 
 
+def bank_entry_cost_from_posting(facts, posting, reference):
+    """Compare a public buy-side price with a held, source-qualified book basis."""
+    from openinvest.services.review_plans import _BANK_GOLD_SOURCE, _BANK_GOLD_SYMBOL
+
+    if facts['symbol'] != _BANK_GOLD_SYMBOL:
+        return None
+    if (not isinstance(posting, dict) or posting.get('source_id') != _BANK_GOLD_SOURCE
+            or posting.get('origin') != 'live' or posting.get('symbol') != _BANK_GOLD_SYMBOL
+            or posting.get('currency') != 'CNY' or posting.get('unit') != 'g'
+            or reference.get('source_ref') != 'market_reference:' + digest(posting)):
+        return None
+    bid = _number(posting.get('bid'), positive=True)
+    ask = _number(posting.get('ask'), positive=True)
+    cost = _number(facts['cost'].get('value'), positive=True)
+    if bid is None or ask is None or cost is None or bid > ask:
+        return None
+    comparison = {
+        'posted_customer_buy_price': ask, 'currency': 'CNY', 'unit': 'g',
+        'observed_at': posting.get('observed_at'), 'posting_ref': reference.get('source_ref'),
+        'cost_ref': facts['cost'].get('source_ref'), 'extra_fees': 'unknown',
+        'pre_fee_relation': 'below' if Decimal(str(ask)) < Decimal(str(cost)) else 'at_or_above',
+    }
+    return comparison if _bank_entry_cost_consistent(facts, comparison, reference) else None
+
+
+def _bank_entry_cost_consistent(facts, comparison, reference):
+    from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
+    from openinvest.utils.market_observation import utc_time
+
+    quantity, cost = facts.get('quantity') or {}, facts.get('cost') or {}
+    ask = _number(comparison.get('posted_customer_buy_price'), positive=True)
+    book = _number(cost.get('value'), positive=True)
+    return bool(
+        facts.get('symbol') == _BANK_GOLD_SYMBOL and facts.get('ledger_domain') in ('client_reported', 'broker_live')
+        and quantity.get('status') == cost.get('status') == 'qualified' and quantity.get('unit') == cost.get('unit') == 'g'
+        and _number(quantity.get('value'), positive=True) is not None and ask is not None and book is not None
+        and comparison.get('cost_ref') and comparison['cost_ref'] == cost.get('source_ref')
+        and comparison.get('currency') == cost.get('currency') == reference.get('currency') == 'CNY'
+        and comparison.get('unit') == reference.get('unit') == 'g'
+        and reference.get('status') == 'qualified' and reference.get('freshness') == 'observed_quote'
+        and reference.get('is_fresh') is True and reference.get('price_basis') == 'native_bank_bid_ask_midpoint'
+        and reference.get('scope') == 'market_snapshot_not_position_quote'
+        and comparison.get('posting_ref') and comparison['posting_ref'] == reference.get('source_ref')
+        and utc_time(comparison.get('observed_at')) is not None and comparison['observed_at'] == reference.get('asof')
+        and comparison.get('extra_fees') == 'unknown'
+        and comparison.get('pre_fee_relation') == ('below' if Decimal(str(ask)) < Decimal(str(book)) else 'at_or_above')
+    )
+
+
+def qualified_bank_entry_cost(facts, reference):
+    comparison = facts.get('bank_entry_cost')
+    return (isinstance(comparison, dict) and comparison.get('pre_fee_relation') == 'below'
+            and _bank_entry_cost_consistent(facts, comparison, reference))
+
+
+def bank_cost_balances_confirmed(grade):
+    actual = {'client_recorded', 'client_observed_balance', 'broker_recorded'}
+    return (all(grade.get(field) in actual for field in ('current_quantity', 'cost_basis'))
+            and (grade.get('valuation_unit_mapping') or {}).get('qualified') is True)
+
+
 def build_position_facts(symbol, *, holding=None, ledger_evidence=None, frame=None, current_price=None):
     """Build one content-addressed snapshot; unknown values are never zero-filled."""
     from openinvest.services.symbol_map import canonical_symbol
@@ -130,10 +194,16 @@ def build_position_facts(symbol, *, holding=None, ledger_evidence=None, frame=No
                 'ledger_domain': (evidence.get('ledger_domain') or 'unknown') if readable else 'unknown',
                 'quantity': quantity, 'quote': _native_quote(symbol, frame, current_price, holding),
                 'cost': cost, 'loss_budget': {'status': 'unknown', 'value': None, 'source_ref': None}}
+    attrs = getattr(frame, 'attrs', {})
+    comparison = (bank_entry_cost_from_posting(snapshot, attrs.get('native_bank_quote'),
+                                                attrs.get('native_bank_market_reference') or {})
+                  if bank_cost_balances_confirmed(grade) else None)
+    if comparison is not None:
+        snapshot['bank_entry_cost'] = comparison
     return {**snapshot, 'position_ref': digest(snapshot)}
 
 
-def build_market_reference(symbol, *, frame=None, current_price=None):
+def build_market_reference(symbol, *, frame=None, current_price=None, as_of=None):
     """Describe a supplied native market snapshot, independently of a wallet.
 
     A completed close is a dated reference, not a fresh executable quotation.
@@ -183,7 +253,8 @@ def build_market_reference(symbol, *, frame=None, current_price=None):
     unit = _unit(unit)
     if _currency(currency) is None or unit is None:
         return unknown
-    now, received = utc_time(observation_now()), utc_time(source.get('received_at'))
+    now = utc_time(observation_now() if as_of is None else as_of)
+    received = utc_time(source.get('received_at'))
     if now is None or received is None or received > now:
         return unknown
     state = source.get('market_state')
@@ -220,11 +291,41 @@ def build_market_reference(symbol, *, frame=None, current_price=None):
 def market_reference_context(reference):
     """Keep a dated market-price reference separate from position money."""
     import json
+    if isinstance(reference, Mapping) and reference.get('price_basis') == 'native_bank_bid_ask_midpoint':
+        description = ('This is the midpoint of published bid and ask prices for this bank product at the stated time. '
+                       'Use the separate posted customer buy price for an entry comparison. A personal valuation, fill, '
+                       'cash allocation and order size require separate account evidence.')
+    else:
+        description = ('This is only an asof market snapshot, not a position/bank quotation, PnL, '
+                       'loss budget or trade permission. is_fresh=false never means a current executable price; '
+                       'retain the stated asof when describing a completed-session reference. '
+                       'Do not infer wallet quantity, cost, currency conversion or realized loss from this price.')
     return ('=== TYPED MARKET REFERENCE ===\n' + json.dumps(reference, ensure_ascii=False, sort_keys=True)
-            + '\nThis is only an asof market snapshot, not a position/bank quotation, PnL, '
-              'loss budget or trade permission. is_fresh=false never means a current executable price; '
-              'retain the stated asof when describing a completed-session reference. '
-              'Do not infer wallet quantity, cost, currency conversion or realized loss from this price.')
+            + '\n' + description)
+
+
+def position_scenario_context(facts, market_reference):
+    """Explain the two price units when COMEX is a proxy for a gram-denominated holding."""
+    quantity = (facts or {}).get('quantity') or {}
+    market = market_reference or {}
+    if ((facts or {}).get('symbol') != 'GC=F' or quantity.get('status') != 'qualified'
+            or quantity.get('unit') != 'g' or not quantity.get('source_ref')
+            or _number(quantity.get('value'), positive=True) is None
+            or market.get('status') != 'qualified' or market.get('scope') != 'market_snapshot_not_position_quote'
+            or (market.get('currency'), market.get('unit')) != ('USD', 'oz')):
+        return ''
+    return (
+        '\n\n=== GOLD HOLDER SCENARIO UNITS ===\n'
+        'COMEX USD/oz levels are market evidence only. Keep futures targets in the market assessment. '
+        'For a position-bound no_trade scenario, use currency="CNY" and unit="g" for target_price. '
+        'Use a qualified source for this holding or state a verifiable CNY/g price assumption in reason '
+        '(for example, a hypothetical mark at the recorded unit cost). Identify the supplied facts behind that assumption. '
+        "A futures/FX estimate or another bank's quote cannot establish this holding's bid, ask, current mark, or execution. "
+        'An account price or PnL without evidence remains unknown. Leave all amount calculations to the backend. '
+        'If no supportable CNY/g assumption is available, return scenario_analysis=[] (SCENARIO_ANALYSIS_JSON: [] in text). '
+        'Choose the direction using the qualified evidence; omitting a financial scenario does not require HOLD. '
+        'An assumption confers no trading permission.'
+    )
 
 
 def position_facts_context(facts):
@@ -238,9 +339,22 @@ def position_facts_context(facts):
             if number(value) and value>=0:
                 result=no_trade_price_scenario(facts,value,quote['currency'],quote['unit'])
                 baselines.append({'reference':name,**result})
+    unverified_mark = (
+        'The current account mark and unrealized PnL are unknown. A last posted public bid or midpoint only '
+        'supports a conditional estimate at that price. Do not assert an existing gain or loss.'
+        if quote.get('status') != 'qualified' else ''
+    )
+    bank_entry = (
+        '\nThe bank_entry_cost fields compare the posted customer buy price with this product’s qualified book cost. '
+        'An addition lowers the recorded average only if the actual all-in entry cost per gram, including any '
+        'separate charges, is below that book cost. The comparison cannot establish future profit or order size.'
+        if facts.get('bank_entry_cost') else ''
+    )
     return ('=== TYPED POSITION FACTS ===\n' + json.dumps(facts, ensure_ascii=False, sort_keys=True)
             + '\nThese are field-qualified observations, not a loss budget or trading/learning permission. '
               'Unknown typed budget does not negate an explicit user constraint in another supplied source. '
               'Unknown values are unknown, not zero. Do not substitute a realized-PnL delta for a change '
               'in current market value; a no-trade assumption does not eliminate mark-to-market loss.'
+            + ('\n' + unverified_mark if unverified_mark else '')
+            + bank_entry
             + '\nBACKEND_FINANCIAL_BASELINES_JSON: '+json.dumps(baselines,ensure_ascii=False,sort_keys=True))

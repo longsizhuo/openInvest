@@ -24,7 +24,7 @@ _DAYS = pd.bdate_range("2018-01-01", "2023-06-30")
 
 class _NoNetwork:
     def __init__(self, *a, **kw):
-        raise RuntimeError("yfinance disabled in test")
+        raise ConnectionError("yfinance disabled in test")
 
 
 @pytest.fixture
@@ -127,15 +127,16 @@ def test_macro_block_reports_true_one_month_change(store, monkeypatch):
         from openinvest.utils.market_observation import history_observation
         frame=original(symbol,period,**kwargs).copy()
         if frame.empty: return frame
-        frame.index = frame.index + (pd.Timestamp.now().normalize()-frame.index[-1])
         frame.attrs.pop("yf_fetch_failed", None)
         current = datetime.now(timezone.utc)
-        frame.attrs['source_observation'] = {**history_observation(frame,now=current,
-            provider='synthetic_period_fixture',metadata={'currency':'USD','instrumentType':'ETF',
-                'exchangeTimezoneName':'UTC','regularMarketTime':current.timestamp(),
-                'currentTradingPeriod':{'regular':{'start':(current-timedelta(minutes=1)).timestamp(),
-                                                  'end':(current+timedelta(minutes=1)).timestamp()}}}),
-            'history_basis_qualified':True,'history_basis':'synthetic_same_scale_for_period_arithmetic'}
+        received = (current - timedelta(days=1)).replace(hour=17, minute=0)
+        frame.index = frame.index + (pd.Timestamp(received.date()) - frame.index[-1])
+        frame.attrs['source_observation'] = {**history_observation(frame, now=current, received_at=received,
+            metadata={'symbol': symbol, 'currency':'USD','instrumentType':'ETF', 'exchangeTimezoneName':'UTC',
+                'currentTradingPeriod':{'regular':{'start':(received-timedelta(hours=7)).timestamp(),
+                                                  'end':(received-timedelta(hours=1)).timestamp()}}}),
+            'symbol': symbol, 'latest_price_observed': True, 'history_basis_qualified': True,
+            'history_basis':'synthetic_same_scale_for_period_arithmetic'}
         return frame
     monkeypatch.setattr(ef,"get_history_data",synthetic_fresh)
     # 复刻 2026-10-07：DXY 3 年跌、近 1 月涨；TIP 3 年涨、近 1 月跌
