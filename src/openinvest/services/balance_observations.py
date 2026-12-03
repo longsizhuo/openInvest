@@ -647,7 +647,8 @@ def record_observation(pm, reference_symbol, *, as_of, source_text, source_locat
 def _confirmation_fact(envelope, field, status):
     receipt = envelope["payload"]
     return {"status": status, "observation_id": receipt["observation_id"], "observation_sha256": envelope["sha256"],
-        "as_of": receipt["as_of"], "reported": receipt["fields"][field], "source_authority": AUTHORITY,
+        "as_of": receipt["as_of"], "observed_at": receipt["observed_at"],
+        "reported": receipt["fields"][field], "source_authority": AUTHORITY,
         "parent_ids": sorted({"account_observation:" + receipt["observation_id"], *receipt["parent_ids"]}),
         "temporal_status": receipt["field_disposition"][field], "independent_broker_verification": False,
         "execution_domain": receipt["execution_domain"]}
@@ -698,11 +699,14 @@ def validate_parent_facts(store, ledger_evidence):
                     receipt_cache[ident] = _receipt(directory, ident, expected_hash)
                 envelope = receipt_cache[ident]
                 receipt = envelope["payload"]
+                expected = _confirmation_fact(envelope, field, "client_reported_balance_confirmed")
+                if "observed_at" not in fact:  # Earlier sealed projections contain only the statement's as_of.
+                    del expected["observed_at"]
                 if (expected_hash != envelope["sha256"] or receipt["reference_symbol"] != symbol
                         or receipt["request"]["reference_symbol"] != symbol
                         or receipt["request"]["as_of"] != receipt["as_of"]
                         or receipt["field_disposition"].get(field) not in ("current", "last_observed")
-                        or digest(fact) != digest(_confirmation_fact(envelope, field, "client_reported_balance_confirmed"))):
+                        or digest(fact) != digest(expected)):
                     raise ValueError("captured balance field differs from its original receipt")
                 ancestors = {"account_observation:" + ident, *receipt["parent_ids"]}
                 if not ancestors <= captured_parents or ancestors & excluded:

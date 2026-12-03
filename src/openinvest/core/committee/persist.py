@@ -180,9 +180,11 @@ def _persist(report: "CommitteeReport", verdict: Dict[str, Any],
     original_model_memo=getattr(report,'cio_model_memo','') or report.cio_memo
     if 'scenario_validation' not in verdict:
         apply_scenario_validation(verdict,validate_scenarios(getattr(report,'position_facts',None),proposed_scenarios(verdict),
-            memo=original_model_memo,context_id=(input_health or {}).get('context_id'),fields=verdict.get('_raw_proposal'),market_reference=getattr(report,'market_reference',None),
+            memo=original_model_memo,analysis_as_of=getattr(report,'analysis_as_of',None),context_id=(input_health or {}).get('context_id'),fields=verdict.get('_raw_proposal'),market_reference=getattr(report,'market_reference',None),
             market_sources=market_citation_catalog({'market_data':report.market_data,'macro_data':report.source_macro_data,
-                                                   'event_brief':report.source_event_brief})))
+                                                   'event_brief':report.source_event_brief, 'market_reference':getattr(report,'market_reference',None),
+                                                   'native_bank_quote':(input_health or {}).get('native_bank_quote'),
+                                                   'analysis_as_of':getattr(report,'analysis_as_of',None)})))
     health = build_input_health(report, verdict, debate_meta, input_health)
     from openinvest.core.decision_evidence import (
         advice_qualified, context_rejection_reason, enforce_input_health, load_context,

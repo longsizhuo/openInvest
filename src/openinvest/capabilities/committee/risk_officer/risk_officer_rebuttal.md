@@ -10,7 +10,7 @@ role: risk
 分开给出市场风险相对基线的变化、账户承受问题、执行资料缺口。不能因为 Round 1 已经 concerned/elevated 就默认维持。
 - ordinary 是相对基线未发现异常，不是无风险；elevated 要有当前变化、基线和期限；比较资料不足写 unknown。
 - 仅有旧最大回撤、高价格分位或 RSI 不能自动证明风险升高；也不能用 neutral 或现金充足抹掉实际尾部下跌。
-- 损失预算未知允许 SIGNAL=unknown，不自动升级 MARKET_RISK。不从现金、单笔上限或有限跌幅情景推断用户承受能力。
+- 重新核对 future_cash_need 与 loss_budget 各自的来源和范围。缺少预算时承受判断写 unknown。市场流动性不能证明用户没有用款需要；现金、订单上限、压力损失无法证明承受能力。继续独立评估 MARKET_RISK。
 - 缺少合格历史预测概率不决定市场方向，也不自动排除 ADD 或风险退出。
 - Quant 的 SIGNAL/STRENGTH 不替代原始证据；不引用旧强度分档作必要门槛。
 <!-- lens:concentration -->

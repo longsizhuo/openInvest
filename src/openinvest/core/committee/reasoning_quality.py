@@ -6,6 +6,8 @@ import json
 import re
 from typing import Any
 
+from openinvest.core.committee.cio_parse import proposal_text_fields
+
 from openinvest.core.evidence_eligibility import digest
 
 POLICY="cio_reasoning_quality_v6"
@@ -24,6 +26,8 @@ _BANK_GOLD = "BOT-CNY-GOLD"
 SYSTEM_PROMPT="""You check the supplied proposal for bounded reasoning defects. You do not select an investment action,
 rewrite the proposal, predict returns, infer the user's loss tolerance from cash, or treat model agreement as independent evidence.
 Correct HOLD may pass. Unknown loss tolerance only forbids claiming it is known; it requires no particular action.
+Use account.cash (or its currency-specific source), account.future_cash_need, account.loss_budget, account.quantity and account.valuation separately. A sourced verified_zero is zero in its stated unit and scope. A sourced explicitly_absent records an explicit declaration in its stated scope. Unknown covers missing or unqualified evidence and cannot establish either. A loss budget is an amount with a scope; a scenario loss describes a hypothetical price move. Market liquidity cannot establish the user's payment schedule. Reject only the unsupported personal premise, quoting that premise and the matching field from the supplied account evidence. Preserve the supported market view and its counterevidence. A conditional example that awaits user confirmation is distinct from using an assumption about the user to justify today's decision.
+For a disputed number, use the source ID and verbatim text together. Check product, currency, unit, side, observation time, availability and sampling granularity before claiming an observed fact. A model assumption or research plan may establish what was proposed. Its conditions establish neither account facts nor a market observation.
 Unknown first-touch probability permits an explicitly conditional tactical plan. Risk reduction need not promise a lower repurchase.
 Model-proposed levels are not existing user stop rules. Missing a stop does not establish that holding is safe.
 Separate market/account observations from analyst interpretations and generated review plans. Quote existence does not prove truth.
@@ -59,8 +63,9 @@ notes is an array of optional {kind, claim_quote, basis_refs, explanation, chang
 Return one JSON object with request_sha256, checks, issues, notes and optionally risk_plan_attestation. Echo the supplied request_sha256.
 checks is an object containing every supplied check name once, with passed, warning, not_applicable or failed as value.
 issues is an array. Each issue has code, blocking (boolean), claim_quote (exact nonempty quote from the proposal),
-basis_refs (array of {source_id, quote}, with exact source quotes), and explanation. Use only the supplied issue codes.
+basis_refs (array of {source_id, quote}, with exact source quotes and optional zero-based source_start to identify a repeated excerpt), and explanation. Use only the supplied issue codes.
 Every issue also requires assertion_scope from the supplied factual_assertion_scopes and factual_delta with exactly asserted_fact_quote, source_id, source_fact_quote, contradiction. asserted_fact_quote must be an exact nonempty subquote of claim_quote; source_fact_quote must occur exactly in the named supplied source and one basis_refs quote. contradiction must identify the concrete factual difference or formal rule/authority mismatch, not simply a debatable judgment or insufficient forecast evidence. If there is no factual defect, an optional note may record judgment or editorial uncertainty under the rules above. These scope labels are not self-certification: all quoted bindings and backend contracts remain independently checked.
+Copy the shortest complete assertion from an original proposal field, memo or wire. Copy a contiguous witness from the named source's text, including its original punctuation; put your interpretation in contradiction. Do not quote a JSON key or join words from different fields as the assertion.
 An absent source can instead reference a supplied structured not_provided source; never invent an absence quote.
 No issue may recommend BUY/SELL or criticize insufficient trading activity. A blocking issue needs an actual material defect.
 If risk_plan_scope is supplied and the only blocking defect is an opportunity review condition contradicted by its plan math, you may positively attest the independent downside risk review plan in the same response. Include risk_plan_attestation with status="passed", the exact context_id and risk_plan_sha256 from risk_plan_scope, checks with source_attribution, time_and_units, trigger_semantics and constraint_authority each marked "passed", and basis_refs with exact public market quotes supporting the risk condition. Omit the attestation if the risk plan depends on the faulty condition, if any shared source or authority is uncertain, or if the risk plan itself needs review. This attests a review-only trigger and does not change the overall checks, findings or failure.
@@ -115,7 +120,6 @@ def _risk_market_basis(refs, sources, context_id):
 
 
 def _opportunity_math_isolated(request, checks, issues):
-    from openinvest.core.committee.scenarios import _string_leaves
     from openinvest.services.review_plans import bank_opportunity_price_constraints
 
     proposal = request["proposal"]
@@ -134,7 +138,7 @@ def _opportunity_math_isolated(request, checks, issues):
                 for check, status in checks.items())):
         return False
     proof = '"ask_lower_conditions_implied_by_bid_or_midpoint": ' + json.dumps(implied)
-    other_fields = list(_string_leaves({key: value for key, value in fields.items() if key != "review_plan"}, "fields"))
+    other_fields = list(proposal_text_fields({key: value for key, value in fields.items() if key != "review_plan"}, "fields"))
     memo = str(proposal.get("memo") or "")
     for issue in issues:
         delta = issue.get("factual_delta") or {}
@@ -208,6 +212,57 @@ def risk_plan_review_qualified(verdict, context):
             and _risk_market_basis(attestation["basis_refs"], sources, attestation["context_id"]))
 
 
+def _scoped_source(evidence_class, kind, value, *, text=None, product=None, currency=None, unit=None,
+                   side=None, observed_at=None, available_at=None, granularity=None):
+    return {"kind": kind, "evidence_class": evidence_class, "value": value,
+            "text": text if text is not None else json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False),
+            "dimensions": {"product": product, "currency": currency, "unit": unit, "side": side,
+                           "observed_at": observed_at, "available_at": available_at, "sampling_granularity": granularity}}
+
+
+def _account_sources(position):
+    snapshot = position or {}
+    balances = snapshot.get("cash") or {}
+    ledger_domain = snapshot.get("ledger_domain") or "unknown"
+    sources = {"account.cash": _scoped_source("account_fact", "balances_by_currency",
+                [f"account.cash.{ccy}" for ccy in balances], text=None if balances else "unknown")}
+    sources["account.cash"]["ledger_domain"] = ledger_domain
+    facts = {name: snapshot.get(name) for name in ("future_cash_need", "loss_budget", "quantity", "valuation")}
+    facts.update({f"cash.{currency}": fact for currency, fact in balances.items()})
+    for field, fact in facts.items():
+        # A legacy sealed position may predate any of these fields.
+        fact = fact or {"status": "unknown", "value": None, "source_ref": None}
+        sources["account." + field] = _scoped_source("account_fact", "field_qualified_account_evidence", fact,
+            product=fact.get("product"), currency=fact.get("currency"), unit=fact.get("unit"),
+            observed_at=fact.get("as_of"), available_at=fact.get("visible_at"), granularity=fact.get("granularity"))
+        if field not in ("future_cash_need", "loss_budget"):
+            sources["account." + field]["ledger_domain"] = ledger_domain
+    return sources
+
+
+def _proposal_condition_sources(fields, product):
+    """Give every proposed price and review threshold its own address and measurement basis."""
+    sources = {}
+    scenarios = fields.get("scenario_analysis")
+    for index, scenario in enumerate(scenarios if isinstance(scenarios, list) else []):
+        if isinstance(scenario, dict):
+            sources[f"scenario_analysis.{index}"] = _scoped_source("model_assumption", "hypothetical_scenario", scenario,
+                product=product, currency=scenario.get("currency"), unit=scenario.get("unit"), granularity="point_scenario")
+    for name in ("review_plan", "risk_review_plan", "reassessment_plan"):
+        plan = fields.get(name)
+        if not isinstance(plan, dict) or not isinstance(plan.get("conditions"), list):
+            continue
+        for index, condition in enumerate(plan["conditions"]):
+            if not isinstance(condition, dict):
+                continue
+            metric, unit = condition.get("metric"), condition.get("unit")
+            currency = unit.split("/")[0] if isinstance(unit, str) and re.fullmatch(r"[A-Z]{3}/.+", unit) else None
+            side = metric if metric in ("bank_bid", "bank_ask") else None
+            sources[f"{name}.conditions.{index}"] = _scoped_source("research_plan", "proposed_review_condition", condition,
+                product=product, currency=currency, unit=unit, side=side, granularity="review_condition")
+    return sources
+
+
 def make_request(*,sources:dict,proposal:dict,model:str="unknown") -> dict:
     from openinvest.core.decision_evidence import _plain
     from pathlib import Path
@@ -216,22 +271,31 @@ def make_request(*,sources:dict,proposal:dict,model:str="unknown") -> dict:
     proposal=_plain(proposal)
     sources=dict(sources)
     position=(sources.get('position') or {}).get('value')
+    fields = proposal.get("fields") or {}
+    product = (position or {}).get("symbol")
+    sources.update(_proposal_condition_sources(fields, product))
     if 'position' in sources:
         from openinvest.core.committee.scenarios import validate_scenarios
-        fields=proposal.get('fields') or {}
+        from openinvest.services.position_facts import position_inputs_at
+        cutoff = (sources.get("as_of") or {}).get("text")
         scenarios=fields.get('scenario_analysis')
         if fields.get('_scenario_analysis_error'):scenarios={'parse_error':fields['_scenario_analysis_error']}
         calculation=validate_scenarios(position,scenarios,memo=proposal.get('memo',''),
             context_id=(sources.get('analysis_context') or {}).get('value'),fields=fields,
-            market_reference=(sources.get('market_reference') or {}).get('value'),market_sources=sources)
-        sources['scenario_math']={'kind':'conditional_backend_arithmetic_not_forecast_or_permission',
-            'value':calculation,'text':json.dumps(calculation,ensure_ascii=False,sort_keys=True)}
+            market_reference=(sources.get('market_reference') or {}).get('value'),market_sources=sources,
+            analysis_as_of=cutoff)
+        visible_position = position_inputs_at(position, cutoff)
+        if visible_position != position:
+            sources["position"] = {**sources["position"], "value": visible_position,
+                                   "text": json.dumps(visible_position, ensure_ascii=False, sort_keys=True)}
+        sources['scenario_math'] = _scoped_source("model_assumption", "conditional_backend_arithmetic_not_forecast_or_permission",
+                                                  calculation, product=product, granularity="point_scenario")
         from openinvest.services.review_plans import _BANK_GOLD_SYMBOL, bank_opportunity_price_constraints
         if isinstance(position, dict) and position.get("symbol") == _BANK_GOLD_SYMBOL:
             bounds = bank_opportunity_price_constraints(fields.get("review_plan"))
             if bounds is not None:
-                sources["review_plan_math"] = {"kind": "condition_implications_not_quote_or_forecast", "value": bounds,
-                                              "text": json.dumps(bounds, ensure_ascii=False, sort_keys=True)}
+                sources["review_plan_math"] = _scoped_source("research_plan", "condition_implications_not_quote_or_forecast",
+                    bounds, product=product, currency="CNY", unit="CNY/g", granularity="review_condition")
     _,endpoint,runtime_model,provider=get_llm_config_safe()
     packet={"policy":POLICY,"sources":sources,"proposal":proposal,"verifier_model":model,
             "verifier_contract":{"system_prompt_sha256":hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest(),
@@ -256,7 +320,9 @@ def make_request(*,sources:dict,proposal:dict,model:str="unknown") -> dict:
 def proposal_sources(facts:dict,sections:dict) -> dict:
     """Keep generated plans and analyst judgments out of user/market authority."""
     from openinvest.core.committee.evidence import execution_constraints_context, research_context
-    from openinvest.core.committee.scenarios import market_citation_catalog
+    from openinvest.core.committee.scenarios import market_citation_catalog, visible_market_reference
+    from openinvest.services.position_facts import position_inputs_at
+    cutoff = facts.get("analysis_as_of") or facts.get("prepared_at")
     sources={name:{'kind':kind,'text':'not_provided'} for name,kind in (
         ('market','market_input'),('macro','macro_input'),('events','normalized_reports_not_verified_truth'))}
     sources.update(market_citation_catalog(facts))
@@ -271,22 +337,27 @@ def proposal_sources(facts:dict,sections:dict) -> dict:
             value=historical_reference_context(value,qualification=facts.get("historical_qualification"),
                 kind="regime" if name=="regime" else "path")
         sources[name]={"kind":kind,"text":value or "not_provided"}
-    reference=facts.get('market_reference')
+    reference = visible_market_reference(facts.get("market_reference"), cutoff, facts.get("native_bank_quote"))
     sources['market_reference']={'kind':'market_snapshot_not_native_position_quote','value':reference,
         'text':json.dumps(reference,ensure_ascii=False,sort_keys=True) if reference else 'not_provided'}
     position=facts.get('position_facts')
-    sources['position']={'kind':'typed_field_qualification_not_account_authority',
-        'value':position,'text':json.dumps(position,ensure_ascii=False,sort_keys=True) if position else 'not_provided'}
+    visible_position = position_inputs_at(position, cutoff)
+    sources['position']={'kind':'sealed_position_for_scenario_binding',
+        'value':position,'text':json.dumps(visible_position,ensure_ascii=False,sort_keys=True) if position else 'not_provided'}
+    sources.update(_account_sources(visible_position))
     sources['analysis_context']={'kind':'context_identity','value':facts.get('context_id'),
         'text':str(facts.get('context_id') or 'not_provided')}
     if facts.get("named_gold_close") is not None:
         from openinvest.services.gold_named_review import validate_named_gold_close
         observed = validate_named_gold_close(facts["named_gold_close"], as_of=facts.get("analysis_as_of"))
         if observed is not None:
-            sources["named_gold_close"] = {"kind": "named_market_close_not_position_quote", "value": observed}
+            sources["named_gold_close"] = _scoped_source("public_market", "named_market_close_not_position_quote", observed,
+                product=observed.get("symbol"), currency=observed.get("currency"), unit=observed.get("unit"),
+                side="close", observed_at=observed.get("observed_at"), available_at=observed.get("received_at"),
+                granularity="completed_session_close")
     if facts.get('forecast_evaluation'):
-        sources['forecast_evaluation'] = {'kind': 'independently_registered_market_forecast_target',
-            'value': facts['forecast_evaluation']}
+        sources['forecast_evaluation'] = _scoped_source("research_plan", "independently_registered_market_forecast_target",
+            facts['forecast_evaluation'], product=(position or {}).get("symbol"), granularity="forecast_target")
     summary_sources = {
         "account": "supplied_account_context_not_assumed_loss_tolerance",
         "model_plans": "generated_review_proposals_not_user_rules",
@@ -302,13 +373,20 @@ def proposal_sources(facts:dict,sections:dict) -> dict:
             blocks[section].append(line)
         else:
             section = heading
+    product = (position or {}).get("symbol")
     for name, kind in summary_sources.items():
-        sources[name] = {"kind": kind, "text": "".join(blocks[name]).strip() or "not_provided"}
+        # The ledger summary is context; only its separately qualified fields certify values.
+        evidence_class = {"account": "account_context", "model_plans": "research_plan",
+                          "prior_decision": "model_assumption"}[name]
+        sources[name] = _scoped_source(evidence_class, kind, None, text="".join(blocks[name]).strip() or "not_provided",
+                                       product=product if name != "account" else None)
     sources["constraints"]={"kind":"runtime_effective_constraints","text":execution_constraints_context(facts.get("single_invest_cap"),facts.get("execution_constraint_facts"))}
-    sources["as_of"]={"kind":"analysis_clock","text":str(facts.get("analysis_as_of") or facts.get("prepared_at") or "not_provided")}
+    sources["as_of"]={"kind":"analysis_clock","text":str(cutoff or "not_provided")}
     sources["first_touch"]={"kind":"quantity_availability","text":"validated_first_touch_probability: not_provided; terminal_return is not first_touch"}
     for name,text in sections.items():
-        if name!="CIO":sources["analyst_"+name]={"kind":"model_assessment_not_raw_fact_or_user_instruction","text":str(text)}
+        if name != "CIO":
+            sources["analyst_" + name] = _scoped_source("model_assumption", "model_assessment_not_raw_fact_or_user_instruction",
+                                                        None, text=str(text), product=product if name != "MACRO" else None)
     return sources
 
 
@@ -334,22 +412,38 @@ def parse_review(raw:str,request:dict) -> dict:
             raise ValueError("review_check_coverage")
         issues=value["issues"]
         if not isinstance(issues,list):raise ValueError("review_issues")
-        proposal=json.dumps(request["proposal"],ensure_ascii=False)
-        # The original prose is also matched directly; JSON escaping must not
-        # make a true exact quotation impossible to bind.
-        texts=[str(request["proposal"].get(key) or "") for key in ("memo","wire")]
+        proposal = request["proposal"]
+        texts = list(proposal_text_fields(proposal, "proposal"))
+        witnesses = []
         for issue in issues:
             if (not isinstance(issue,dict) or issue.get("code") not in CODES or type(issue.get("blocking")) is not bool
-                    or not isinstance(issue.get("claim_quote"),str) or not issue["claim_quote"]
-                    or not any(issue["claim_quote"] in text for text in [proposal,*texts])):
+                    or not isinstance(issue.get("claim_quote"),str) or not issue["claim_quote"].strip()):
                 raise ValueError("review_claim_reference")
+            claim = issue["claim_quote"]
+            location = next(((path, text.index(claim)) for path, text in texts if claim in text), None)
+            if location is None:
+                raise ValueError("review_claim_reference")
+            claim_path, claim_start = location
+            witness = {"claim_path": claim_path, "claim_start": claim_start, "claim_end": claim_start + len(claim),
+                       "basis": []}
             refs=issue.get("basis_refs")
             if not isinstance(refs,list) or not refs:raise ValueError("review_basis_reference")
             for ref in refs:
                 source=request["sources"].get(ref.get("source_id"))
                 quote=ref.get("quote")
-                if not source or not isinstance(quote,str) or not quote or quote not in source["text"]:
+                if not source or not isinstance(quote,str) or not quote.strip() or quote not in source["text"]:
                     raise ValueError("review_basis_reference")
+                start = ref.get("source_start", source["text"].index(quote))
+                if type(start) is not int or start < 0 or not source["text"].startswith(quote, start):
+                    raise ValueError("review_basis_reference")
+                basis = {"source_id": ref["source_id"], "source_start": start, "source_end": start + len(quote)}
+                if source.get("evidence_class") == "public_market":
+                    from openinvest.core.committee.scenarios import public_quote_dimensions
+                    basis["dimensions"] = source.get("dimensions") or public_quote_dimensions(ref["source_id"], source, quote, start)
+                elif "dimensions" in source:
+                    basis["dimensions"] = source["dimensions"]
+                witness["basis"].append(basis)
+            witnesses.append(witness)
             if request.get('policy')==POLICY:
                 delta=issue.get('factual_delta')
                 if issue.get('assertion_scope') not in ASSERTION_SCOPES or not isinstance(delta,dict) or set(delta)!={
@@ -368,7 +462,7 @@ def parse_review(raw:str,request:dict) -> dict:
             if (not isinstance(note,dict) or note.get('kind') not in {'editorial_attribution','judgment_uncertainty'}
                     or any(note.get(key) is not False for key in ('changes_asserted_fact','changes_evidence_independence','changes_user_authority'))
                     or not isinstance(note.get('claim_quote'),str) or not note['claim_quote']
-                    or not any(note['claim_quote'] in text for text in [proposal,*texts])
+                    or not any(note['claim_quote'] in text for _, text in texts)
                     or not isinstance(note.get('explanation'),str) or not note['explanation']):
                 raise ValueError('review_note_scope')
             if not isinstance(note.get('basis_refs'),list) or not note['basis_refs']:raise ValueError('review_note_basis')
@@ -378,7 +472,7 @@ def parse_review(raw:str,request:dict) -> dict:
         blocked=any(issue["blocking"] for issue in issues)
         if ("failed" in checks.values())!=blocked:raise ValueError("review_check_issue_mismatch")
         result = {"status":"failed" if blocked else "needs_review" if issues else "passed","policy":policy,"request_sha256":request["request_sha256"],
-                "checks":checks,"issues":issues,"notes":notes,"source_qualification_granted":False,"trade_authorized":False}
+                "checks":checks,"issues":issues,"issue_bindings":witnesses,"notes":notes,"source_qualification_granted":False,"trade_authorized":False}
         if blocked and policy == POLICY and "risk_plan_attestation" in value:
             attestation = _risk_attestation(value["risk_plan_attestation"], request, checks, issues)
             if attestation is not None:

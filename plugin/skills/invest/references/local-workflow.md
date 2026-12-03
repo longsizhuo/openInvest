@@ -349,8 +349,9 @@ a signal worth recording.
 
 - **Don't call the portfolio "overweight → TRIM" from `status` alone** (the 2026-05-12 mistake): the
   portfolio is often only part of the user's money, and the committee's concentration lens is off by
-  default (ADR-020). Raise concentration only if the user asks about it. The cap on any add-on buy is
-  **always** portfolio cash — this never changes
+  default (ADR-020). Raise concentration only if the user asks about it. Check a proposed purchase
+  against the recorded spendable cash and applicable order limits. Future cash needs and loss budgets
+  each require their own user declaration.
 - **`max_single_invest_cny` ("单次上限") is a per-order cap on the suggested amount — not a daily or
   total allowance, and orders can be split.** When the memo says "金额已按单次上限 … 钳制", the CIO's
   amount was cut to that cap per order. Never tell the user "today's allowance is used up" because of it

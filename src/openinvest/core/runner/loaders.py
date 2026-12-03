@@ -138,6 +138,7 @@ def load_committee_history(symbol, period, store, *, fetch, as_of=None, include_
         if missing_session is not None:
             observation["first_missing_prior_session"] = missing_session
         reference = {
+            "product": _BANK_GOLD_SYMBOL, "available_at": received.isoformat(),
             "price": price, "display_price_literal": display_market_price(price),
             "currency": "CNY", "unit": "g", "asof": observed.isoformat(), "status": "qualified",
             "source_ref": "market_reference:" + digest({"tape": tape_id, "observation": observation}),
@@ -169,7 +170,8 @@ def load_committee_history(symbol, period, store, *, fetch, as_of=None, include_
                 midpoint = float((Decimal(str(quote['bid'])) + Decimal(str(quote['ask']))) / 2)
                 frame.attrs['native_bank_market_reference'] = {
                     **reference, 'price': midpoint, 'display_price_literal': display_market_price(midpoint),
-                    'asof': quote['observed_at'], 'source_ref': 'market_reference:' + digest(quote),
+                    'asof': quote['observed_at'], 'available_at': quote['received_at'],
+                    'source_ref': 'market_reference:' + digest(quote),
                     'market_state': 'unknown', 'freshness': 'observed_quote', 'is_fresh': True,
                 }
                 quote_day = quote_at.astimezone(bank_zone).date().isoformat()
@@ -326,12 +328,20 @@ def load_committee_research(bundle_ref, *, as_of=None, event_as_of=None):
 def load_position_facts(symbol, pm, ledger_evidence, frame, current_price, *, advisory=False):
     """Use already loaded account/market inputs; never fetch or parse prose."""
     from openinvest.services.position_facts import build_position_facts
-    holding = None
-    if not advisory and (ledger_evidence or {}).get('status') in {'client_recorded', 'simulation_only', 'requires_reconciliation'}:
-        find = getattr(getattr(pm, 'holdings', None), 'find', None)
-        holding = find(symbol) if callable(find) else None
-    return build_position_facts(symbol, holding=holding,
-        ledger_evidence=None if advisory else ledger_evidence, frame=frame, current_price=current_price)
+    from openinvest.core.decision_evidence import utc_now
+    from openinvest.utils.base_currency import base_currency
+    from openinvest.utils.portfolio_summary import source_status_readable
+    if advisory:
+        return build_position_facts(symbol, frame=frame, current_price=current_price,
+                                    cash_currency=base_currency(), analysis_as_of=utc_now())
+    readable = source_status_readable(ledger_evidence or {})
+    ledger_stamp = pm.portfolio.get('updated') if readable else None
+    user_stamp = pm.user.get('updated')
+    return build_position_facts(symbol, holding=pm.holdings.find(symbol) if readable else None,
+        ledger_evidence=ledger_evidence, frame=frame, current_price=current_price,
+        cash=pm.cash if readable else None, cash_currency=base_currency(), user_constraints=pm.user,
+        ledger_visible_at=str(ledger_stamp) if ledger_stamp else None,
+        user_visible_at=str(user_stamp) if user_stamp else None, analysis_as_of=utc_now())
 
 def load_market_reference(symbol, frame, current_price):
     """Use the supplied market frame only; never inspect a position or fetch."""

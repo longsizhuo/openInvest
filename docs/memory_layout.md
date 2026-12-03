@@ -50,6 +50,23 @@ memory/
     └── processed_emails.json
 ```
 
+## user.md 的账户约束
+
+委员会从 frontmatter 的 `future_cash_need` 和 `loss_budget` 读取用户明确声明的用款需求与损失预算。每项的 `scope` 记录适用资产、用途或明确日期范围。以下为字段格式示例。
+
+```yaml
+future_cash_need:
+  status: explicitly_absent
+  scope: 2026-12-01 至 2026-12-15 的计划提款
+loss_budget:
+  status: reported
+  scope: 2026 年 12 月的新增投资
+  value: 0
+  currency: CNY
+```
+
+上述声明只覆盖各自的范围。明确报告的零金额产生 `verified_zero`。省略字段或提供 null 产生 `unknown`。账户截图、市场流动性、风险偏好和模型压力情景均不能替代用户声明。委员会用 `source_ref` 标识字段及其内容，并保留文件记录的可见时间。
+
 ## portfolio.md 文件格式（v2，2026-05+）
 
 ```markdown

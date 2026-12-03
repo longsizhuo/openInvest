@@ -302,7 +302,9 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     }
     facts['ledger_evidence'] = ledger_evidence
     facts['position_facts'] = position_facts
-    facts['market_reference']=load_market_reference(symbol, df_target, facts['current_price'])
+    from openinvest.core.committee.scenarios import market_citation_catalog, visible_market_reference
+    facts['market_reference'] = visible_market_reference(load_market_reference(symbol, df_target, facts['current_price']),
+                                                        analysis_as_of, facts.get('native_bank_quote'))
     from openinvest.core.runner.intervention import gold_defense_dca_plan
     from openinvest.core.decision_evidence import prepare_context
     facts["defense_dca"] = gold_defense_dca_plan(symbol, target, df_target.index)
@@ -319,7 +321,6 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     from openinvest.services.position_facts import market_reference_context, position_facts_context, position_scenario_context
     position_context=position_facts_context(facts['position_facts'])+'\n\n'+market_reference_context(facts['market_reference'])
     scenario_context = position_scenario_context(facts["position_facts"], facts["market_reference"])
-    from openinvest.core.committee.scenarios import market_citation_catalog
     citation_sources=market_citation_catalog(facts)
     citation_context='\n\n=== MARKET CITATION CATALOG ===\n'+json.dumps({'sources':citation_sources},ensure_ascii=False,sort_keys=True)
     prompts = {
@@ -397,7 +398,8 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
             '  "<paste prompts.risk_round1>\\n\\n# 用户持仓:\\n<paste portfolio_summary>'
             '\\n\\n# 市场风险输入（原始数据，不是额外方向投票）:\\n<paste market_data>\\n<paste regime_brief>\\n<paste sentiment_brief>'
             '\\n\\n# 长期模式:\\n<paste prior_insights>"\n'
-            "  Risk Officer 按 portfolio cash 判断流动性 + 风险预算。\n"
+            "  Risk 和 CIO 保留 prompts 内的 position_facts。现金只描述已记录余额；"
+            "未来用款和损失预算分别引用 future_cash_need 与 loss_budget，未知时继续评估市场。\n"
             "**CIO 必须塞确定性事实块 + 路径参考**（2026-06 防御链/路径化）: CIO prompt 末尾追加:\n"
             '  "\\n\\n=== VALUATION (确定性事实，必须纳入) ===\\n<paste valuation_brief>'
             '\\n\\n=== MARKET SENTIMENT 表盘 (确定性事实，必须纳入) ===\\n<paste sentiment_brief>'
@@ -513,7 +515,8 @@ def _save_committee_transcript_once(
     verdict["alloc_currency"] = base_currency()
     from openinvest.core.committee.scenarios import validate_scenarios,apply_scenario_validation,proposed_scenarios,render_scenarios,market_citation_catalog
     scenario_check=validate_scenarios(facts.get('position_facts'),proposed_scenarios(verdict),memo=cio_text,context_id=context_id,
-        fields=verdict.get('_raw_proposal'),market_reference=facts.get('market_reference'),market_sources=market_citation_catalog(facts))
+        fields=verdict.get('_raw_proposal'),market_reference=facts.get('market_reference'),market_sources=market_citation_catalog(facts),
+        analysis_as_of=facts.get('analysis_as_of') or context['prepared_at'])
     apply_scenario_validation(verdict,scenario_check)
     from openinvest.core.evaluation_protocol import retain_bound_forecast_target
     retain_bound_forecast_target(verdict)

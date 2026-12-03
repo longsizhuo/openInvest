@@ -39,6 +39,7 @@ def native_bank_session_clock(monkeypatch, request):
             return moment[0].astimezone(tz) if tz else moment[0].replace(tzinfo=None)
 
     monkeypatch.setattr("openinvest.core.decision_evidence.utc_now", lambda: moment[0])
+    monkeypatch.setattr("openinvest.core.memory_store._now_iso", lambda: moment[0].isoformat(timespec="seconds"))
     monkeypatch.setattr("openinvest.utils.market_observation.observation_now", lambda: moment[0])
     monkeypatch.setattr("openinvest.services.agent_queue._now", lambda: moment[0])
     monkeypatch.setattr(review_plans, "_now", lambda explicit=None: plan_time(moment[0] if explicit is None else explicit))
