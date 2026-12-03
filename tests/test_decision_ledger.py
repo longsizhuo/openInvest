@@ -505,3 +505,65 @@ def test_report_on_legacy_transcript_survives_archiving_without_following_replac
     current, prior = list_decisions()
     assert current["decision_id"] == ref["decision_id"] and current["feedback_status"] == "no_response"
     assert prior["feedback_status"] == "declined" and prior["feedback"] == receipt
+
+
+def test_explanation_binds_retired_plan_and_recorded_quality_to_exact_archived_run(tmp_path, monkeypatch):
+    from openinvest.core import memory_store
+    from openinvest.core.decision_ledger import explain_decision
+    from openinvest.core.evidence_eligibility import digest
+
+    ident = "b" * 32
+    monkeypatch.setattr(memory_store, "MEMORY_ROOT", tmp_path)
+    parent = {"decision_id": ident, "symbol": "GC=F", "context_id": "c" * 32,
+              "recorded_at": "2026-07-03T09:00:00+00:00", "origin": "prospective",
+              "validated_proposal": {"verdict": "HOLD", "decision_status": "REVIEW_REQUIRED"}}
+    health = {"decision_id": ident, "target_symbol": "GC=F", "context_id": parent["context_id"],
+              "evidence_sha256": digest(parent)}
+    run = MD + '\n## Input Health\n```json\n' + json.dumps(health) + '\n```\n'
+    md = tmp_path / ".committee/2026-07-03/GC_F.md"
+    md.parent.mkdir(parents=True)
+    def seal(folder, payload):
+        path = tmp_path / ".evidence" / folder / f"{ident}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"schema": 1, "sha256": digest(payload), "payload": payload}))
+
+    def save_text(text):
+        md.write_text(text)
+        seal("transcripts", {"text": text})
+        (tmp_path / ".evidence/transcripts" / f"{ident}.md").write_text(text)
+
+    save_text(run)
+    seal("decisions", parent)
+    state = tmp_path / ".state/review_plan_risk_GC_F.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"symbol": "GC=F", "purpose": "risk", "evidence_id": ident,
+                                 "state": "retired_audit_only"}))
+    value = explain_decision("2026-07-03/GC=F")
+    assert value["scope"] == "historical_replay" and value["current_advice_evaluated"] is False
+    assert value["live_monitoring_checked"] is False
+    evidence = value["historical_evidence"]
+    assert evidence["recorded_status"] == "REVIEW_REQUIRED"
+    assert evidence["review_plans"] == {"review": "no_matching_record", "risk": "recorded_retired_audit_only"}
+    state_text = state.read_text()
+    state.write_text(state_text.replace("retired_audit_only", "triggered"))
+    assert explain_decision("2026-07-03/GC=F")["historical_evidence"]["review_plans"]["risk"] == "recorded_triggered"
+    state.write_text(state_text)
+    state.write_text(state.read_text().replace("retired_audit_only", "active"))
+    assert explain_decision("2026-07-03/GC=F")["historical_evidence"]["review_plans"]["risk"] == "unverified"
+    state.write_text(state.read_text().replace(ident, "a" * 32))
+    assert explain_decision("2026-07-03/GC=F")["historical_evidence"]["review_plans"]["risk"] == "no_matching_record"
+    md.write_text(run + "\nEdited or mismatched transcript.")
+    replay = explain_decision(ident)
+    assert replay["transcript_markdown"] == run
+    assert replay["historical_evidence"]["binding"] == "sealed_historical_record"
+
+    # Self-consistent replacement of the decision file is not the decision sealed by this transcript.
+    save_text(run)
+    seal("decisions", {**parent, "validated_proposal": {"verdict": "HOLD", "decision_status": "READY"}})
+    assert explain_decision(ident)["status"] == "error"
+    seal("decisions", parent)
+    for text in (run.replace("evidence_sha256", "legacy_without_anchor"),
+                 run.replace("2026-07-03", "2026-07-04"), run.replace("**Symbol**: GC=F", "**Symbol**: XYZ"),
+                 run.replace(parent["context_id"], "d" * 32)):
+        save_text(text)
+        assert explain_decision("2026-07-03/GC=F")["status"] == "error"

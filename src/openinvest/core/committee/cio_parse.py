@@ -25,26 +25,34 @@ log = logging.getLogger(__name__)
 # Verdict 解析
 # ----------------------------------------------------------------------
 
-# 字段行容忍 markdown 加粗（**VERDICT**: HOLD / VERDICT: **HOLD**）：键后 `\**`，值前 `[\s*]*`
-VERDICT_RE = re.compile(r"VERDICT\**:[\s*]*(BUY|ACCUMULATE|HOLD|TRIM|SELL)", re.I)
-# 数字只取 \d*\.?\d+：句末的 "0.72." 不能把句号吃进去（float 抛错 → 整轮作废）
-CONFIDENCE_RE = re.compile(r"CONFIDENCE\**:[\s*]*(\d*\.?\d+)")
-DOMINANT_RE = re.compile(r"DOMINANT_VIEW\**:[\s*]*(quant|macro|risk)", re.I)
-# 金额字段名带基准币种（SUGGESTED_ALLOC_CNY / _AUD …）；接受任意三字母，老存档照常解析。
-# 值容忍 ¥5,000 / ￥5,000 / A$5,000 / AUD 5,000 / -¥3,000 / ¥-3000 / +5000，交给 _alloc_int 归一
-# （旧式 (-?\d+) 把 10,000 读成 10、¥800 读成 0）。值前只吃 [ \t*]（不跨行）：值为空、下一行是
-# "1. 执行计划" / "- 3000" 列表时不能误读成 1 / -3000。
-ALLOC_RE = re.compile(
-    r"SUGGESTED_ALLOC_[A-Z]{3}\**:[ \t*]*"
-    r"([+\-−]?[ \t]*(?:[A-Za-z]{1,3}[ \t]*)?[¥￥$€£]?[ \t]*[+\-−]?[ \t]*\d[\d,]*)"
-)
-_ALLOC_LINE_RE = re.compile(r"SUGGESTED_ALLOC_[A-Z]{3}\**:[^\n]*")
+# Protocol keys start a line. Earlier verdicts and amounts can legitimately
+# appear in the CIO's discussion without being this round's decision.
+_PROTOCOL_KEY_PREFIX = r"^[ \t]*(?:[-*+][ \t]+)?(?:\*\*)?"
+_PROTOCOL_COLON = r"(?:\*\*)?[ \t]*:[ \t]*(?:\*\*)?[ \t]*"
+_PROTOCOL_END = r"(?:\*\*)?[ \t]*[.。]?[ \t]*\r?$"
+
+
+def _line_field(key_pattern, value_pattern):
+    return re.compile(_PROTOCOL_KEY_PREFIX + key_pattern + _PROTOCOL_COLON + value_pattern,
+                      re.IGNORECASE | re.MULTILINE)
+
+
+_VERDICT_HEADER = _line_field("VERDICT", "")
+VERDICT_RE = _line_field("VERDICT", r"(?:\*\*)?(BUY|ACCUMULATE|HOLD|TRIM|SELL|UNCLEAR)" + _PROTOCOL_END)
+CONFIDENCE_RE = _line_field("CONFIDENCE", r"(?:\*\*)?(\d*\.?\d+)")
+DOMINANT_RE = _line_field("DOMINANT_VIEW", r"(?:\*\*)?(quant|macro|risk)\b")
+# Currency codes, signed amounts, thousands separators and historical local
+# currency symbols are accepted. Horizontal whitespace cannot consume another field.
+ALLOC_RE = _line_field(r"SUGGESTED_ALLOC_[A-Z]{3}", r"(?:\*\*)?([+\-−]?[ \t]*(?:[A-Za-z]{1,3}[ \t]*)?[¥￥$€£]?[ \t]*[+\-−]?[ \t]*\d[\d,]*)")
+_ALLOC_LINE_RE = _line_field(r"SUGGESTED_ALLOC_[A-Z]{3}", r"[^\n]*")
 _ALLOC_KEY_RE = re.compile(r"suggested_alloc_[a-z]{3}")
-TRIM_REASON_RE = re.compile(r"TRIM_REASON\**:[\s*]*(concentration|stop_loss|bearish)", re.I)
-# TRIM 路径化：买回点 + 预期路径（EXECUTION_PLAN/RISK_PLAN 仍丢弃，只解析这三个）
-REENTRY_PRICE_RE = re.compile(r"REENTRY_PRICE\**:[\s*]*[¥$]?\s*(-?[\d,]+(?:\.\d+)?)", re.I)
-REENTRY_CONDITION_RE = re.compile(r"REENTRY_CONDITION:\s*(.+)")
-EXPECTED_PATH_RE = re.compile(r"EXPECTED_PATH:\s*(.+)")
+TRIM_REASON_RE = _line_field("TRIM_REASON", r"(?:\*\*)?(concentration|stop_loss|bearish)\b")
+REENTRY_PRICE_RE = _line_field("REENTRY_PRICE", r"(?:\*\*)?[¥$]?[ \t]*(-?[\d,]+(?:\.\d+)?)")
+REENTRY_CONDITION_RE = _line_field("REENTRY_CONDITION", r"(.+)")
+EXPECTED_PATH_RE = _line_field("EXPECTED_PATH", r"(.+)")
+_EXIT_INTENT_RE = _line_field("EXIT_INTENT", r"(?:\*\*)?(\w+)")
+_HOLD_REASON_RE = _line_field("HOLD_REASON", r"(?:\*\*)?(\w+)")
+_PROTOCOL_HEADERS = _line_field(r"([A-Z][A-Z0-9_]+)", "")
 # regime 标签（format_regime_brief 输出首行 / coordinator transcript 里的同款行）
 REGIME_LABEL_RE = re.compile(r"^REGIME:\s*([a-z_]+)\s*$", re.MULTILINE)
 # worker 失败哨兵的完整前缀（agent_io._ask 的唯一产出格式）
@@ -131,9 +139,7 @@ THRESHOLDS: Dict[str, float] = _build_thresholds_from_config()
 def _force_hold(out: Dict[str, Any], *, confidence_ceiling: float) -> None:
     """统一 force-HOLD 后处理：verdict→HOLD、confidence 压到 ≤ ceiling、alloc_cny→0。
 
-    多个 sanity check（worker 输入失败 / 集中度 lens 关闭）最终都要把裁决
-    钉成"HOLD 且不带方向性信号强度"。集中到一处，避免每个 check 各自手抄时漏步
-    —— Sanity 3 历史上 force HOLD 却没归零 alloc_cny，导致 HOLD 仍带建议金额。
+    对仍要求限制方向的规则，将三个字段一并更新，避免 HOLD 保留原建议金额。
     调用方负责记录各自的 _original_* 溯源（语义不同，不放进这里）。
     """
     out["verdict"] = "HOLD"
@@ -145,7 +151,22 @@ def _force_hold(out: Dict[str, Any], *, confidence_ceiling: float) -> None:
             out["hold_reason"] = "deterministic_rule"
 
 
-STRUCTURED_CIO_FIELDS=("review_plan","risk_review_plan","alternatives","market_assessment","scenario_analysis","market_citations")
+STRUCTURED_CIO_FIELDS=("review_plan","risk_review_plan","reassessment_plan","alternatives","market_assessment","scenario_analysis","market_citations","holder_direction")
+
+
+_SCALAR_FIELDS = {"VERDICT", "CONFIDENCE", "DOMINANT_VIEW", "TRIM_REASON", "EXIT_INTENT",
+                  "HOLD_REASON", "REENTRY_PRICE", "REENTRY_CONDITION", "EXPECTED_PATH"}
+_PROTOCOL_NAMES = _SCALAR_FIELDS | {name.upper() + "_JSON" for name in STRUCTURED_CIO_FIELDS}
+
+
+def protocol_field(line):
+    """Read a single declared field, including its Markdown presentation."""
+    header = _PROTOCOL_HEADERS.match(line)
+    if header:
+        name = header[1].upper()
+        if name in _PROTOCOL_NAMES or re.fullmatch(r"SUGGESTED_ALLOC_[A-Z]{3}", name):
+            return name, line[header.end():].strip().removeprefix("**").removesuffix("**").strip()
+    return None
 
 
 class DuplicateCioJSONField(ValueError):
@@ -166,13 +187,14 @@ def _fields_to_out(out: Dict[str, Any], fields: Dict[str, Any]) -> None:
     """从结构化 JSON fields（DeepSeek JSON Output）填 out 基础字段，与 regex 路径同口径
     （verdict&dominant_view&trim_reason 限定集 / confidence float / alloc int）。
     类型异常一律退化到与"regex 没匹配"等价的默认值，不抛。"""
-    # 与 VERDICT_RE 同口径：非 5 个合法值 → UNCLEAR。否则 'STRONG_BUY' / 回显模板
+    # 与 VERDICT_RE 同口径：无法识别的值 → UNCLEAR。否则 'STRONG_BUY' / 回显模板
     # 'BUY|ACCUMULATE|...' 之类原样绕过下方 sanity/快崩防御，直进邮件标题和正文。
     v = str(fields.get("verdict") or "").strip().upper()
-    if v in ("BUY", "ACCUMULATE", "HOLD", "TRIM", "SELL"):
+    if v in ("BUY", "ACCUMULATE", "HOLD", "TRIM", "SELL", "UNCLEAR"):
         out["verdict"] = v
     else:
         out["verdict"] = "UNCLEAR"
+        out["_verdict_parse_failed"] = True
         if v:
             log.warning("parse_cio_memo: JSON verdict 非法值 %r → UNCLEAR", fields.get("verdict"))
     try:
@@ -200,6 +222,18 @@ def _fields_to_out(out: Dict[str, Any], fields: Dict[str, Any]) -> None:
     ep = fields.get("expected_path")
     ep = str(ep).strip() if ep else None
     out["expected_path"] = ep if (ep and ep.upper() != "N/A") else None
+
+
+def _read_text_verdict(text: str) -> Optional[str]:
+    if len(_VERDICT_HEADER.findall(text)) != 1:
+        return None
+    match = VERDICT_RE.search(text)
+    return match.group(1).upper() if match else None
+
+
+def text_proposal_direction(text: str) -> str:
+    """One explicit verdict field is required, including for legacy text memos."""
+    return _read_text_verdict(text) or "UNCLEAR"
 
 
 def parse_cio_memo(
@@ -235,8 +269,10 @@ def parse_cio_memo(
     if fields is not None:
         _fields_to_out(out, fields)
     else:
-        m = VERDICT_RE.search(text)
-        out["verdict"] = m.group(1).upper() if m else "UNCLEAR"
+        declared_verdict = _read_text_verdict(text)
+        out["verdict"] = declared_verdict or "UNCLEAR"
+        if declared_verdict is None:
+            out["_verdict_parse_failed"] = True
         m = CONFIDENCE_RE.search(text)
         out["confidence"] = float(m.group(1)) if m else 0.0
         m = DOMINANT_RE.search(text)
@@ -260,17 +296,13 @@ def parse_cio_memo(
 
     if fields is not None:
         known={'verdict','confidence','dominant_view','trim_reason','exit_intent','hold_reason',
-               'review_plan','risk_review_plan','alternatives','market_assessment','scenario_analysis','market_citations',
-               'reentry_price','reentry_condition','expected_path','memo'}
+               'reentry_price','reentry_condition','expected_path','memo',*STRUCTURED_CIO_FIELDS}
         extra={str(key):value for key,value in fields.items() if key not in known and not _ALLOC_KEY_RE.fullmatch(str(key))}
         if extra:out['_unrecognized_json_fields']=extra
     if fields is None:
-        headers=re.findall(r'^\s*(?:\*\*)?([A-Z][A-Z0-9_]+)(?:\*\*)?\s*:',text,re.MULTILINE|re.IGNORECASE)
-        headers=[name.upper() for name in headers]
-        names={'VERDICT','CONFIDENCE','DOMINANT_VIEW','TRIM_REASON','EXIT_INTENT','HOLD_REASON',
-               'REENTRY_PRICE','REENTRY_CONDITION','EXPECTED_PATH','REVIEW_PLAN_JSON','RISK_REVIEW_PLAN_JSON',
-               'MARKET_ASSESSMENT_JSON','ALTERNATIVES_JSON','SCENARIO_ANALYSIS_JSON','MARKET_CITATIONS_JSON'}
-        selected=[name for name in headers if name in names or name.startswith('SUGGESTED_ALLOC_')]
+        tokens = [field for line in text.splitlines() if (field := protocol_field(line)) is not None]
+        selected = [name for name, _ in tokens]
+        text_values = dict(tokens)
         repeated=sorted({name for name in selected if selected.count(name)>1})
         allocations=[name for name in selected if name.startswith('SUGGESTED_ALLOC_')]
         if len(allocations)>1 and not repeated:repeated=allocations
@@ -280,37 +312,39 @@ def parse_cio_memo(
         value = (fields or {}).get(name)
         present = fields is not None and name in fields
         if fields is None:
-            match = re.search(rf"^\s*(?:\*\*)?{name.upper()}_JSON(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+)$", text, re.MULTILINE|re.IGNORECASE)
-            if match:
+            key = name.upper() + "_JSON"
+            if key in text_values:
                 present = True
                 try:
-                    value = strict_cio_json(match.group(1).removesuffix("**").strip())
+                    value = strict_cio_json(text_values[key])
                 except ValueError:
                     out[f"_{name}_error"] = "invalid_json"
-                    if name.endswith("review_plan"):
+                    if name.endswith("_plan"):
                         value = {"parse_error": "invalid_json"}
-        if name!='market_citations' or present:
+        if name not in ('market_citations','holder_direction','reassessment_plan') or present:
             out[name] = value
     exit_intent = str((fields or {}).get("exit_intent") or "").strip().lower()
     if fields is None:
-        match = re.search(r"^EXIT_INTENT:\s*(\w+)", text, re.MULTILINE | re.I)
+        match = _EXIT_INTENT_RE.search(text)
         exit_intent = match.group(1).lower() if match else ""
     out["exit_intent"] = exit_intent if exit_intent in {
         "risk_reduction", "thesis_invalidated", "liquidity_need", "tactical_reentry"
     } else None
+    out["hold_reason"] = (str((fields or {}).get("hold_reason") or "unspecified")
+                          if out["verdict"] == "HOLD" else None)
+    if fields is None and out["verdict"] == "HOLD":
+        match = _HOLD_REASON_RE.search(text)
+        if match:
+            out["hold_reason"] = match.group(1).lower()
     # Preserve the unmodified proposal before any configured rule rewrites it.
     out["_raw_proposal"] = {k: v for k, v in out.items() if k != "raw"}
     out["decision_status"] = "READY"
+    if out["verdict"] == "UNCLEAR":
+        out.update(alloc_cny=0, decision_status="REVIEW_REQUIRED", qualification_reason="cio_verdict_unclear")
     invalid_confidence = not math.isfinite(out["confidence"]) or not 0 <= out["confidence"] <= 1
     if invalid_confidence:
         out["_invalid_confidence"] = str(out["confidence"])
         out["confidence"] = 0.0
-    out["hold_reason"] = (str((fields or {}).get("hold_reason") or "unspecified")
-                          if out["verdict"] == "HOLD" else None)
-    if fields is None and out["verdict"] == "HOLD":
-        match = re.search(r"^HOLD_REASON:\s*(\w+)", text, re.MULTILINE | re.I)
-        if match:
-            out["hold_reason"] = match.group(1).lower()
 
     # Sanity check 0: INVEST_CIO_CONFIDENCE_CAP（Optuna 训练参数）clamp confidence 上限
     cap_env = os.getenv("INVEST_CIO_CONFIDENCE_CAP")
@@ -366,22 +400,18 @@ def parse_cio_memo(
     # 只认哨兵的产出格式（agent_io._ask 恒为 "[WORKER_UNAVAILABLE] reason=..."）：裸子串会把
     # CIO 自己写的"无 [WORKER_UNAVAILABLE] 标记"当成 worker 失败——2026-09~10 live 6 次
     # 强制 HOLD 全是这种误判（阶段四 R4 核查）。
-    floor = _verdict_cfg.worker_unavailable_confidence_floor
     _wu = bool(unavailable_workers) if unavailable_workers is not None else (
         worker_output_status(text)["unavailable"] or legacy_worker_brief_unavailable(text) or legacy_worker_brief_unavailable(worker_brief)
     )
-    # Failed input invalidates the directional proposal independently of how
-    # confident the CIO is. The floor is a ceiling on the resulting confidence,
-    # not a condition for enabling the failure backstop.
+    # Failed input invalidates the directional proposal independently of how confident the CIO is.
     if _wu:
         out["decision_status"] = "DATA_UNTRUSTED"
         out["hold_reason"] = "worker_unavailable"
         out.setdefault("_original_verdict", out["verdict"])
         out.setdefault("_original_alloc", out["alloc_cny"])
         out["_original_confidence_unavailable"] = out["confidence"]
-        _force_hold(out, confidence_ceiling=floor)
-        log.warning("parse_cio_memo: 检测到 [WORKER_UNAVAILABLE] 标记，"
-                    "强制 verdict=HOLD + confidence≤floor + alloc=0")
+        out.update(verdict="UNCLEAR", confidence=0.0, alloc_cny=0)
+        log.warning("parse_cio_memo: 必需角色输入不可用，裁决标记为 UNCLEAR")
 
     # Sanity check 4: 用户关掉集中度 lens（concentration_lens_enabled=False — 单资产 /
     # 刻意集中 / 全可投资金池）→ 无条件 force-HOLD 掉 TRIM_REASON=concentration 的减仓。
@@ -527,10 +557,11 @@ def parse_cio_memo(
         )
         out["alloc_cny"] = int(single_invest_cap)
 
-    if invalid_confidence:
+    if invalid_confidence and not _wu:
         out.setdefault("_original_verdict", out["verdict"])
         out.setdefault("_original_alloc", out["alloc_cny"])
-        _force_hold(out, confidence_ceiling=0.0)
+        if out["verdict"] != "UNCLEAR":
+            _force_hold(out, confidence_ceiling=0.0)
         out.update(decision_status="DATA_UNTRUSTED", hold_reason="invalid_confidence")
     if out["verdict"] == "HOLD" and out["alloc_cny"] != 0:
         out.setdefault("_original_alloc", out["alloc_cny"])
@@ -674,6 +705,7 @@ def _override_concentration_in_risk_output(
 
 
 __all__ = [
+    "text_proposal_direction",
     "VERDICT_RE",
     "CONFIDENCE_RE",
     "DOMINANT_RE",

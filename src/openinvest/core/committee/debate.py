@@ -78,6 +78,7 @@ class CommitteeReport:
     def to_cio_brief(self) -> str:
         """组装给 CIO 看的输入 - 含 cross-challenge round 后的调整"""
         from openinvest.core.committee.evidence import cio_source_context, research_context
+        from openinvest.services.position_facts import market_reference_context, position_facts_context, position_scenario_context
         lines = [
             f"=== ASSET: {self.asset.get('display_name', self.asset.get('symbol'))} ===",
             cio_source_context(self.market_data, self.regime_brief, self.analysis_as_of,
@@ -86,11 +87,10 @@ class CommitteeReport:
             f"\n=== MACRO STRATEGIST (跨资产共享) ===\n{self.macro_view}",
         ]
         if self.position_facts:
-            from openinvest.services.position_facts import position_facts_context
             lines.append(position_facts_context(self.position_facts))
         if self.market_reference:
-            from openinvest.services.position_facts import market_reference_context
-            lines.append(market_reference_context(self.market_reference))
+            lines.append(market_reference_context(self.market_reference)
+                         + position_scenario_context(self.position_facts, self.market_reference))
         # 确定性事实块（必须纳入推理，非投票）：估值 + 情绪表盘
         if self.valuation_brief:
             lines.append(
@@ -150,6 +150,8 @@ def run_committee(
     historical_qualification=None,
     position_facts=None,
     market_reference=None,
+    forecast_evaluation=None,
+    named_gold_close=None,
 ) -> Dict[str, Any]:
     """对单个资产跑 Macro + Quant/Risk 多轮辩论 + CIO
 
@@ -279,11 +281,22 @@ def run_committee(
         f"{sentiment_section}"
         f"请按 Quant Analyst 格式输出技术信号。{research_block}"
     )
-    from openinvest.core.committee.evidence import execution_constraints_context, risk_opening_context, risk_rebuttal_context
+    from openinvest.core.committee.evidence import (
+        execution_constraints_context, risk_market_handoff, risk_opening_context, risk_rebuttal_context,
+    )
     constraint_context=execution_constraints_context(single_invest_cap,execution_constraint_facts)
     risk_input_r1=risk_opening_context(asset,market_data,portfolio_summary,prior_insights=prior_insights,
         regime_brief=regime_brief,sentiment_brief=sentiment_brief,historical_qualification=historical_qualification,
         single_invest_cap=single_invest_cap,execution_constraint_facts=execution_constraint_facts,position_facts=position_facts)
+    if forecast_evaluation:
+        market_question = (
+            "\n\n=== REGISTERED MARKET QUESTION ===\n"
+            "Assess this feed from the supplied anchor mark to the close after the specified number of sessions. "
+            "Discuss shorter-term moves and execution costs separately.\n"
+            + json.dumps(forecast_evaluation, ensure_ascii=False, sort_keys=True)
+        )
+        quant_input_r1 += market_question
+        risk_input_r1 += market_question
     risk_input_r1 += research_block
     if market_reference:
         from openinvest.services.position_facts import market_reference_context
@@ -326,14 +339,16 @@ def run_committee(
     for round_idx in range(2, max(2, max_debate_rounds + 1)):
         emit(f"round_{round_idx}_start", round=round_idx, mode="cross_challenge")
 
-        debate_block = _format_debate_history(quant_history, risk_history)
+        quant_debate = _format_debate_history(
+            quant_history, [risk_market_handoff(text, market_data) for text in risk_history],
+        )
 
         quant_input_rN = (
             quant_input_r1 + "\n\n"
             + f"# 现在是第 {round_idx} 轮 cross-challenge（最多 {max_debate_rounds} 轮）\n\n"
-            + debate_block
+            + quant_debate
             + "\n\n# 任务\n"
-            + "请基于完整辩论历史调整或维持你的 SIGNAL/STRENGTH。"
+            + "请结合你此前的判断和 Risk 对公开市场证据的质询，调整或维持 SIGNAL/STRENGTH。"
             + "先核对上方原始输入。改判须说明新增证据、纠错或分析期限变化；历史分组统计不能单独消除当前风险。"
             + "如果你认为意见已经稳定，重申当前判断即可。"
         )
@@ -407,6 +422,19 @@ def run_committee(
     citation_sources=market_citation_catalog({'market_data':market_data,'macro_data':source_macro_data,'event_brief':source_event_brief})
     cio_brief+='\n\n=== MARKET CITATION CATALOG ===\n'+json.dumps({
         'context_ref':(input_health or {}).get('context_id'),'sources':citation_sources},ensure_ascii=False,sort_keys=True)
+    if named_gold_close is not None:
+        from openinvest.services.gold_named_review import CIO_INSTRUCTIONS
+        cio_brief += "\n\n" + CIO_INSTRUCTIONS
+    if forecast_evaluation:
+        cio_brief += (
+            "\n\n=== REGISTERED FORECAST TARGET ===\n"
+            "If assessing this registered market direction, copy `target` exactly to the optional "
+            "`market_assessment.forecast_target` field (inside MARKET_ASSESSMENT_JSON for text output). "
+            "The target is the given market anchor to the close after the named number of sessions. "
+            "Assess that exact feed, currency, unit and horizon. Use `unknown` when evidence is insufficient. "
+            "Omit `forecast_target` when describing a different price or timeframe. This target grants no trade authority.\n"
+            + json.dumps(forecast_evaluation, ensure_ascii=False, sort_keys=True)
+        )
     if len(quant_history) > 1:
         cio_brief += (
             "\n\n=== 完整辩论历史（含所有 cross-challenge 轮）===\n"
@@ -494,18 +522,22 @@ def run_committee(
         scenario_check['errors'].append({'code':'duplicate_cio_json_key'})
         scenario_check['status']='invalid'
     apply_scenario_validation(cio_parsed,scenario_check)
+    from openinvest.core.evaluation_protocol import retain_bound_forecast_target
+    retain_bound_forecast_target(cio_parsed, forecast_evaluation)
 
     from openinvest.core.committee.reasoning_quality import make_request,proposal_sources,apply_review
     from openinvest.services.reasoning_review import review_once
     from openinvest.utils.llm import get_llm_config_safe
-    analyst_sections={"MACRO":macro_view,"QUANT_R1":quant_history[0],"RISK_R1":risk_history[0]}
-    if len(quant_history)>1:analyst_sections['QUANT_R2']=quant_history[-1]
-    if len(risk_history)>1:analyst_sections['RISK_R2']=risk_history[-1]
+    analyst_sections = {"MACRO": macro_view}
+    for round_number, (quant, risk) in enumerate(zip(quant_history, risk_history, strict=True), start=1):
+        analyst_sections[f"QUANT_R{round_number}"] = quant
+        analyst_sections[f"RISK_R{round_number}"] = risk
     request=make_request(sources=proposal_sources({"market_data":market_data,"macro_data":source_macro_data,
         "event_brief":source_event_brief,"regime_brief":regime_brief,"portfolio_summary":portfolio_summary,
         "path_reference":reentry_reference,"valuation_brief":valuation_brief,"sentiment_brief":sentiment_brief,
         "single_invest_cap":single_invest_cap,"execution_constraint_facts":execution_constraint_facts,"analysis_as_of":report.analysis_as_of,
         "historical_qualification":historical_qualification,"position_facts":position_facts,"market_reference":market_reference,
+        "forecast_evaluation":forecast_evaluation, "named_gold_close":named_gold_close,
         "research_view":research_view,
         "context_id":(input_health or {}).get("context_id")},
         analyst_sections),

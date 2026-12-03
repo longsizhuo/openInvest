@@ -148,6 +148,43 @@ def test_gemini_prompt_omits_empty_sections():
 # - 单资产失败不阻断其他资产
 # - event_brief 三选一优先级（override > event_ids > multi_recall）严格执行
 
+def test_before_model_guard_runs_at_asset_start_with_macro_override(monkeypatch, tmp_path):
+    from openinvest.core import memory_store
+    from openinvest.core.runner import session
+
+    root = tmp_path / "memory"
+    root.mkdir()
+    _seed_minimal_memory(root)
+    monkeypatch.setattr(memory_store, "MEMORY_ROOT", root)
+    fake_prices = pd.DataFrame({"Close": [100, 101, 102, 103, 104]},
+                               index=pd.date_range("2024-05-10", periods=5))
+    model_calls = []
+    prepared = []
+
+    def history(*args):
+        prepared.append(True)
+        return fake_prices
+
+    def prohibit_model():
+        assert prepared
+        raise ValueError("synthetic source deadline elapsed after history loading")
+
+    monkeypatch.setattr(session, "get_history_data", history)
+    monkeypatch.setattr(session, "build_probability_table_from_ohlc", lambda _: {})
+    monkeypatch.setattr(session, "load_prior_insights", lambda *args: "")
+    monkeypatch.setattr(session, "load_valuation_brief", lambda *args: "")
+    monkeypatch.setattr(session, "run_committee", lambda *args, **kwargs: model_calls.append("committee"))
+    monkeypatch.setattr(session, "run_macro_view", lambda *args, **kwargs: model_calls.append("macro"))
+
+    with pytest.raises(ValueError, match="source deadline elapsed after history loading"):
+        session.run_committee_session(
+            ["TEST.AX"], event_brief_override="", macro_view_override="supplied macro",
+            portfolio_summary_override="synthetic", sentiment_brief_override="",
+            on_asset_error="raise", before_model=prohibit_model,
+        )
+    assert model_calls == []
+
+
 def test_run_committee_session_passes_all_shared_inputs_to_run_committee(
     monkeypatch, tmp_path,
 ):
@@ -275,6 +312,17 @@ def test_run_committee_for_symbol_empty_history_returns_format_hint(monkeypatch,
     monkeypatch.setattr(ms, "MEMORY_ROOT", memory_dir)
     monkeypatch.setattr("openinvest.core.runner.session.is_advisory_mode", lambda: True)  # 跳过 target_assets 校验
     monkeypatch.setattr("openinvest.core.runner.session.get_history_data", lambda *a, **kw: pd.DataFrame())
+
+    # This is a successful fund lookup followed by empty quote history.
+    # A transport failure does not classify a bare code as another instrument.
+    from requests import Response
+    from openinvest.utils import eastmoney_fund
+
+    profile = Response()
+    profile.status_code = 200
+    profile.encoding = "utf-8"
+    profile._content = "<th>基金简称</th><td>测试基金</td>".encode()
+    monkeypatch.setattr(eastmoney_fund.requests, "get", lambda *args, **kwargs: profile)
 
     from openinvest.core.runner.session import run_committee_for_symbol
     result = run_committee_for_symbol("110011", max_debate_rounds=1)

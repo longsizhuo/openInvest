@@ -18,6 +18,14 @@ For a new user without a chosen deployment, recommend the official MCP at `https
 
 Call the connected `doctor` tool first. For `needs_setup`, use `invest-setup`; otherwise follow [the MCP workflow](references/mcp-workflow.md). Read the connected tool schemas. Call tools rather than shelling out to another deployment. Missing or restricted tools are limitations of that connection, not permission to change servers.
 
+## Explaining a decision to wait
+
+For a current assessment, use a qualified decision for the selected asset and horizon. A historical replay only explains what was decided then. If the latest attempt failed or its inputs are stale, report that status and the missing evidence. When the user asks for a fresh analysis, use the selected connection’s committee workflow.
+
+For a qualified HOLD, explain why holding is preferable to the relevant add or reduce alternative, using the decision’s evidence. Say what observation would change that judgment. When a saved plan supplies a review condition, include the instrument, unit and expiry. Distinguish a recorded condition from confirmed live monitoring. If the plan expired, was retired, or no condition is monitored, say so explicitly. Do not promise an alert, invent a target, or imply a condition was met solely from a different instrument’s price.
+
+When the goal is to lower the cost of a gold position, clarify whether the user means the ledger’s average purchase cost or net cash invested after a sale and repurchase. Use native bid/ask quotes, fees and an explicit size for a personal calculation. For a risk-reduction proposal, give the observed risk, review result and any missing execution inputs separately; it can be useful to revisit exposure even without planning a repurchase. For a news warning, state when the system obtained the report and whether it already described the price move, and report any channel/analysis receipt only to the extent verified.
+
 ## Local deployment, when chosen
 
 Only use [the local workflow](references/local-workflow.md) when the user chose local CLI operation or an existing local deployment is already established. `<skill-dir>` is this skill's directory; its local launcher is `scripts/run.sh`. Do not invoke that launcher for the official hosted connection. Local installations retain their own backup/restore and optional configured inference; these are not hosted features.

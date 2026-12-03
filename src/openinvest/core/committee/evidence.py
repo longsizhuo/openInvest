@@ -5,6 +5,34 @@ from datetime import datetime
 import json
 
 
+QUANT_RISK_HANDOFF = (
+    "Quant R2 and later receive their own earlier analysis and only the following fields from each Risk report. "
+    "Copy a single MARKET_RISK value of ordinary, elevated, or unknown. For MARKET_SUPPORT_QUOTE and "
+    "MARKET_COUNTER_QUOTE, forward each only when its entire value matches a line of the original market_data "
+    "after trimming whitespace. Use unknown for missing, conflicting, or unmatched fields. Keep Risk's full "
+    "text and account data with Risk and CIO. Quant can still assess the original public observations."
+)
+
+
+def risk_market_handoff(risk_report, market_data):
+    """Restrict cross-examination to a market risk opinion and its already-public source lines."""
+    public = {line.strip() for line in market_data.splitlines() if line.strip()}
+    fields = {"MARKET_RISK": set(), "MARKET_SUPPORT_QUOTE": set(), "MARKET_COUNTER_QUOTE": set()}
+    for line in risk_report.splitlines():
+        key, separator, value = line.partition(":")
+        key = key.strip().upper()
+        if separator and key in fields:
+            fields[key].add(value.strip())
+    output = []
+    for key, candidates in fields.items():
+        allowed = {"ordinary", "elevated", "unknown"} if key == "MARKET_RISK" else public
+        value = next(iter(candidates)) if len(candidates) == 1 and candidates <= allowed else "unknown"
+        output.append(f"{key}: {value}")
+    return "\n".join(output)
+
+
+
+
 def research_for_symbol(view: dict | None, symbol: str) -> dict | None:
     """Seal precisely the signed metadata and qualified parameters for this asset."""
     if view is None:

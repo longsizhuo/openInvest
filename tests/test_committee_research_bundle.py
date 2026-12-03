@@ -59,10 +59,19 @@ def test_whole_bundle_once_then_identical_role_inputs_and_bound_account(account,
         return _make_hold_cio_agent_factory(received[kw["asset"]])(prompt, **kw)
 
     monkeypatch.setattr(debate, "_create_agent", agent)
-    monkeypatch.setattr(debate, "_persist", lambda *a, **kw: None)
     results = direct(["AAA", "BBB"], ref)
+    lookup = (ref, CLOCK, "advice", account.data_root)
+    # The session resolves the shared bundle once; each persisted decision
+    # revalidates its own authority immediately before publication.
+    assert calls == [lookup] * (1 + len(results))
+    for symbol, result in results.items():
+        health = result["input_health"]
+        path = account.root / ".evidence" / "decisions" / (health["decision_id"] + ".json")
+        sealed = json.loads(path.read_text())["payload"]
+        assert (sealed["symbol"], sealed["context_id"]) == (symbol, health["context_id"])
+    calls.clear()
     brief = coordinator.prepare_committee_brief("AAA", research_bundle_ref=ref)
-    assert calls == [(ref, CLOCK, "advice", account.data_root)] * 2
+    assert calls == [lookup]
 
     displayed = brief["research_view"]
     assert displayed == results["AAA"]["research_view"]

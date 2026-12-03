@@ -24,12 +24,20 @@ from openinvest.utils.exchange_fee import (
     analyze_multi_timeframe, get_history_data, get_macro_data,
 )
 from openinvest.utils.market_metrics import METRICS_PERIOD, compute_metrics
+from openinvest.utils.market_transport import MARKET_TRANSPORT_ERRORS
 
 log = logging.getLogger(__name__)
 
 from openinvest.core.runner.event_brief import _get_event_store, _resolve_event_brief, format_event_brief, resolve_event_brief_multi
-from openinvest.core.runner.loaders import _build_default_portfolio_summary, append_event_stance_line, load_committee_research, load_market_reference, load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief
+from openinvest.core.runner.loaders import (
+    _build_default_portfolio_summary, add_bank_entry_brief, add_bank_plan_trigger_evidence, add_gold_reference_history,
+    add_jd_gold_market_quote, add_named_gold_close, add_private_bank_cost_review, append_event_stance_line,
+    load_committee_history, load_committee_research, load_named_gold_close,
+    load_market_reference, load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief,
+)
 from openinvest.core.runner.intervention import _extract_regime_label, _save_path_snapshot, gold_defense_dca_plan, record_intervention
+from openinvest.services.analysis_targets import committee_target
+from openinvest.services.symbol_map import resolve_cn_code
 
 PORTFOLIO_SUMMARY_STUB_MARKER = "portfolio_summary 完整版构建失败"  # loaders._build_default_portfolio_summary 兜底文案
 
@@ -39,20 +47,17 @@ def build_input_health_facts(
     prior_insights: str, reentry_reference: str, prob_hint: Any,
     portfolio_summary: str,
 ) -> Dict[str, Any]:
-    """资产级输入健康位（纯函数）：行情最后一根 / 本次刷新是否失败 / 哪些输入为空。
+    """资产级输入健康位（纯函数）：行情是否存在、最后一根、刷新状态和空输入。
 
     只记事实：`empty_inputs` 列出为空的输入名，不下"降级"判断（估值对黄金本就为空）。
     """
-    facts: Dict[str, Any] = {}
-    try:
-        facts["price_last_bar"] = str(df.index[-1].date())
-    except Exception:  # noqa: BLE001  index 不是时间戳 / 空 df → 不记
-        facts["price_last_bar"] = None
-    try:
-        facts["price_fetch_failed"] = bool(getattr(df, "attrs", {}).get("yf_fetch_failed", False))
-        facts["market_source_observation"] = getattr(df, "attrs", {}).get("source_observation")
-    except Exception:  # noqa: BLE001
-        facts["price_fetch_failed"] = None
+    facts: Dict[str, Any] = {"has_df": df is not None and not df.empty}
+    last_bar = df.index[-1] if facts["has_df"] else None
+    date = getattr(last_bar, "date", None)
+    facts["price_last_bar"] = str(date()) if callable(date) else None
+    attrs = getattr(df, "attrs", {})
+    facts["price_fetch_failed"] = bool(attrs.get("yf_fetch_failed", False))
+    facts["market_source_observation"] = attrs.get("source_observation")
     empty = [name for name, val in (
         ("event_brief", event_brief), ("sentiment_brief", sentiment_brief),
         ("valuation_brief", valuation_brief), ("prior_insights", prior_insights),
@@ -66,10 +71,10 @@ def build_input_health_facts(
     return facts
 
 
-def no_data_error(symbol: str) -> str:
+def no_data_error(symbol: str, *, requested_symbol: Optional[str] = None) -> str:
     """「无 X 行情数据」；X 是没带后缀/前缀的六位代码时顺带教调用方怎么写全——
     群聊里 agent 传裸 110011 拿到这句就放弃了，带上格式它能自己改对重试。"""
-    return f"无 {symbol} 行情数据" + symbol_format_hint(symbol)
+    return f"无 {symbol} 行情数据" + symbol_format_hint(requested_symbol or symbol)
 
 
 def run_committee_for_symbol(
@@ -85,6 +90,8 @@ def run_committee_for_symbol(
     valuation_brief_override: Optional[str] = None,
     probability_table: Optional[Dict[tuple, RegimeProbability]] = None,
     shared_input_health: Optional[Dict[str, Any]] = None,
+    before_model: Optional[Callable[[], None]] = None,
+    forecast_request: Optional[Dict[str, Any]] = None,
     _resolved_research: dict | None = None,
 ) -> Dict[str, Any]:
     """端到端跑单资产 committee
@@ -92,6 +99,8 @@ def run_committee_for_symbol(
     准备数据 → macro view（如果没传共享版） → multi-round Quant/Risk 辩论 → CIO → 持久化
 
     Args:
+        before_model: 可选的绑定请求校验。准备之后、模型调用开始前执行，异常会阻止调用。
+        forecast_request: 可选的已登记前瞻预测及独立锚点，仅供本地研究入口。
         shared_macro_view: 多资产场景下传共享 macro，避免每个资产都跑一次浪费 token
         event_brief: 事件层 RAG 召回的盘中事件上下文（结构化文本）。None / "" 都
             等价于"不召回 / 不注入"。caller 显式传则 override 内部默认召回。
@@ -121,31 +130,49 @@ def run_committee_for_symbol(
     emit("preparing", symbol=symbol)
 
     # 1. 拉 strategy 找 target（顾问模式跳过持仓校验）
+    requested_symbol = symbol
     _advisory = is_advisory_mode()
     from openinvest.core.decision_evidence import preparation_state
     from openinvest.core.memory_store import MemoryStore
     prepared_state = None if _advisory else preparation_state(MemoryStore().root)
     pm = PortfolioManager()
     if _advisory:
+        symbol = resolve_cn_code(symbol)  # 群聊/顾问里常是裸 6 位代码（110011 → FUND:110011）
         target = {"symbol": symbol, "display_name": symbol, "channel": ""}
     else:
-        target = next(
-            (a for a in pm.strategy.get("target_assets", []) if a.get("symbol") == symbol),
-            None,
-        )
+        target, symbol = committee_target(pm, symbol)
         if target is None:
             msg = f"asset {symbol} not in strategy.target_assets" + symbol_format_hint(symbol)
             emit("error", reason=msg)
             return {"error": msg}
 
+    forecast_evaluation = None
+    if forecast_request is not None:
+        from openinvest.core.decision_evidence import code_version, utc_now
+        from openinvest.core.evaluation_protocol import prepare_forecast_evaluation
+        from openinvest.utils.llm import get_llm_config_safe
+
+        if _advisory:
+            raise ValueError("forecast evaluation requires a sealed local decision")
+        forecast_evaluation = prepare_forecast_evaluation(
+            pm.store.data_root, symbol, get_llm_config_safe()[2] or "unknown", code_version(),
+            forecast_request, utc_now(),
+        )
+
     # 2. 行情 + 指标 + regime
     try:
-        df = get_history_data(symbol, METRICS_PERIOD)
-    except Exception as e:  # noqa: BLE001
-        emit("error", reason=f"行情拉取失败: {e}")
-        return {"error": f"行情拉取失败: {e}"}
+        df = load_committee_history(symbol, METRICS_PERIOD, pm.store, fetch=get_history_data)
+    except MARKET_TRANSPORT_ERRORS as error:
+        failure = type(error).__name__
+        log.warning("market history unavailable", extra={"symbol": symbol, "error_type": failure})
+        reason = f"行情拉取失败: {failure}"
+        emit("error", reason=reason)
+        return {"error": reason, "status": "market_data_unavailable"}
     if df is None or df.empty:
-        msg = no_data_error(symbol)
+        if df is not None and df.attrs.get("native_bank_tape_unavailable"):
+            msg = "native_bank_tape_unavailable: approved same-bank bid/ask observations are required"
+        else:
+            msg = no_data_error(symbol, requested_symbol=requested_symbol)
         emit("error", reason=msg)
         return {"error": msg}
 
@@ -153,6 +180,7 @@ def run_committee_for_symbol(
     market_data = analyze_multi_timeframe(
         df, f"{target.get('display_name', symbol)} ({symbol})",
     )
+    market_data = add_bank_entry_brief(market_data, df)
     # P1-2: 传 symbol 让 regime 用 per-asset 阈值（黄金/纳指/加密各异）
     # 2026-05-31: STRATEGY_HINT 不再给人写方向预设，改成中性引用该 regime 的 OHLC
     # 概率口径（中位 forward return / 跌破现价概率 / n）。先算好概率口径传进去，
@@ -202,6 +230,8 @@ def run_committee_for_symbol(
         input_health["macro_input_health"] = macro_input_health(macro_data)
         input_health["macro_input_snapshot"] = str(macro_data)
         input_health["macro_data_empty"] = input_health["macro_input_health"]["valid"] is False
+        if before_model is not None:
+            before_model()
         macro_view = run_macro_view(str(macro_data), event_brief=effective_event_brief,analysis_as_of=datetime.now(timezone.utc).isoformat())
         emit("macro_done", macro_preview=macro_view[:240])
 
@@ -322,32 +352,59 @@ def run_committee_for_symbol(
     market_reference = load_market_reference(symbol, df, current_price)
     research = research_for_symbol(_resolved_research, symbol)
     position_facts = None
+    named_gold_close = None
     if not _advisory:
         from openinvest.services.ledger_evidence import account_source_status
         input_health.update(ledger_evidence=account_source_status(pm),target_symbol=symbol)
         position_facts = load_position_facts(symbol, pm, input_health['ledger_evidence'], df, current_price)
         from openinvest.services.review_plans import plan_brief, observe_prepared_market
-        observe_prepared_market(pm.store, symbol, df)
+        named_gold_close = load_named_gold_close(target, position_facts)
+        if named_gold_close is None:
+            observe_prepared_market(pm.store, symbol, df)
+        else:
+            observe_prepared_market(pm.store, symbol, df, named_gold_close=named_gold_close)
+            market_data = add_named_gold_close(market_data, named_gold_close)
         existing_plans=plan_brief(pm.store, symbol)
+        plan_bindings = getattr(existing_plans, 'plan_bindings', [])
+        market_data = add_bank_plan_trigger_evidence(market_data, existing_plans)
+        market_data = add_gold_reference_history(market_data, symbol, df, pm.store, fetch=get_history_data)
+        market_data, jd_gold_quote = add_jd_gold_market_quote(market_data, target, position_facts, pm.store)
         portfolio_summary += existing_plans
         from openinvest.core.decision_evidence import prepare_context, market_snapshot, utc_now
         from openinvest.services.agent_queue import bind_context_requests
         from openinvest.utils.llm import get_llm_config_safe
+        trigger_requests = bind_context_requests(
+            pm.store.root, symbol, effective_event_brief, utc_now().isoformat(), source_plan_bindings=plan_bindings,
+        )
+        portfolio_summary = add_private_bank_cost_review(portfolio_summary, trigger_requests)
+        if df.attrs.get("native_bank_quote") is not None:
+            input_health["native_bank_quote"] = df.attrs["native_bank_quote"]
         context = prepare_context(pm.store.root, symbol, {
             "asset": target, "market_data": market_data, "macro_view": macro_view,
+            **({"jd_gold_market_quote": jd_gold_quote} if jd_gold_quote is not None else {}),
+            **({"named_gold_close": named_gold_close} if named_gold_close is not None else {}),
             "portfolio_summary": portfolio_summary, "prior_insights": prior_insights,
             "regime_brief": regime_brief, "reentry_reference": reentry_reference,
             "current_price": current_price, "sentiment_brief": effective_sentiment_brief,
             "valuation_brief": effective_valuation_brief, "event_brief": effective_event_brief,
             "input_health": input_health, "defense_dca": defense_dca,
             "ohlcv_snapshot": market_snapshot(df),
+            "native_bank_tape_id": df.attrs.get("native_bank_tape_id"),
+            "native_bank_tape_valid_until": df.attrs.get("native_bank_tape_valid_until"),
+            **({"native_bank_holiday_candidate_id": df.attrs["native_bank_holiday_candidate_id"]}
+               if "native_bank_holiday_candidate_id" in df.attrs else {}),
+            "native_bank_quote": df.attrs.get("native_bank_quote"),
+            "native_bank_intraday_quotes": df.attrs.get("native_bank_intraday_quotes"),
             "historical_qualification":historical_qualification,"historical_reference_audit":historical_audit,
             "source_plan_refs":getattr(existing_plans,'plan_refs',[]),
+            "source_plan_bindings": plan_bindings,
+            "prior_decision_ref":getattr(existing_plans,'prior_decision_ref',None),
             "ledger_evidence":input_health['ledger_evidence'],
             "position_facts":position_facts,
             "market_reference":market_reference,
             "research_view": research,
-            "trigger_requests":bind_context_requests(pm.store.root,symbol,effective_event_brief,utc_now().isoformat()),
+            **({"forecast_evaluation": forecast_evaluation} if forecast_evaluation else {}),
+            "trigger_requests": trigger_requests,
         }, model=get_llm_config_safe()[2] or "unknown", expected_state=prepared_state)
         if research is not None:
             input_health["research_view"] = research
@@ -362,6 +419,8 @@ def run_committee_for_symbol(
     # 里，落盘会把陌生标的混进用户自己的委员会历史，污染他后续查 history/decisions。
     from openinvest.utils.base_currency import resolve_single_invest_cap
     cap_facts=None if _advisory else resolve_single_invest_cap(target,pm.strategy)
+    if before_model is not None:
+        before_model()
     result = run_committee(
         target,
         market_data=market_data,
@@ -389,8 +448,11 @@ def run_committee_for_symbol(
         source_macro_data=input_health.get("macro_input_snapshot", ""),
         source_event_brief=effective_event_brief,
         verification_memory_root=None if _advisory else pm.store.root,
+        **({"forecast_evaluation": forecast_evaluation} if forecast_evaluation else {}),
+        **({"named_gold_close": named_gold_close} if named_gold_close is not None else {}),
     )
-    result["input_health"] = input_health
+    # The committee adds worker and validation outcomes to the original input snapshot.
+    result.setdefault("input_health", input_health)
     if research is not None:
         result["research_view"] = research
 
@@ -476,6 +538,7 @@ def run_committee_session(
     sentiment_brief_override: Optional[str] = None,
     max_workers: int = 4,
     on_asset_error: str = "continue",
+    before_model: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     """跑一次"committee session"——跨资产 macro 共享 + event RAG + 并行 dispatch.
 
@@ -483,6 +546,7 @@ def run_committee_session(
         symbols: 要跑的 symbol 列表。None → 读 strategy.target_assets 全部
         max_debate_rounds: Quant/Risk 辩论总轮数上限（含 Round 1），默认 4 = Round 1 + 最多 3 轮 cross-challenge（三路径对齐）
         progress_callback: phase 事件推送（Web SSE 用；Skill/Cron 传 None）
+        before_model: 可选的绑定请求校验。共享 Macro 和逐资产分析都在准备后重新校验。
         event_brief_override: 优先级最高的 event_brief 注入。含空串等价"我不要事件"
         event_ids: Web event-trigger 路径用。session 内部翻译成 brief。与 override
             互斥（override 优先）
@@ -543,6 +607,8 @@ def run_committee_session(
 
     # ---- Step 2: shared event_brief（三选一，严格优先级）----
     event_brief_source: str
+    scoped_event_briefs = {}
+    scoped_event_errors = {}
     if event_brief_override is not None:
         event_brief = event_brief_override
         event_brief_source = "override"
@@ -554,18 +620,26 @@ def run_committee_session(
             if _advisory:raise EvidenceIntegrityError("DATA_UNTRUSTED: advisory event_ids cannot read owner events")
             store = _get_event_store()
             if store is None:raise EvidenceIntegrityError("DATA_UNTRUSTED: requested event store unavailable")
-            if store is not None:
-                fetched: List[Dict[str, Any]] = []
-                for eid in event_ids:
-                    snapshot=getattr(store,"get_event_with_sources",None)
-                    ev = snapshot(eid) if callable(snapshot) else store.get_event(eid)
-                    if not ev:
-                        raise EvidenceIntegrityError("DATA_UNTRUSTED: requested event no longer qualified or unavailable")
-                    ev = dict(ev)
-                    if "sources" not in ev:ev["sources"] = store.get_sources(ev["event_id"])
-                    fetched.append(ev)
-                from openinvest.core.runner.event_brief import _with_source_quality
-                event_brief = _with_source_quality(format_event_brief(fetched),store=store)
+            from openinvest.core.runner.event_brief import _pending_trigger_events, _read_trigger_event, _with_source_quality
+
+            fetched: List[Dict[str, Any]] = []
+            explicit_ids = set()
+            for eid in dict.fromkeys(event_ids):
+                event = _read_trigger_event(store, eid)
+                if event is None:
+                    raise EvidenceIntegrityError("DATA_UNTRUSTED: requested event no longer qualified or unavailable")
+                fetched.append(event)
+                explicit_ids.add(eid)
+            event_brief = _with_source_quality(format_event_brief(fetched), store=store)
+            for sym in symbols:
+                try:
+                    pending = _pending_trigger_events(sym, store, already_read=explicit_ids, strict=True)
+                    if pending:
+                        scoped_event_briefs[sym] = _with_source_quality(format_event_brief(fetched + pending), store=store)
+                except EvidenceIntegrityError as exc:
+                    scoped_event_errors[sym] = exc
+            if len(symbols) == 1:
+                event_brief = scoped_event_briefs.get(symbols[0], event_brief)
         except Exception as e:  # noqa: BLE001
             from openinvest.core.evidence_eligibility import EvidenceIntegrityError
             if isinstance(e, EvidenceIntegrityError):
@@ -601,6 +675,8 @@ def run_committee_session(
         shared_health["macro_input_health"] = macro_input_health(macro_data)
         shared_health["macro_input_snapshot"] = str(macro_data)
         shared_health["macro_data_empty"] = shared_health["macro_input_health"]["valid"] is False
+        if before_model is not None:
+            before_model()
         macro_view = run_macro_view(str(macro_data), event_brief=event_brief,analysis_as_of=datetime.now(timezone.utc).isoformat())
         emit("macro_done", macro_preview=macro_view[:240], shared=True)
 
@@ -632,18 +708,29 @@ def run_committee_session(
     # 在 anyio TestClient 下会出现 future 不 resolve 的诡异问题）
     asset_committees: Dict[str, Dict[str, Any]] = {}
     errors: Dict[str, str] = {}
+    model_options = {"before_model": before_model} if before_model is not None else {}
 
     def _run_one(sym: str) -> Dict[str, Any]:
+        if sym in scoped_event_errors:
+            raise scoped_event_errors[sym]
+        asset_events = scoped_event_briefs.get(sym, event_brief)
+        asset_macro = macro_view
+        if macro_view_override is None and asset_events != event_brief:
+            if before_model is not None:
+                before_model()
+            asset_macro = run_macro_view(shared_health["macro_input_snapshot"], event_brief=asset_events,
+                                         analysis_as_of=datetime.now(timezone.utc).isoformat())
         return run_committee_for_symbol(
             sym,
             max_debate_rounds=max_debate_rounds,
             progress_callback=progress_callback,
-            shared_macro_view=macro_view,
-            event_brief=event_brief,
+            shared_macro_view=asset_macro,
+            event_brief=asset_events,
             portfolio_summary_override=portfolio_summary_override,
             sentiment_brief=sentiment_brief,  # 市场级共享，避免每资产各拉 VIX/CNN
             probability_table=prob_table,
             shared_input_health=shared_health,
+            **model_options,
             _resolved_research=research,
             # prior_insights_override 不传 → service 内 load_prior_insights(sym)
             # 每个资产 insights 不同，session 不预加载

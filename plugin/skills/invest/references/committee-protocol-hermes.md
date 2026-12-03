@@ -12,7 +12,7 @@ delegate_task(tasks=[
 ])
 ```
 
-The rebuttal batch includes both R1 reports and the same original role inputs. CIO receives `prompts.cio`, `cio_source_context`, original portfolio/source data and complete reports. The return fields and statuses come from the prepared backend contract; this file supplies no additional market gates, confidence adjustments or cash thresholds.
+For Quant's rebuttal, apply the prepared market-only handoff to Risk's report. Risk retains both earlier reports and its original account inputs. CIO receives `prompts.cio`, `cio_source_context`, original portfolio/source data and complete reports.
 
 For `verification_required`, use another isolated `delegate_task` with the server-returned review prompts. Submit the returned JSON in `reasoning_review_json` alongside the unchanged six-section transcript/context. Do not treat the draft as an ordinary HOLD or regenerate the committee to force a different investment verdict.
 

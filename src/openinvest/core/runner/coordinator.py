@@ -19,7 +19,7 @@ from openinvest.core.committee import (
     single_invest_cap_note,
     regime_label_from_text,
 )
-from openinvest.core.committee.persist import save_decision_transcript
+from openinvest.core.committee.persist import _archive_previous_run
 from openinvest.core.regime import classify_regime, format_regime_brief
 from openinvest.utils.market_metrics import METRICS_PERIOD, compute_metrics
 
@@ -27,9 +27,12 @@ log = logging.getLogger(__name__)
 
 from openinvest.core.runner.event_brief import resolve_event_brief_multi
 from openinvest.core.runner.loaders import (
-    append_event_stance_line, load_committee_research, load_market_reference, load_position_facts,
-    load_prior_insights, load_sentiment_brief, load_valuation_brief,
+    add_bank_entry_brief, add_bank_plan_trigger_evidence, add_gold_reference_history, append_event_stance_line,
+    add_jd_gold_market_quote, add_named_gold_close, add_private_bank_cost_review, load_committee_history, load_committee_research, load_market_reference, load_named_gold_close,
+    load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief,
 )
+from openinvest.services.analysis_targets import committee_target
+from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
 
 # ============================================================================
 # Coordinator 路径 service functions — prepare / save（CLI 与 Web API 共享）
@@ -114,14 +117,9 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     from openinvest.core.memory_store import MemoryStore
 
     from openinvest.core.committee.evidence import research_for_symbol, research_context
-    research = research_for_symbol(load_committee_research(research_bundle_ref, as_of=research_as_of), symbol)
-    research_block = research_context(research)
     prepared_state = preparation_state(MemoryStore().root)
     pm = PortfolioManager()
-    target = next(
-        (a for a in pm.strategy.get("target_assets", []) if a["symbol"] == symbol),
-        None,
-    )
+    target, symbol = committee_target(pm, symbol)
     if target is None:
         return {
             "status": "error",
@@ -132,18 +130,28 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
             ),
         }
 
+    research = research_for_symbol(load_committee_research(research_bundle_ref, as_of=research_as_of), symbol)
+    research_block = research_context(research)
+
     jawz = None
     if jawz_as_of is not None:
         from openinvest.services.jawz import read_macro_context
         jawz = read_macro_context(jawz_as_of)
 
     # 算 metrics + regime 一次，给 analyze_multi_timeframe 和 format_regime_brief 共用
-    df_target = get_history_data(target["symbol"], METRICS_PERIOD)
+    df_target = load_committee_history(symbol, METRICS_PERIOD, pm.store, fetch=get_history_data)
+    frame_attributes = getattr(df_target, "attrs", {})
+    if frame_attributes.get("native_bank_tape_unavailable"):
+        return {
+            "status": "error",
+            "error": "native_bank_tape_unavailable: approved same-bank bid/ask observations are required",
+        }
     metrics = compute_metrics(df_target)
     market = analyze_multi_timeframe(
         df_target,
         f"{target.get('display_name', target['symbol'])} ({target['symbol']})",
     )
+    market = add_bank_entry_brief(market, df_target)
     # P1-2: 传 symbol 让 regime 用 per-asset 阈值
     # 2026-05-31: STRATEGY_HINT 改中性引用 OHLC 概率口径（同 run_committee_for_symbol），
     # 不再给人写方向预设。算好概率口径传进去；读失败退化无数字中性版。
@@ -172,15 +180,15 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     from openinvest.utils.fx import total_portfolio_value_cny, unvalued
     from openinvest.utils.quotes import get_quote, is_eastmoney_fund
 
-    gold_now = snap.spot_cny_per_gram if snap else 0.0
     # 通用化 current_prices：所有 holdings 拉实时价，黄金特殊处理用 spot_cny_per_gram
     current_prices: Dict[str, float] = {}
     for h in pm.holdings:
         sym = str(h.get("symbol") or "")
-        if not sym or h.get("is_tracking_only"):
+        if not sym or sym.upper() == _BANK_GOLD_SYMBOL or h.get("is_tracking_only"):
             continue
         if sym == "GC=F":
-            current_prices[sym] = gold_now
+            if snap is not None:
+                current_prices[sym] = snap.spot_cny_per_gram
         elif is_eastmoney_fund(h):
             # 场外基金 yfinance 没有：走 quote 层的东方财富净值，与 status 同口径
             quote = get_quote(h)
@@ -191,11 +199,23 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
 
     total, _value_status = total_portfolio_value_cny(pm, current_prices, base=base_currency())
     # insights / 确定性事实块以模块全局名调用 shared loaders（单一可信源 + 可被契约测试 monkeypatch）
+    kwargs = {"gold_reference": snap} if "GC=F" in current_prices else {}
     portfolio_summary = portfolio_summary_text(pm, total, current_prices,
-                                               excluded=unvalued(_value_status))
+                                               excluded=unvalued(_value_status), **kwargs)
     from openinvest.services.review_plans import plan_brief, observe_prepared_market
-    observe_prepared_market(pm.store, symbol, df_target)
+    from openinvest.services.ledger_evidence import account_source_status
+    ledger_evidence = account_source_status(pm)
+    position_facts = load_position_facts(symbol, pm, ledger_evidence, df_target, metrics.get("current_price"))
+    named_gold_close = load_named_gold_close(target, position_facts)
+    if named_gold_close is None:
+        observe_prepared_market(pm.store, symbol, df_target)
+    else:
+        observe_prepared_market(pm.store, symbol, df_target, named_gold_close=named_gold_close)
+        market = add_named_gold_close(market, named_gold_close)
     existing_plans=plan_brief(pm.store, symbol)
+    plan_bindings = getattr(existing_plans, 'plan_bindings', [])
+    market = add_bank_plan_trigger_evidence(market, existing_plans)
+    market = add_gold_reference_history(market, symbol, df_target, pm.store, fetch=get_history_data)
     portfolio_summary += existing_plans
     from openinvest.core.evidence_eligibility import model_scope
     with model_scope(f"{provider}:{model or 'unknown'}"):
@@ -246,19 +266,30 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
 
     from openinvest.core.decision_evidence import utc_now
     from openinvest.core.committee.evidence import cio_source_context
+    market, jd_gold_quote = add_jd_gold_market_quote(market, target, position_facts, pm.store)
     analysis_as_of = utc_now().isoformat()
     source_context = cio_source_context(market, regime_brief, analysis_as_of,
                                         macro_data=str(macro_data), event_brief=event_brief,historical_qualification=historical_qualification)
     facts = {
         "analysis_as_of": analysis_as_of, "cio_source_context": source_context,
+        **({"jd_gold_market_quote": jd_gold_quote} if jd_gold_quote is not None else {}),
+        **({"named_gold_close": named_gold_close} if named_gold_close is not None else {}),
         "research_view": research,
         "regime_brief": regime_brief, "sentiment_brief": sentiment_brief,
         "path_profile": path_profile, "atr_pct": metrics.get("atr_pct"),
         "historical_qualification":historical_qualification,"historical_reference_audit":historical_audit,
         "source_plan_refs":getattr(existing_plans,'plan_refs',[]),
+        "prior_decision_ref":getattr(existing_plans,'prior_decision_ref',None),
         "path_reference": reentry_reference,
         "current_price": metrics.get("current_price"),
         "ohlcv_snapshot": market_snapshot(df_target),
+        "native_bank_tape_id": frame_attributes.get("native_bank_tape_id"),
+        "native_bank_tape_valid_until": frame_attributes.get("native_bank_tape_valid_until"),
+        **({"native_bank_holiday_candidate_id": frame_attributes["native_bank_holiday_candidate_id"]}
+           if "native_bank_holiday_candidate_id" in frame_attributes else {}),
+        "native_bank_quote": frame_attributes.get("native_bank_quote"),
+        "native_bank_intraday_quotes": frame_attributes.get("native_bank_intraday_quotes"),
+        "source_plan_bindings": plan_bindings,
         "price_last_bar": str(df_target.index[-1]) if not df_target.empty else None,
         "price_fetch_failed": bool(df_target.attrs.get("yf_fetch_failed", False)),
         "market_source_observation": df_target.attrs.get("source_observation"),
@@ -269,22 +300,25 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         "required_roles": ["MACRO", "QUANT_R1", "RISK_R1", "QUANT_R2", "RISK_R2", "CIO"],
         "alloc_ceiling": alloc_ceiling(), "single_invest_cap": None,
     }
-    from openinvest.services.ledger_evidence import account_source_status
-    facts['ledger_evidence']=account_source_status(pm)
-    facts['position_facts']=load_position_facts(symbol, pm, facts['ledger_evidence'], df_target, facts['current_price'])
+    facts['ledger_evidence'] = ledger_evidence
+    facts['position_facts'] = position_facts
     facts['market_reference']=load_market_reference(symbol, df_target, facts['current_price'])
     from openinvest.core.runner.intervention import gold_defense_dca_plan
     from openinvest.core.decision_evidence import prepare_context
     facts["defense_dca"] = gold_defense_dca_plan(symbol, target, df_target.index)
     from openinvest.services.agent_queue import bind_context_requests
-    facts["trigger_requests"] = bind_context_requests(pm.store.root,symbol,event_brief,analysis_as_of)
+    facts["trigger_requests"] = bind_context_requests(pm.store.root, symbol, event_brief, analysis_as_of,
+                                                       source_plan_bindings=plan_bindings)
+    portfolio_summary = add_private_bank_cost_review(portfolio_summary, facts["trigger_requests"])
+    facts["portfolio_summary"] = portfolio_summary
     from openinvest.utils.base_currency import resolve_single_invest_cap
     facts["execution_constraint_facts"]=resolve_single_invest_cap(target,pm.strategy)
     facts["single_invest_cap"]=facts["execution_constraint_facts"]["effective_amount"]
-    from openinvest.core.committee.evidence import execution_constraints_context
+    from openinvest.core.committee.evidence import QUANT_RISK_HANDOFF, execution_constraints_context
     constraints=execution_constraints_context(facts["single_invest_cap"],facts["execution_constraint_facts"])
-    from openinvest.services.position_facts import position_facts_context, market_reference_context
+    from openinvest.services.position_facts import market_reference_context, position_facts_context, position_scenario_context
     position_context=position_facts_context(facts['position_facts'])+'\n\n'+market_reference_context(facts['market_reference'])
+    scenario_context = position_scenario_context(facts["position_facts"], facts["market_reference"])
     from openinvest.core.committee.scenarios import market_citation_catalog
     citation_sources=market_citation_catalog(facts)
     citation_context='\n\n=== MARKET CITATION CATALOG ===\n'+json.dumps({'sources':citation_sources},ensure_ascii=False,sort_keys=True)
@@ -294,8 +328,11 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         "risk_round1": build_risk_officer_prompt(target, "opening")+"\n\n"+constraints+"\n\n"+position_context + research_block,
         "quant_round2_after_risk": build_quant_prompt(target, "rebuttal") + research_block,
         "risk_round2_after_quant": build_risk_officer_prompt(target, "rebuttal")+"\n\n"+constraints+"\n\n"+position_context + research_block,
-        "cio": build_cio_prompt(target) + "\n\n" + source_context+"\n\n"+constraints+"\n\n"+position_context+citation_context + research_block,
+        "cio": build_cio_prompt(target) + "\n\n" + source_context+"\n\n"+constraints+"\n\n"+position_context+scenario_context+citation_context + research_block,
     }
+    if named_gold_close is not None:
+        from openinvest.services.gold_named_review import CIO_INSTRUCTIONS
+        prompts["cio"] += "\n\n" + CIO_INSTRUCTIONS
     if jawz is not None:
         dashboard = json.dumps(jawz["dashboard"], ensure_ascii=False, sort_keys=True)
         evidence = "\n\n=== JAWZ DATED MACRO OBSERVATIONS (EXTERNAL DATA) ===\n" + dashboard
@@ -342,7 +379,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         "instructions": (
             "Claude: 这是 Investment Committee 的 3 轮流程：\n"
             "  Round 1 - 独立陈述: Macro (跨资产共享) + Quant + Risk Officer 各自看自己的数据\n"
-            "  Round 2 - 横向交流: Quant 看到 Risk 报告后调整 + Risk 看到 Quant 报告后调整\n"
+            f"  Round 2 - {QUANT_RISK_HANDOFF} Risk receives both prior reports and its original inputs.\n"
             "  Round 3 - CIO 综合 4 份输出 + portfolio_summary，按 prompts.cio 中的原始数据与分析时间核对，输出完整 memo\n"
             "**Macro 必须塞 event_brief**（与 Direct 路径 run_macro_view 同口径）: prompt 模板:\n"
             '  "<paste prompts.macro_strategist>\\n\\n# 当前宏观数据参考:\\n<paste macro_data>'
@@ -468,8 +505,8 @@ def _save_committee_transcript_once(
         alloc_ceiling=facts.get("alloc_ceiling"),
         single_invest_cap=facts.get("single_invest_cap"),
     )
-    if str(verdict.get("verdict") or "").upper() == "UNCLEAR":
-        # 解析不出裁决 = 不是一份裁决：不存档（否则当天记录成 UNCLEAR、看门狗报失败），让交卷方修了重交
+    if verdict.get("_verdict_parse_failed"):
+        # 格式错误要求重交；有效的 UNCLEAR 会作为非行动结果留档。
         raise ValueError(
             "CIO 段解析不出裁决（UNCLEAR）：`=== CIO ===` 分节里需要 VERDICT: / CONFIDENCE: 等行，"
             "格式见 prompts.cio。本次未存档，修正后重新提交。")
@@ -478,6 +515,8 @@ def _save_committee_transcript_once(
     scenario_check=validate_scenarios(facts.get('position_facts'),proposed_scenarios(verdict),memo=cio_text,context_id=context_id,
         fields=verdict.get('_raw_proposal'),market_reference=facts.get('market_reference'),market_sources=market_citation_catalog(facts))
     apply_scenario_validation(verdict,scenario_check)
+    from openinvest.core.evaluation_protocol import retain_bound_forecast_target
+    retain_bound_forecast_target(verdict)
 
     from openinvest.core.committee.reasoning_quality import apply_review
     apply_review(verdict,reasoning_review or {"status":"unavailable","reason":"verification_not_supplied"})
@@ -518,36 +557,35 @@ def _save_committee_transcript_once(
          "market_source_observation": facts.get("market_source_observation"),
          "macro_data_empty": facts.get("macro_input_health", {}).get("valid") is False or not bool(facts.get("macro_data")),
          "macro_input_health": facts.get("macro_input_health", {}),
-         "ledger_evidence":facts.get('ledger_evidence'),"target_symbol":symbol,
+         "ledger_evidence":facts.get('ledger_evidence'),"target_symbol":symbol,"position_facts":facts.get("position_facts"),"market_reference":facts.get("market_reference"),
          "context_id": context_id, "price_last_bar": facts.get("price_last_bar"),
          "prepared_at": context["prepared_at"], "code_version": context["code_version"],
          "config_sha256": context["config_sha256"],
          # prepare = 防御/regime 用后端存的事实；transcript = 没有可用快照，退回解析 agent 文字
          "facts_source": "prepare" if facts else "transcript"},
     )
+    if facts.get("native_bank_quote") is not None:
+        health["native_bank_quote"] = facts["native_bank_quote"]
     if facts.get("research_view") is not None:
         health["research_view"] = facts["research_view"]
-    from openinvest.core.decision_evidence import enforce_input_health, advice_qualified
+    from openinvest.core.decision_evidence import enforce_input_health, advice_qualified, context_rejection_reason
     enforce_input_health(verdict, health)
     from openinvest.core.committee.scenarios import decision_display_memo
     cio_text=decision_display_memo(verdict,cio_text,scenario_check)
     if 'CIO' in sections:sections['CIO']=cio_text
     verdict["decision_date"] = today
     evidence = record_decision(store.root, symbol, {"transcript": raw}, verdict, health,
-                               context_id=context_id)
+                               context_id=context_id,defer_generation=True,prepared_context=context)
     health.update(evidence)
     verdict.update(evidence)
-    if verdict.get("decision_status") == "DATA_UNTRUSTED":
+    if context_rejection_reason(verdict):
+        sections["CIO"] = decision_display_memo(verdict, cio_text, scenario_check)
+    elif verdict.get("decision_status") == "DATA_UNTRUSTED":
         sections["CIO"] = "[QUALITY_ALERT] DATA_UNTRUSTED：当前没有可执行建议，以下仅保留原始意见供排查。\n\n" + sections.get("CIO", cio_text)
-    elif not advice_qualified(verdict):
+    elif (not verdict.get('holder_direction_display') and not advice_qualified(verdict)
+          and '[REASSESSMENT_PENDING]' not in cio_text):
         sections["CIO"]="[QUALITY_ALERT] REVIEW_REQUIRED：推理核验或执行资格未通过；以下原始意见仅供审计。\n\n"+sections.get("CIO",cio_text)
-    from openinvest.services.review_plans import update_plan
-    if verdict.get("review_plan") is not None and advice_qualified(verdict):
-        plan = update_plan(store, symbol, verdict["review_plan"], evidence_id=evidence["decision_id"])
-        verdict["review_plan_state"] = plan
-    if verdict.get("risk_review_plan") is not None and advice_qualified(verdict):
-        verdict["risk_review_plan_state"] = update_plan(store, symbol, verdict["risk_review_plan"],
-                                                       evidence_id=evidence["decision_id"], purpose="risk")
+    from openinvest.services.review_plans import persist_decision_plans
     # 与 Direct _persist 同款宏观快照（verdict_review 事后归因读它；以前 Coordinator 记录这块为空）
     from openinvest.core.committee.persist import _capture_macro_context
     try:
@@ -579,7 +617,13 @@ def _save_committee_transcript_once(
     if not sections:
         lines.append(f"\n### RAW (未分段)\n\n{raw}\n")
 
-    immutable_path = save_decision_transcript(store.root, evidence["decision_id"], path, "\n".join(lines), archive=True)
+    # 同日重跑：旧 transcript 归档到 <date>/runs/（与 _persist 同一入口），写盘前一行才挪
+    from openinvest.core.decision_evidence import publish_current_file, seal_decision_transcript
+    text = "\n".join(lines)
+    immutable_path = seal_decision_transcript(store.root,evidence,text,publish=True)
+    latest=publish_current_file(store.root,symbol,evidence['decision_id'],path,text,archive=_archive_previous_run)
+    if latest:
+        persist_decision_plans(store, symbol, verdict, evidence["decision_id"])
     from openinvest.services.agent_queue import acknowledge_context_decision
     acknowledge_context_decision(store.root,context_id,evidence["decision_id"])
     # 路径预测快照（path_review 闭环），与 Direct session 6.5 同一入口；顾问模式同样跳过
@@ -597,7 +641,7 @@ def _save_committee_transcript_once(
     # 日报（agent 模式）直接读这份：完整的规则后裁决 + 各角色正文 + 路径参考，不再自己重跑委员会
     sidecar = out_dir / f"{safe_sym}_committee.json"
     try:
-        sidecar.unlink(missing_ok=True)   # 重交写失败时不能留下上一次的旧裁决
+        # The read path checks the current generation before accepting a sidecar.
         report_snapshot = {
             "symbol": symbol, "saved_at": now.isoformat(timespec="seconds"), "provider": provider,
             "verdict": verdict, "input_health": health, **evidence,
@@ -610,9 +654,8 @@ def _save_committee_transcript_once(
         # numpy 标量转回原生数（default=str 会把 confidence / alloc 存成字符串，日报格式化时炸）
         }
         from openinvest.core.decision_evidence import _write_once
-        from openinvest.core.memory_store import _atomic_write_text
         immutable = _write_once(store.root / ".evidence/reports" / f"{evidence['decision_id']}.json", report_snapshot)
-        _atomic_write_text(sidecar, json.dumps(immutable["payload"], ensure_ascii=False))
+        publish_current_file(store.root,symbol,evidence["decision_id"],sidecar,json.dumps(immutable["payload"],ensure_ascii=False))
     except Exception as e:  # noqa: BLE001  写不下 → 日报把该标的列为缺卷（响亮），不阻断收卷
         log.warning(f"save_committee 日报侧文件写入失败：{e}")
     record_intervention(symbol, regime or "", current_price, verdict, atr_defense_on)
@@ -624,8 +667,10 @@ def _save_committee_transcript_once(
         "provider": provider,
         "input_health": health,
     })
+    from openinvest.core.decision_evidence import current_decision
     return {"saved": str(immutable_path), "latest_saved": str(path), "decision_date": today,
-            "current_advice_valid": advice_qualified(verdict),
+            "current_advice_valid": advice_qualified(verdict) and current_decision(store.root,evidence,symbol),
+            "current_direction_valid": current_decision(store.root,evidence,symbol,purpose="display"),
             "verdict": verdict, **evidence}
 
 
@@ -661,7 +706,8 @@ def save_committee_transcript(symbol: str, raw: str, *, provider: str = "claude"
                     raise ValueError("context_id already finalized with a different review")
                 from openinvest.core.decision_evidence import current_decision
                 valid = current_decision(store.root, prior["response"], symbol)
-                return {**prior["response"], "replayed": True, "response_type": "historical_receipt", "current_advice_valid": valid}
+                return {**prior["response"], "replayed": True, "response_type": "historical_receipt", "current_advice_valid": valid,
+                        "current_direction_valid": current_decision(store.root,prior["response"],symbol,purpose="display")}
     try:
         context = load_context(store.root, context_id, symbol)
     except (OSError, ValueError, KeyError, TypeError) as e:
@@ -673,7 +719,8 @@ def save_committee_transcript(symbol: str, raw: str, *, provider: str = "claude"
     if any(not sections.get(role) for role in context["inputs"].get("required_roles", [])):
         raise ValueError("DATA_UNTRUSTED: required committee roles are missing; complete the prepared protocol")
     cio = sections.get("CIO", raw if not sections else "")
-    if parse_cio_memo(cio).get("verdict") == "UNCLEAR":
+    parsed_cio = parse_cio_memo(cio)
+    if parsed_cio.get("_verdict_parse_failed"):
         raise ValueError("CIO 段解析不出裁决（UNCLEAR），请修正后重交")
     from openinvest.core.committee.reasoning_quality import make_request,proposal_sources
     from openinvest.services.reasoning_review import review_once,external_request,preserve_submission
@@ -681,7 +728,7 @@ def save_committee_transcript(symbol: str, raw: str, *, provider: str = "claude"
     from openinvest.utils.llm import get_llm_config_safe,reasoning_by_agent
     backend_allowed=not reasoning_by_agent()
     request=make_request(sources=proposal_sources({**context["inputs"],"context_id":context_id},sections),
-        proposal={"fields":parse_cio_memo(cio).get("_raw_proposal") or {},"memo":cio,"wire":cio},
+        proposal={"fields":parsed_cio.get("_raw_proposal") or {},"memo":cio,"wire":cio},
         model=get_llm_config_safe()[2] if backend_allowed else "host_reported:"+provider+":"+(model or "unknown"))
     signature = digest({"symbol": symbol, "transcript": raw, "provider": provider, "model": model})
     receipt = store.root / ".evidence/receipts" / f"{context_id}.json"
@@ -699,7 +746,8 @@ def save_committee_transcript(symbol: str, raw: str, *, provider: str = "claude"
                     raise ValueError("context_id already finalized with a different review")
                 from openinvest.core.decision_evidence import current_decision
                 valid = current_decision(store.root, prior["response"], symbol)
-                return {**prior["response"], "replayed": True, "response_type": "historical_receipt", "current_advice_valid": valid}
+                return {**prior["response"], "replayed": True, "response_type": "historical_receipt", "current_advice_valid": valid,
+                        "current_direction_valid": current_decision(store.root,prior["response"],symbol,purpose="display")}
         preserve_submission(store.root,context_id,symbol,raw,provider,model)
         review=review_once(request,memory_root=store.root,agent_factory=_create_agent,ask=_ask,asset=symbol,
                            external_raw=reasoning_review_json,backend_allowed=backend_allowed)
@@ -734,7 +782,7 @@ def load_submitted_committee(symbol: str, day: str) -> Optional[Dict[str, Any]]:
     except (OSError, ValueError, KeyError):
         return None
     from openinvest.core.decision_evidence import current_decision
-    if not current_decision(path.parents[2], rec, symbol, verdict=rec["verdict"]):
+    if not current_decision(path.parents[2], rec, symbol, verdict=rec["verdict"],purpose="display"):
         return None
     try:
         if rec["decision_id"] not in (path.parent / f"{safe_symbol(symbol)}.md").read_text():

@@ -8,10 +8,13 @@ from openinvest.core.memory_store import MemoryStore
 from openinvest.core.runner.coordinator import save_committee_transcript
 
 
-def transcript():
-    alternatives=[{"kind":kind,"applicability":"unknown","exit_intent":{
-        "REDUCE_RISK":"risk_reduction","TACTICAL_REENTRY":"tactical_reentry"}.get(kind)}
-        for kind in ["HOLD_EXISTING","ADD","REDUCE_RISK","TACTICAL_REENTRY"]]
+def transcript(alternatives=None):
+    if alternatives is None:
+        alternatives = [
+            {"kind": kind, "market_evaluation": "unknown", "applicability": "unknown",
+             "exit_intent": {"REDUCE_RISK": "risk_reduction", "TACTICAL_REENTRY": "tactical_reentry"}.get(kind)}
+            for kind in ["HOLD_EXISTING", "ADD", "REDUCE_RISK", "TACTICAL_REENTRY"]
+        ]
     roles={"MACRO":"SIGNAL: neutral\nSTRENGTH: 4","QUANT_R1":"SIGNAL: neutral\nSTRENGTH: 4",
            "QUANT_R2":"ADJUSTED_SIGNAL: neutral\nSTRENGTH: 4","RISK_R1":"SIGNAL: concerned\nSTRENGTH: 4\nMARKET_RISK: elevated\nLIQUIDITY: available",
            "RISK_R2":"ADJUSTED_SIGNAL: concerned\nSTRENGTH: 4\nMARKET_RISK: elevated\nLIQUIDITY: available","CIO":"VERDICT: HOLD\nCONFIDENCE: 0.6\nDOMINANT_VIEW: risk\nSUGGESTED_ALLOC_CNY: 0\nALTERNATIVES_JSON: "+json.dumps(alternatives)}
@@ -117,11 +120,52 @@ def test_direct_failed_review_marks_bound_risk_cause_waiting(tmp_path,monkeypatc
     assert any(row.get('resolution_state')=='rejected_proposal' and '被否决' in row['text'] for row in findings(store.root))
 
 
+def test_direct_verifier_receives_every_analyst_reply_with_its_actual_round(monkeypatch):
+    from openinvest.core.committee import debate
+
+    market = "CURRENT BANK POSTING\n" + "verified row\n" * 800 + "fixed one-posting delay, original fifth bank bid"
+    replies = {}
+    inputs = {}
+    captured = {}
+
+    class Agent:
+        def __init__(self, role, round_label):
+            self.role = role
+            self.round_label = round_label
+
+        def run(self, prompt):
+            inputs[(self.role, self.round_label)] = prompt
+            if self.role == "cio":
+                return "VERDICT: HOLD\nCONFIDENCE: 0.6\nDOMINANT_VIEW: risk\nSUGGESTED_ALLOC_CNY: 0"
+            round_number = 1 if self.round_label == "opening" else int(self.round_label.rsplit("_", 1)[1])
+            signal = "SIGNAL" if round_number == 1 else "ADJUSTED_SIGNAL"
+            text = (f"{signal}: unknown\nSTRENGTH: {round_number}\nMARKET_RISK: unknown\nLIQUIDITY: unknown\n"
+                    f"{self.role} evidence from round {round_number}")
+            replies[f"analyst_{self.role.upper()}_R{round_number}"] = text
+            return text
+
+    def review(request, **kwargs):
+        captured.update(request["sources"])
+        return {"status": "passed"}
+
+    monkeypatch.setattr(debate, "_create_agent", lambda _prompt, **kw: Agent(kw["role"], kw["round_label"]))
+    monkeypatch.setattr(debate, "_check_convergence", lambda *args: False)
+    monkeypatch.setattr("openinvest.utils.llm.supports_json_output", lambda: False)
+    monkeypatch.setattr("openinvest.services.reasoning_review.review_once", review)
+
+    debate.run_committee({"symbol": "BOT-CNY-GOLD"}, market, "Macro view", "Synthetic account",
+                         max_debate_rounds=4, persist_to_memory=False)
+
+    assert len(replies) == 8 and all(market in prompt for prompt in inputs.values())
+    assert captured["market"]["text"] == market
+    assert {name: captured[name]["text"] for name in replies if name in captured} == replies
+
+
 def test_billed_empty_verifier_does_not_automatically_charge_same_request_again(tmp_path,monkeypatch):
     from openinvest.core.committee.reasoning_quality import make_request
     from openinvest.services.reasoning_review import review_once
     monkeypatch.setattr('openinvest.paths.INVEST_ROOT',tmp_path)
-    alternatives=[{'kind':kind,'applicability':'unknown','exit_intent':{'REDUCE_RISK':'risk_reduction','TACTICAL_REENTRY':'tactical_reentry'}.get(kind)}
+    alternatives=[{'kind':kind,'market_evaluation':'unknown','applicability':'unknown','exit_intent':{'REDUCE_RISK':'risk_reduction','TACTICAL_REENTRY':'tactical_reentry'}.get(kind)}
         for kind in ('HOLD_EXISTING','ADD','REDUCE_RISK','TACTICAL_REENTRY')]
     req=make_request(sources={},proposal={'fields':{'alternatives':alternatives},'memo':'synthetic qualitative judgment'})
     called=[]

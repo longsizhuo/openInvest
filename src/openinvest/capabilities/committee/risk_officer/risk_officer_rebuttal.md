@@ -26,6 +26,8 @@ role: risk
 ADJUSTED_SIGNAL: ok | concerned | high_risk | unknown
 ADJUSTED_STRENGTH: 0-10 或 N/A
 MARKET_RISK: ordinary | elevated | unknown
+MARKET_SUPPORT_QUOTE: <逐字复制市场数据中支持该风险判断的一整行，否则 unknown>
+MARKET_COUNTER_QUOTE: <逐字复制市场数据中最强相反证据的一整行，否则 unknown>
 MARKET_RISK_BASELINE: <比较基线、期限与观测时间，否则未知>
 LIQUIDITY: available | insufficient | unknown
 RISK_EVIDENCE: <本轮原始事实如何支持该判断>

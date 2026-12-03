@@ -8,7 +8,7 @@ from pathlib import Path
 
 from openinvest.core.memory_store import _atomic_write_text,_file_lock
 from openinvest.core.evidence_eligibility import digest
-from openinvest.core.committee.reasoning_quality import POLICY,SYSTEM_PROMPT,alternative_contract,call_review,parse_review
+from openinvest.core.committee.reasoning_quality import POLICY,SYSTEM_PROMPT,REVIEW_SCHEMA_VERSION,alternative_contract,call_review,parse_review
 
 
 def _save(path,payload):
@@ -91,7 +91,15 @@ def review_once(request,*,memory_root,agent_factory,ask,asset,external_raw=None,
     key=request["request_sha256"]
     if digest({name:value for name,value in request.items() if name!="request_sha256"})!=key:
         raise ValueError("reasoning_request_integrity_failure")
+    verifier = request.get("verifier_contract")
+    version = verifier.get("schema_version") if isinstance(verifier, dict) else None
+    current = type(version) is int and version == REVIEW_SCHEMA_VERSION
+    unavailable = {"status":"failed", "policy":POLICY, "request_sha256":key,
+                   "contract_error":"unissued_or_unsupported_verifier_contract",
+                   "source_qualification_granted":False, "trade_authorized":False}
     if directory is None:
+        if not current:
+            return unavailable
         if external_raw is not None:raise ValueError("external_verification_requires_an_issued_request")
         return _review(request,agent_factory=agent_factory,ask=ask,asset=asset,external_raw=external_raw,backend_allowed=backend_allowed)
     path=directory/"receipts"/(key+".json")
@@ -99,6 +107,9 @@ def review_once(request,*,memory_root,agent_factory,ask,asset,external_raw=None,
         attempts=0
         external_allowed=False
         draft=directory/"drafts"/(key+".json")
+        # Older requests can only resume a previously issued, hash-bound draft.
+        if not current and (not draft.exists() or not path.exists()):
+            return unavailable
         if not draft.exists():_save(draft,{"request":request,"issued_prompts":{"system_prompt":SYSTEM_PROMPT,
             "user_prompt":json.dumps(request,ensure_ascii=False,sort_keys=True)},
             "recorded_at":datetime.now(timezone.utc).isoformat(),"allowed_uses":["audit"]})
@@ -138,10 +149,13 @@ def _review(request,*,agent_factory,ask,asset,external_raw,backend_allowed):
         return {'status':'failed','policy':POLICY,'request_sha256':request['request_sha256'],
                 'contract_error':'financial_scenario_invalid','financial_errors':math_contract['errors'],
                 'source_qualification_granted':False,'trade_authorized':False}
-    contract=alternative_contract(request["proposal"].get("fields") or {})
+    verifier = request.get("verifier_contract")
+    version = verifier.get("schema_version") if isinstance(verifier, dict) else None
+    contract=alternative_contract(request["proposal"].get("fields") or {}, schema_version=version)
     if not contract["valid"]:
         return {"status":"failed","policy":POLICY,"request_sha256":request["request_sha256"],
-                "contract_error":contract["reason"],"source_qualification_granted":False,"trade_authorized":False}
+                "contract_error":contract["reason"],**({"alternative_kind":contract["kind"]} if "kind" in contract else {}),
+                "source_qualification_granted":False,"trade_authorized":False}
     if external_raw is not None:return {**parse_review(external_raw,request),"origin":"host_reported","raw_response":external_raw}
     if not backend_allowed:
         return {"status":"unavailable","policy":POLICY,"request_sha256":request["request_sha256"],"reason":"external_verifier_required"}

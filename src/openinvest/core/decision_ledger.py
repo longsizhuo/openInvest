@@ -13,6 +13,7 @@ from openinvest.core.decision_calc import (  # noqa: F401
     execution_domain as _execution_domain,
     summarize_decisions,
 )
+from openinvest.core.evidence_eligibility import EvidenceIntegrityError, read_sealed_record as _sealed_record
 from openinvest.calc.ledger_replay import execution_basis, unobserved_execution
 
 import hashlib
@@ -140,15 +141,6 @@ def parse_decision_id(decision_id: str) -> tuple[str, str]:
     return date, symbol
 
 
-def _sealed_record(path: Path) -> dict:
-    from openinvest.core.evidence_eligibility import digest
-
-    record = json.loads(path.read_text(encoding="utf-8"))
-    if digest(record["payload"]) != record["sha256"]:
-        raise ValueError(f"decision evidence integrity check failed: {path.name}")
-    return record
-
-
 def _transcript_day(path: Path) -> str:
     """Read just the date header so day-specific lookups do not deserialize the archive."""
     with path.open(encoding="utf-8") as stream:
@@ -180,11 +172,12 @@ def _sealed_row(evidence: Path, path: Path, md: Path, date: str) -> dict | None:
     ident = path.stem
     if not _UUID.fullmatch(ident):
         raise ValueError(f"invalid sealed decision UUID: {ident}")
-    decision = _sealed_record(evidence / "decisions" / path.name)
+    decision = _sealed_record(evidence / "decisions" / path.name, id_field="decision_id")
     payload = decision["payload"]
     if payload["origin"] == "retrospective" or payload.get("historical"):
         return None
-    text = _sealed_record(path)["payload"]["text"]
+    sealed_transcript = _sealed_record(path)
+    text = sealed_transcript["payload"]["text"]
     parsed = parse_committee_text(text)
     health = parsed["input_health"] if parsed else {}
     if (payload["decision_id"] != ident or health.get("decision_id") != ident
@@ -195,7 +188,8 @@ def _sealed_row(evidence: Path, path: Path, md: Path, date: str) -> dict | None:
     if md.read_text(encoding="utf-8") != text:
         raise ValueError(f"decision transcript integrity check failed: {ident}")
     return {"date": date, "symbol": payload["symbol"], "decision_id": ident,
-            "context_id": payload["context_id"], "recorded_at": payload["recorded_at"], "parsed": parsed, "md": md}
+            "context_id": payload["context_id"], "recorded_at": payload["recorded_at"], "parsed": parsed, "md": md,
+            "historical_schema_verified": decision.get("schema") == sealed_transcript.get("schema") == 1}
 
 
 def decision_transcripts(root: Path, *, cutoff: str = "", day: str | None = None,
@@ -302,32 +296,66 @@ def resolve_decision(memory_root: Path, decision_id: str) -> dict:
     return {**row, "verdict": row["parsed"]["verdict"]}
 
 
+def _archived_evidence(store, row, proposal, transcript):
+    """Expose observed plan states only for the immutable run resolved by the ledger."""
+    from openinvest.services.review_plans import archived_decision_plan_state, plan_purposes
+
+    symbol = row["symbol"]
+    purposes = plan_purposes(symbol)
+    result = {
+        "binding": "unverified",
+        "recorded_status": None,
+        "review_plans": {purpose: "unverified" for purpose in purposes},
+    }
+    ident = row["decision_id"]
+    health = row["parsed"]["input_health"]
+    headers = transcript.split("\n## ", 1)[0]
+    dates = re.findall(r"^\*\*Date\*\*:\s*(\d{4}-\d{2}-\d{2})[ \t]*$", headers, re.MULTILINE)
+    symbols = re.findall(r"^\*\*Symbol\*\*:[ \t]*(\S+)[ \t]*$", headers, re.MULTILINE)
+    if (not _UUID.fullmatch(ident) or not row.get("historical_schema_verified") or health.get("target_symbol") != symbol
+            or not _UUID.fullmatch(row["context_id"] or "") or dates != [row["date"]] or symbols != [symbol]
+            or proposal.get("verdict") != row["parsed"]["verdict"]):
+        return result
+    return {
+        "binding": "sealed_historical_record", "recorded_status": proposal.get("decision_status"),
+        "review_plans": {purpose: archived_decision_plan_state(store, symbol, ident, purpose)
+                         for purpose in purposes},
+    }
+
+
 def explain_decision(decision_id: str) -> Dict[str, Any]:
     """Replay the exact transcript and sealed pre/post-rule proposals for this decision."""
     from openinvest.core.memory_store import MemoryStore
     from openinvest.jobs.review_calc import confidence_display
     from openinvest.jobs.verdict_review import load_confidence_lookup
 
-    root = MemoryStore().root
+    store = MemoryStore()
+    root = store.root
     try:
         row = resolve_decision(root, decision_id)
+    except EvidenceIntegrityError:
+        raise
     except ValueError as e:
         return {"status": "error", "error": str(e)}
     parsed = row["parsed"]
     ident = row["decision_id"]
-    evidence = (_sealed_record(root / ".evidence/decisions" / f"{ident}.json")["payload"]
+    evidence = (_sealed_record(root / ".evidence/decisions" / f"{ident}.json", id_field="decision_id")["payload"]
                 if _UUID.fullmatch(ident) else {})
     path_json = root / ".committee" / row["date"] / f"{safe_symbol(row['symbol'])}_path.json"
     snapshot = None
     if row["allow_legacy"] and path_json.exists():
         snapshot = json.loads(path_json.read_text(encoding="utf-8"))
+    transcript = row["md"].read_text(encoding="utf-8")
     return {
         "decision_id": ident, "context_id": row["context_id"],
+        "scope": "historical_replay", "recorded_at": row.get("recorded_at") or parsed.get("run_at"),
+        "current_advice_evaluated": False, "live_monitoring_checked": False,
+        "historical_evidence": _archived_evidence(store, row, evidence.get("validated_proposal") or {}, transcript),
         **{k: parsed[k] for k in ("verdict", "confidence", "alloc_cny", "alloc_currency")},
         "raw_proposal": evidence.get("raw_proposal"),
         "validated_proposal": evidence.get("validated_proposal"),
         "confidence_lookup": confidence_display(parsed, load_confidence_lookup(), with_raw=False),
-        "transcript_markdown": row["md"].read_text(encoding="utf-8"), "path_snapshot": snapshot,
+        "transcript_markdown": transcript, "path_snapshot": snapshot,
     }
 
 
@@ -672,7 +700,8 @@ def decisions_view(days: int = 90, symbol: Optional[str] = None,
     if verdict:
         ds = [d for d in ds if str(d["verdict"]).upper() == verdict.strip().upper()]
     shown = ds if limit <= 0 else ds[:limit]
-    return {"count": len(ds), "returned": len(shown),
+    return {"scope": "historical_records", "current_advice_evaluated": False,
+            "count": len(ds), "returned": len(shown),
             "summary": summarize_decisions(ds), "decisions": shown}
 
 

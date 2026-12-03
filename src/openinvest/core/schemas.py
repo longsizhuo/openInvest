@@ -71,6 +71,8 @@ class StrategyData(BaseModel):
     target_allocation_cash: float = Field(..., ge=0, le=1)
     target_assets: List[TargetAsset] = Field(..., min_length=1)
 
+    analyze_held_positions: bool = Field(default=False, strict=True)
+
     # 旧字段兼容（v1 单资产时代）
     max_single_invest_cny: Optional[float] = None
     target_asset: Optional[str] = None

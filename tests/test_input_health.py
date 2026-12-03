@@ -157,6 +157,7 @@ def test_build_input_health_facts_lists_empty_inputs_and_price_bar():
         reentry_reference="ref", prob_hint=None,
         portfolio_summary="⚠️ portfolio_summary 完整版构建失败，请勿据此做集中度判断",
     )
+    assert facts["has_df"] is True
     assert facts["price_last_bar"] == "2026-10-16" and facts["price_fetch_failed"] is True
     assert facts["empty_inputs"] == ["event_brief", "valuation_brief", "prior_insights",
                                      "prob_hint", "portfolio_summary"]
@@ -165,6 +166,16 @@ def test_build_input_health_facts_lists_empty_inputs_and_price_bar():
         reentry_reference="r", prob_hint={"n": 1}, portfolio_summary="总资产 ¥1",
     )
     assert ok["empty_inputs"] == []
+
+
+def test_build_input_health_facts_requires_available_market_data():
+    for frame in (None, pd.DataFrame()):
+        facts = build_input_health_facts(
+            frame, event_brief="", sentiment_brief="", valuation_brief="", prior_insights="",
+            reentry_reference="", prob_hint=None, portfolio_summary="",
+        )
+        assert facts["has_df"] is False
+        assert facts["price_last_bar"] is None
 
 
 # ---------- review_calc：Wilson / 降级判定 / UNCLEAR / 提升 ----------

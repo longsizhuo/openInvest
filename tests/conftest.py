@@ -23,6 +23,31 @@ if str(ROOT) not in sys.path:
 OUTBOUND_KEYS = ("CHATBOT_ALERT_URL", "CHATBOT_INTERNAL_KEY", "EMAIL_SENDER", "EMAIL_PASSWORD", "DIGEST_EMAIL_TO")
 
 
+@pytest.fixture
+def native_bank_session_clock(monkeypatch, request):
+    """Keep native live assertions inside an open Taipei session regardless of wall time."""
+    from datetime import datetime, timezone
+
+    from openinvest.services import review_plans
+
+    moment = [datetime(2026, 11, 30, 9, 30, tzinfo=timezone.utc)]
+    plan_time = review_plans._now
+
+    class SourceClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment[0].astimezone(tz) if tz else moment[0].replace(tzinfo=None)
+
+    monkeypatch.setattr("openinvest.core.decision_evidence.utc_now", lambda: moment[0])
+    monkeypatch.setattr("openinvest.utils.market_observation.observation_now", lambda: moment[0])
+    monkeypatch.setattr("openinvest.services.agent_queue._now", lambda: moment[0])
+    monkeypatch.setattr(review_plans, "_now", lambda explicit=None: plan_time(moment[0] if explicit is None else explicit))
+    monkeypatch.setattr("openinvest.services.source_reporting.datetime", SourceClock)
+    if getattr(request.module, "datetime", None) is datetime:
+        monkeypatch.setattr(request.module, "datetime", SourceClock)
+    return moment
+
+
 @pytest.fixture(autouse=True)
 def _isolate_invest_env(monkeypatch):
     """测试与开发者本地 .env 隔离（修"配置渗进测试"这一类 bug）。
@@ -59,6 +84,12 @@ def _isolate_memory_root(tmp_path, monkeypatch):
     需要特定目录的测试照常在 test body 里 patch MEMORY_ROOT（晚于本 fixture，不冲突）。"""
     import openinvest.core.memory_store as ms
     monkeypatch.setattr(ms, "MEMORY_ROOT", tmp_path / "_memory_root")
+    # A price alert in another test may have written events into the default
+    # database. Recall and the account's evidence verifier must see the same owner.
+    from openinvest.core.runner import event_brief
+    from openinvest.db import event_store
+    monkeypatch.setattr(event_store, "DB_PATH", str(ms.MEMORY_ROOT / "db" / "events.db"))
+    monkeypatch.setattr(event_brief, "_EVENT_STORE_SINGLETON", None)
 
 
 @pytest.fixture(autouse=True)

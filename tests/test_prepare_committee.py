@@ -308,6 +308,9 @@ def test_prepare_committee_quant_prompts_name_no_tools(_mock_world, capfd):
             assert f"{tool}(" not in prompt, f"prompts.{key} 不得写调用 {tool}(...)"
     assert "# 市场数据" in out["prompts"]["quant_round1"]
     assert "# 市场数据:" in out["instructions"]   # 协议确实把 market_data 贴在这个标题下
+    from openinvest.core.committee.evidence import QUANT_RISK_HANDOFF
+    assert QUANT_RISK_HANDOFF in out["instructions"]
+    assert "Quant 看到 Risk 报告后调整" not in out["instructions"]
 
 
 def test_prepare_committee_risk_prompt_names_no_tools_and_real_headings(_mock_world, capfd):

@@ -89,8 +89,7 @@ def test_alloc_negative_clamped():
     assert r["alloc_cny"] == -100000
 
 
-def test_worker_unavailable_forces_hold():
-    """audit algo M4: brief 含 [WORKER_UNAVAILABLE] 时强制 HOLD + low confidence"""
+def test_worker_unavailable_makes_direction_unclear():
     text = f"""
 macro: {AGENT_UNAVAILABLE_MARKER} reason=retry_exhausted
 quant: bullish strength 8
@@ -99,17 +98,17 @@ CONFIDENCE: 0.85
 SUGGESTED_ALLOC_CNY: 8000
 """
     r = parse_cio_memo(text)
-    assert r["verdict"] == "HOLD"
-    assert r["confidence"] == 0.4
-    assert r["alloc_cny"] == 0  # force-HOLD 同时归零方向性信号（不留 SUGGESTED_ALLOC 8000）
+    assert r["verdict"] == "UNCLEAR" and r["decision_status"] == "DATA_UNTRUSTED"
+    assert r["_raw_proposal"]["verdict"] == "BUY"
+    assert r["confidence"] == 0.0 and r["alloc_cny"] == 0
 
 
 def test_multiple_sanity_checks_can_combine():
     """既 unavailable 又 overconfident BUY → 应该被 unavailable 检查接管"""
     text = f"{AGENT_UNAVAILABLE_MARKER} reason=agent_not_constructed\nVERDICT: BUY\nCONFIDENCE: 0.99\nSUGGESTED_ALLOC_CNY: 5000"
     r = parse_cio_memo(text)
-    assert r["verdict"] == "HOLD"
-    assert r["confidence"] == 0.4
+    assert r["verdict"] == "UNCLEAR"
+    assert r["confidence"] == 0.0
     assert r["alloc_cny"] == 0
 
 
@@ -131,6 +130,12 @@ def test_unclear_verdict_when_missing():
     r = parse_cio_memo(text)
     assert r["verdict"] == "UNCLEAR"
     assert r["confidence"] == 0.5
+
+
+def test_explicit_unclear_text_remains_non_actionable():
+    result = parse_cio_memo("VERDICT: UNCLEAR\nCONFIDENCE: 0\nSUGGESTED_ALLOC_CNY: 8000")
+    assert result["verdict"] == result["_raw_proposal"]["verdict"] == "UNCLEAR"
+    assert result["alloc_cny"] == 0 and result["decision_status"] == "REVIEW_REQUIRED"
 
 
 # ---------- config override 实时生效 ----------
@@ -591,10 +596,10 @@ def test_single_invest_cap_is_last_clamp_so_forced_hold_wins():
     from openinvest.core.committee_runner import _intervention_record
     from openinvest.core.committee.cio_parse import single_invest_cap_note
     text = "VERDICT: ACCUMULATE\nCONFIDENCE: 0.8\nDOMINANT_VIEW: quant\nSUGGESTED_ALLOC_CNY: 30000"
-    # Sanity 3（worker 失败）→ HOLD/0：此前单独触发的 Sanity 3 不产生干预记录，现在也不该
+    # 必需角色失败使方向未知，不产生资金上限干预记录。
     r = parse_cio_memo(text, single_invest_cap=10000,
                        worker_brief=f"{AGENT_UNAVAILABLE_MARKER} reason=retry_exhausted")
-    assert r["verdict"] == "HOLD" and r["alloc_cny"] == 0
+    assert r["verdict"] == "UNCLEAR" and r["alloc_cny"] == 0
     assert "_single_invest_cap" not in r and single_invest_cap_note(r) == ""
     assert _intervention_record("GC=F", "uptrend", 100.0, r, atr_defense_on=False) is None
     # 快崩防御 ACCUMULATE→HOLD：干预归因是 defense，原值 30000 完整进账本，不是 cap
@@ -605,12 +610,13 @@ def test_single_invest_cap_is_last_clamp_so_forced_hold_wins():
 
 
 def test_cio_and_quant_prompts_no_longer_cite_unsourced_77pct_rule():
-    """全仓找不到来源的"77% 的 ACCUMULATE 判错发生在 uptrend"已删；怀疑清单本身保留"""
+    """CIO applies the same trend and risk checks to each exposure choice."""
     from pathlib import Path
     from openinvest.capabilities import committee as _c
     base = Path(_c.__file__).parent
     cio = (base / "cio" / "cio.md").read_text(encoding="utf-8")
     quant = (base / "quant" / "quant.md").read_text(encoding="utf-8")
     assert "77%" not in cio and "77%" not in quant
-    assert "uptrend 中的 ACCUMULATE 怀疑清单" in cio
-    assert "uptrend 衰竭检查" in quant
+    assert "uptrend 中的 ACCUMULATE 怀疑清单" not in cio
+    assert "对维持、增加和降低敞口，使用同一组当前趋势、波动和风险证据" in cio
+    assert "趋势延续与衰竭检查（上涨与下跌对称）" in quant

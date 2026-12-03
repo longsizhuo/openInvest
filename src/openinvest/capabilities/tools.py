@@ -163,7 +163,7 @@ def _impl_analyze_multi_timeframe(symbol: str, label: Optional[str] = None) -> s
 
 
 def _impl_get_macro_snapshot() -> Dict[str, Any]:
-    from openinvest.utils.exchange_fee import get_history_data
+    from openinvest.utils.exchange_fee import get_history_data, macro_daily_source
     from openinvest.utils.market_observation import frame_observation
     from openinvest.core.config import load_config
     now = datetime.now(timezone.utc)
@@ -172,42 +172,42 @@ def _impl_get_macro_snapshot() -> Dict[str, Any]:
         "as_of_kind": "snapshot_collected_at_not_market_observation", "observations": {},
         "real_yield_level": None, "real_yield_direction": None,
         "tip_interpretation": "ETF price return only; does not establish real yields or a gold trading signal."}
-    def observed(symbol, period, name):
+    def observed(symbol, period, name, *, daily=False):
         try:
             frame = get_history_data(symbol, period)
-            available = (frame is not None and not frame.empty and "Close" in frame
-                         and not frame.attrs.get("yf_fetch_failed"))
-            observation = frame_observation(frame)
-            available = available and observation.get("fetch_status") != "failed"
             last_bar = str(frame.index[-1]) if frame is not None and not frame.empty else None
-            if available:
-                age = (now.date() - frame.index[-1].date()).days
-                available = 0 <= age <= max_age and math.isfinite(float(frame["Close"].iloc[-1]))
+            observation = frame_observation(frame)
+            if daily:
+                result = macro_daily_source(frame, symbol, max_age=max_age)
+                if result is not None:
+                    observation = result[0]
+                available = result is not None and (name != "tip_1mo_pct" or result[2] is not None)
+            else:
+                available = (last_bar is not None and "Close" in frame and not frame.attrs.get("yf_fetch_failed")
+                             and observation.get("fetch_status") != "failed")
+                if available:
+                    age = (now.date() - frame.index[-1].date()).days
+                    available = 0 <= age <= max_age and math.isfinite(float(frame["Close"].iloc[-1]))
+                result = frame if available else None
             out["observations"][name] = {"symbol": symbol, "last_bar": last_bar,
-                "available": bool(available), "source_observation": observation}
-            return frame if available else None
+                "available": available, "source_observation": observation}
+            return result
         except Exception as exc:
             out["observations"][name] = {"symbol": symbol, "available": False, "reason": type(exc).__name__}
             return None
     # DX-Y.NYB = ICE 美元指数（DX=F 已被 Yahoo 下架）
     for sym, label in [("^VIX", "vix"), ("^TNX", "tnx"),
-                       ("USDCNY=X", "usdcny"), ("AUDCNY=X", "audcny"),
-                       ("DX-Y.NYB", "dxy")]:
+                       ("USDCNY=X", "usdcny"), ("AUDCNY=X", "audcny")]:
         df = observed(sym, "5d", label)
         if df is not None and not df.empty:
             out[label] = round(float(df["Close"].iloc[-1]), 4)
         else:
             out[label] = None
-    # ETF price returns retain their measurement type; they are not yield observations.
-    try:
-        tip = observed("TIP", "1mo", "tip_1mo_pct")
-        if tip is not None and not tip.empty and frame_observation(tip).get("history_basis_qualified") is not False:
-            first, last = float(tip["Close"].iloc[0]), float(tip["Close"].iloc[-1])
-            out["tip_1mo_pct"] = round((last / first - 1) * 100, 2) if first and math.isfinite(first) else None
-        else:
-            out["tip_1mo_pct"] = None
-    except Exception:
-        out["tip_1mo_pct"] = None
+    dxy = observed("DX-Y.NYB", "5d", "dxy", daily=True)
+    out["dxy"] = round(dxy[1], 4) if dxy is not None else None
+    # ETF price returns retain their measurement type.
+    tip = observed("TIP", "1mo", "tip_1mo_pct", daily=True)
+    out["tip_1mo_pct"] = round(tip[2] * 100, 2) if tip is not None and tip[2] is not None else None
     return out
 
 

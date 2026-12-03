@@ -108,6 +108,17 @@ class EventBrief(str):
         return value
 
 
+def _source_clock(raw):
+    """Render the archived timestamp only when its time zone is known."""
+    try:
+        value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        pass
+    return "unknown"
+
+
 def format_event_brief(
     events: List[Dict[str, Any]], *, max_corroboration: Optional[int] = None,
 ) -> str:
@@ -148,6 +159,8 @@ def format_event_brief(
             versions[e["event_id"]] = e["_version_id"]
         ts = e.get("ts", "")
         stance = e.get("stance", "neutral")
+        if stance == 'opportunity' and e.get('event_type') == 'price_action' and 'bank_pullback_recovery' in (e.get('entities') or []):
+            stance = 'neutral'  # This observation repeats the same native market price evidence.
         severity = e.get("severity", "low")
         affected = ", ".join(e.get("affected_symbols") or [])
         # PR #5 Copilot CR: set comprehension 的迭代顺序非确定 → LLM 看到的
@@ -173,7 +186,9 @@ def format_event_brief(
                 kind=evidence.get("kind","acquisition_unverified")
                 label=("采集器输出摘录，非已核验发布者文章全文" if kind=="controlled_adapter_report" else
                        "已采集来源报道摘录，内容真伪未核验" if evidence.get("allowed") else "待核验输入摘录，不是已核验来源")
-                lines.append(f"{label}（{kind}，{source.get('url','')}；截取前500字符）: "+json.dumps(original[:500],ensure_ascii=False))
+                clocks = (f"published_as_reported={_source_clock(source.get('published_at'))}, "
+                          f"acquired_at={_source_clock(source.get('fetched_at'))}")
+                lines.append(f"{label}（{kind}，{source.get('url','')}；{clocks}；截取前500字符）: "+json.dumps(original[:500],ensure_ascii=False))
         if e.get("supersedes"):
             lines.append(f" ↳ supersedes event {e['supersedes']}")
         if e.get("revision_observed_at"):

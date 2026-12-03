@@ -48,6 +48,48 @@ def _check_as_of(as_of: Optional[datetime]) -> None:
         raise ValueError(f"as_of 必须是带时区的 datetime，收到 {as_of!r}")
 
 
+def _read_trigger_event(store, event_id):
+    snapshot = getattr(store, "get_event_with_sources", None)
+    current = snapshot(event_id) if callable(snapshot) else store.get_event(event_id)
+    if not current:
+        return None
+    event = dict(current)
+    if "sources" not in event:
+        event["sources"] = store.get_sources(event_id)
+    event["_trigger_required"] = True
+    return event
+
+
+def _pending_trigger_events(symbol, store, *, already_read=(), strict=False):
+    """Fetch only this asset's outstanding causes, retaining exact event versions."""
+    from openinvest.services.agent_queue import pending_committee_items
+    from openinvest.services.symbol_map import news_symbols_for
+
+    root = getattr(store, "data_root", None)
+    if root is None:
+        return []
+    matching_symbols = news_symbols_for(symbol) if strict else frozenset()
+    seen = set(already_read)
+    result = []
+    for group in pending_committee_items(memory_root=root / "memory"):
+        if group["symbol"].upper() != symbol.upper():
+            continue
+        for event_id in group["event_ids"]:
+            if event_id in seen:
+                continue
+            seen.add(event_id)
+            event = _read_trigger_event(store, event_id)
+            if event is None:
+                if strict:
+                    raise EvidenceIntegrityError("DATA_UNTRUSTED: pending event no longer qualified or unavailable")
+                continue
+            affected = {value.upper() for value in event.get("affected_symbols", [])}
+            if strict and affected and not affected & matching_symbols:
+                continue
+            result.append(event)
+    return result
+
+
 def _recall_events(symbol: str, *, as_of: Optional[datetime] = None) -> List[Dict[str, Any]]:
     """事件 RAG 召回（原始事件列表）。flag 关 / store 缺 / 召回失败 → []，不阻断 committee。
 
@@ -67,29 +109,18 @@ def _recall_events(symbol: str, *, as_of: Optional[datetime] = None) -> List[Dic
         # embed_query：hash provider 返回 None → 不精排、按时间倒序（hash 精排 = 随机挑，2026-10-08）
         q_embed = embed_query(symbol) if store.vec_loaded else None
         # issue #26: 召回时把用户标的扩展为代理集合（NDQ.AX 也命中 ^NDX 指数事件）
-        from openinvest.services.symbol_map import proxy_symbols_for
+        from openinvest.services.symbol_map import news_symbols_for
         events = store.recall(
             symbol,
             time_window_days=cfg.event.rag_window_days,
             min_severity=cfg.event.rag_min_severity,
             top_k=cfg.event.rag_top_k,
             query_embedding=q_embed,
-            aliases=sorted(proxy_symbols_for(symbol)),
+            aliases=sorted(news_symbols_for(symbol)),
             as_of=as_of,
         )
         if as_of is None:
-            from openinvest.services.agent_queue import pending_committee_items
-            pending = pending_committee_items(memory_root=store.data_root / "memory")
-            requested=[]
-            for group in pending:
-                if group["symbol"] != symbol:
-                    continue
-                for eid in group["event_ids"]:
-                    event=store.get_event(eid)
-                    if event:
-                        event["sources"]=store.get_sources(eid)
-                        event["_trigger_required"]=True
-                        requested.append(event)
+            requested = _pending_trigger_events(symbol, store)
             seen=set()
             events=[event for event in requested+events if not (event["event_id"] in seen or seen.add(event["event_id"]))]
         return events

@@ -41,12 +41,19 @@ def test_fields_confidence_shadow_does_not_rewrite_action():
 
 
 def test_fields_worker_unavailable_backstop_via_brief():
-    # JSON 模式 CIO 输出是纯 JSON、不回显哨兵 → 靠 worker_brief 查到 worker 失败 → 强制 HOLD
+    # JSON 输出可不回显失败标记，解析仍检查原始角色简报。
     fields = {"verdict": "BUY", "confidence": 0.9, "suggested_alloc_cny": 8000}
     brief = "QUANT: ...\nRISK: [WORKER_UNAVAILABLE] reason=retry_exhausted\n"
     r = parse_cio_memo("(json, 无哨兵)", fields=fields, worker_brief=brief)
-    assert r["verdict"] == "HOLD"
-    assert r["alloc_cny"] == 0
+    assert r["verdict"] == "UNCLEAR" and r["decision_status"] == "DATA_UNTRUSTED"
+    assert r["_raw_proposal"]["verdict"] == "BUY"
+    assert r["confidence"] == 0 and r["alloc_cny"] == 0
+
+
+def test_fields_accept_explicit_unclear_without_creating_an_action():
+    result = parse_cio_memo("(json)", fields={"verdict": "UNCLEAR", "confidence": 0, "suggested_alloc_cny": 8000})
+    assert result["verdict"] == result["_raw_proposal"]["verdict"] == "UNCLEAR"
+    assert result["alloc_cny"] == 0 and result["decision_status"] == "REVIEW_REQUIRED"
 
 
 def test_fields_garbage_degrades_not_crash():
@@ -59,7 +66,7 @@ def test_fields_garbage_degrades_not_crash():
 
 
 def test_fields_verdict_restricted_to_enum():
-    # JSON verdict 与 regex 路径同口径：只认 5 个合法值，其余 → UNCLEAR（不再原样进邮件标题/正文）
+    # JSON 和文本路径均拒绝未声明的方向。
     base = {"confidence": 0.7, "suggested_alloc_cny": 5000}
     for v in ("STRONG_BUY", "BUY|ACCUMULATE|HOLD|TRIM|SELL", "买入"):
         assert parse_cio_memo("(json)", fields={**base, "verdict": v})["verdict"] == "UNCLEAR"

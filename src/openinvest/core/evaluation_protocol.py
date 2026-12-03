@@ -6,7 +6,10 @@ must state their event; CIO confidence is never silently treated as probability.
 from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
+import json
 import math
+from pathlib import Path
+import re
 import random
 from statistics import mean
 from typing import Any
@@ -14,6 +17,87 @@ from typing import Any
 from openinvest.core.evidence_eligibility import Eligibility, digest
 
 VERSION_FIELDS = ("code", "data", "features", "model", "prompts", "rules", "parameters", "protocol", "consent")
+FORECAST_TARGET_FIELDS = ("instrument", "currency", "unit", "feed", "roll_rule", "horizon_sessions")
+
+
+def valid_forecast_target(target) -> bool:
+    return (
+        isinstance(target, dict)
+        and set(target) == {*FORECAST_TARGET_FIELDS, "anchor_sha256"}
+        and type(target["horizon_sessions"]) is int and target["horizon_sessions"] > 0
+        and all(isinstance(target[key], str) and 0 < len(target[key]) <= 200
+                and not any(ord(ch) < 32 for ch in target[key])
+                for key in FORECAST_TARGET_FIELDS if key != "horizon_sessions")
+        and isinstance(target["anchor_sha256"], str)
+        and re.fullmatch(r"[a-f0-9]{64}", target["anchor_sha256"]) is not None
+    )
+
+
+def prepare_forecast_evaluation(root: Path, symbol, model, code, request, now):
+    """Bind only an operator-registered objective and an independently captured market anchor."""
+    try:
+        protocol, quote = request["protocol"], request["anchor"]
+        candidate = protocol["candidate_id"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", candidate):
+            raise ValueError("invalid candidate")
+        integrity = Path(root) / "integrity"
+        record = json.loads((integrity / "candidates" / f"{candidate}.json").read_text())
+        registered = record["payload"]
+        legacy = registered["protocol"]
+        validate_protocol(legacy)
+        protocol_sha = digest(protocol)
+        anchor_sha = digest(quote)
+        target = {**{key: protocol[key] for key in FORECAST_TARGET_FIELDS}, "anchor_sha256": anchor_sha}
+        session = quote["session"]
+        if type(session) is not int or session < 0 or session not in protocol["slots"]:
+            raise ValueError("unscheduled target")
+        start = timestamp(protocol["calendar"][session])
+        received = timestamp(quote["received_at"])
+        deadline_seconds = protocol["deadline_seconds"]
+        mark = quote["mark"]
+        if (
+            not valid_forecast_target(target)
+            or protocol["instrument"] != symbol or protocol["model_version"] != model
+            or protocol["version_sha256"]["code"] != code
+            or any(quote[key] != target[key] for key in ("instrument", "currency", "unit", "feed"))
+            or type(mark) not in (int, float) or not math.isfinite(mark) or mark <= 0
+            or protocol["schema"] != "openinvest.shadow_score.v1" or protocol["designation"] != "prospective"
+            or record["sha256"] != digest(registered) or registered["protocol_sha256"] != digest(legacy)
+            or registered["candidate"]["id"] != candidate
+            or registered["candidate"]["shadow_protocol_sha256"] != protocol_sha
+            or legacy["designation"] != "prospective_investment_evaluation" or legacy["model_version"] != model
+            or timestamp(legacy["final_start"]) != timestamp(protocol["blocks"][0][0])
+            or timestamp(legacy["final_end"]) != timestamp(protocol["stop_at"])
+            or not timestamp(record["registered_at"]) <= timestamp(protocol["frozen_at"]) <= start
+            or type(deadline_seconds) is not int or deadline_seconds <= 0
+            or not start <= received <= now <= start + timedelta(seconds=deadline_seconds)
+        ):
+            raise ValueError("unbound forecast target")
+        registry = json.loads((integrity / "eligibility.json").read_text())["artifacts"]
+        policy = Eligibility(root)
+        prefix = f"shadow:{candidate}:"
+        for suffix, payload, earliest, latest in (
+            ("protocol", protocol, timestamp(record["registered_at"]), timestamp(protocol["frozen_at"])),
+            ("quote:" + anchor_sha, quote, received, received),
+        ):
+            entry = registry[prefix + suffix]
+            if entry["origin"] != "prospective" or not policy.allows(prefix + suffix, payload, "evaluate") or not (
+                    earliest <= timestamp(entry["reviewed_at"]) <= latest):
+                raise ValueError("forecast source is not independently captured and eligible")
+        return {"protocol_sha256": protocol_sha, "session": session, "target": target,
+                "anchor_mark": mark, "anchor_received_at": received.isoformat()}
+    except (AttributeError, IndexError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
+        raise ValueError("forecast evaluation has no verified preregistration or as-of anchor") from exc
+
+
+def retain_bound_forecast_target(proposal, evaluation=None):
+    """Leave the first reply intact and keep a forecast target only if it matches the frozen input."""
+    market = proposal.get("market_assessment")
+    if not isinstance(market, dict) or "forecast_target" not in market:
+        return
+    target = market["forecast_target"]
+    if not valid_forecast_target(target) or target != (evaluation or {}).get("target"):
+        proposal["market_assessment"] = {key: value for key, value in market.items() if key != "forecast_target"}
 
 
 def timestamp(value: str) -> datetime:

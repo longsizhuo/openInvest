@@ -77,6 +77,10 @@ def build_input_health(report: "CommitteeReport", verdict: Dict[str, Any],
     所有键都是"事实"不是"判断"：valuation 对黄金本就为空，是否算降级由 verdict_review 决定。
     """
     health: Dict[str, Any] = {"schema": 1, **(input_health or {})}
+    if getattr(report, "position_facts", None):
+        health["position_facts"] = report.position_facts
+    if getattr(report, "market_reference", None):
+        health["market_reference"] = report.market_reference
     unavailable = [role for role, text in (
         ("macro", report.macro_view), ("quant", report.quant_view),
         ("risk", report.risk_view), ("cio", report.cio_memo),
@@ -180,23 +184,19 @@ def _persist(report: "CommitteeReport", verdict: Dict[str, Any],
             market_sources=market_citation_catalog({'market_data':report.market_data,'macro_data':report.source_macro_data,
                                                    'event_brief':report.source_event_brief})))
     health = build_input_health(report, verdict, debate_meta, input_health)
-    from openinvest.core.decision_evidence import enforce_input_health, advice_qualified
+    from openinvest.core.decision_evidence import (
+        advice_qualified, context_rejection_reason, enforce_input_health, load_context,
+        record_decision, reject_decision_context,
+    )
     enforce_input_health(verdict, health)
     prepared_context=None
     if health.get("context_id") and output_dir is None:
-        from openinvest.core.decision_evidence import load_context
         try:
             prepared_context=load_context(store.root, health["context_id"], report.asset.get("symbol", ""))
         except (OSError, ValueError, KeyError, TypeError) as e:
-            verdict.setdefault("_original_verdict", verdict.get("verdict"))
-            verdict.setdefault("_original_alloc", verdict.get("alloc_cny"))
-            verdict.update(verdict="UNCLEAR", alloc_cny=0, confidence=0.0,
-                           decision_status="DATA_UNTRUSTED", hold_reason="context_changed")
-            health.update(decision_status="DATA_UNTRUSTED", context_error=str(e))
-            report.cio_memo = "[QUALITY_ALERT] DATA_UNTRUSTED：输入或规则在分析期间变化，请重新分析。\n\n" + report.cio_memo
+            reject_decision_context(verdict, health, e)
     report.cio_memo=("[AUDIT_ONLY] 历史研究原文；不授予当前建议、交易或学习资格。\n\n"+original_model_memo
                      if output_dir is not None else decision_display_memo(verdict,original_model_memo,verdict['scenario_validation']))
-    from openinvest.core.decision_evidence import record_decision
     verdict["decision_date"] = today
     evidence = record_decision(store.root, report.asset.get("symbol", ""),
                                {"cio_memo": report.cio_memo,"cio_raw_response":getattr(report,"cio_raw_response",""),
@@ -204,22 +204,18 @@ def _persist(report: "CommitteeReport", verdict: Dict[str, Any],
                                 "macro": report.macro_view, "quant": report.quant_view,
                                 "risk": report.risk_view,"worker_outputs":(debate_meta or {}).get("worker_outputs",[]),
                                 "quant_history":(debate_meta or {}).get("quant_history",[]),"risk_history":(debate_meta or {}).get("risk_history",[])}, verdict, health,
-                               context_id=health.get("context_id"), historical=output_dir is not None)
+                               context_id=health.get("context_id"), historical=output_dir is not None, defer_generation=True,
+                               prepared_context=prepared_context)
     health.update(evidence)
     verdict.update(evidence)
-    if verdict.get("decision_status") == "DATA_UNTRUSTED" and "[QUALITY_ALERT]" not in report.cio_memo:
+    context_rejected = context_rejection_reason(verdict)
+    if context_rejected:
+        report.cio_memo = decision_display_memo(verdict, original_model_memo, verdict['scenario_validation'])
+    elif verdict.get("decision_status") == "DATA_UNTRUSTED" and "[QUALITY_ALERT]" not in report.cio_memo:
         report.cio_memo = "[QUALITY_ALERT] DATA_UNTRUSTED：当前没有可执行建议，以下仅保留原始意见供排查。\n\n" + report.cio_memo
-    elif not advice_qualified(verdict) and "[QUALITY_ALERT]" not in report.cio_memo:
+    elif (not verdict.get("holder_direction_display") and not advice_qualified(verdict)
+          and not any(marker in report.cio_memo for marker in ("[QUALITY_ALERT]", "[REASSESSMENT_PENDING]"))):
         report.cio_memo="[QUALITY_ALERT] REVIEW_REQUIRED：推理核验或执行资格未通过；原提案仅供审计，不是当前可执行建议。\n\n"+report.cio_memo
-    if output_dir is None and verdict.get("review_plan") is not None and advice_qualified(verdict):
-        from openinvest.services.review_plans import update_plan
-        verdict["review_plan_state"] = update_plan(store, report.asset.get("symbol", ""),
-                                                   verdict["review_plan"], evidence_id=evidence["decision_id"])
-    if output_dir is None and verdict.get("risk_review_plan") is not None and advice_qualified(verdict):
-        from openinvest.services.review_plans import update_plan
-        verdict["risk_review_plan_state"] = update_plan(store, report.asset.get("symbol", ""),
-            verdict["risk_review_plan"], evidence_id=evidence["decision_id"], purpose="risk")
-
     lines = [
         f"# Committee: {report.asset.get('display_name', report.asset.get('symbol'))}",
         f"\n**Date**: {today}",
@@ -285,8 +281,24 @@ def _persist(report: "CommitteeReport", verdict: Dict[str, Any],
             lines.append(f"\n### Round {round_no} — Quant\n{quant_hist[i]}")
             lines.append(f"\n### Round {round_no} — Risk\n{risk_hist[i]}")
 
-    save_decision_transcript(store.root, evidence["decision_id"], path, "\n".join(lines), archive=output_dir is None)
-    if output_dir is None and health.get("context_id"):
+    # 归档放在一切都拼好之后、写盘前一行：中间任何一步（macro 快照拉行情、拼块）抛异常时，
+    # 当天的 <sym>.md 必须原样还在——mcp_server / committee_cmds 靠它判断"今天跑过没"
+    # （CR #431 建议 1）。backtest（output_dir 指定）反复重写是有意的，不归档。
+    from openinvest.core.decision_evidence import publish_current_file, seal_decision_transcript
+    text = "\n".join(lines)
+    seal_decision_transcript(store.root,evidence,text,publish=output_dir is None)
+    latest=False
+    if output_dir is None:
+        latest=publish_current_file(store.root, report.asset['symbol'], evidence['decision_id'], path,
+                                    text,archive=_archive_previous_run)
+    else:
+        with _file_lock(path):
+            _atomic_write_text(path, text)
+    if latest:
+        from openinvest.services.review_plans import persist_decision_plans
+        persist_decision_plans(store, report.asset.get("symbol", ""), verdict, evidence["decision_id"])
+
+    if output_dir is None and health.get("context_id") and not context_rejected:
         from openinvest.services.agent_queue import acknowledge_context_decision
         review=verdict.get("reasoning_review") or {}
         if prepared_context and review.get("status")!="passed" and verdict.get("proposal_available") is not False:

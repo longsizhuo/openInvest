@@ -28,7 +28,7 @@ Run Macro, Quant R1 and Risk R1 in isolated tasks, using their supplied prompt v
 
 ## Stage 3: Cross-challenge
 
-Run Quant R2 and Risk R2 with their supplied rebuttal prompts, both R1 reports, and the same original inputs they had in R1. Keep evidence, not just compressed opinions. A change must explain new evidence, a corrected reading or a changed horizon. Both adjusted signal and adjusted strength are required. Missing fields are unknown and cannot prove convergence.
+Run Quant R2 and Risk R2 with their rebuttal prompts and their original market inputs. Give Quant its prior analysis and Risk's market-only handoff as specified in the prepared instructions. Risk receives both prior reports and its original account inputs. A change must explain new evidence, a corrected reading or a changed horizon. Both adjusted signal and adjusted strength are required. Missing fields are unknown and cannot prove convergence.
 
 ## Stage 4: Optional further rounds
 
