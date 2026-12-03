@@ -47,8 +47,14 @@ def test_invest_skill_lists_every_tool():
     """invest skill 给 agent 的 MCP 工具清单必须与快照一致——曾漏 4 个还写着 "18 tools total"。"""
     import re
     from pathlib import Path
-    skill = (Path(__file__).resolve().parents[1] / "plugin/skills/invest/SKILL.md").read_text()
-    section = skill.split("**MCP users**", 1)[1].split("**CLI/REST agents**", 1)[0]
+    skill_dir = Path(__file__).resolve().parents[1] / "plugin/skills/invest"
+    skill = (skill_dir / "SKILL.md").read_text()
+    # This snapshot describes the local server's tools. Hosted deployments
+    # have a narrower tool set and use the connected server's schema.
+    workflow_link = re.search(r"\[the local workflow\]\(([^)]+)\)", skill)
+    assert workflow_link, "Local tool documentation must be reachable from the entry skill"
+    workflow = (skill_dir / workflow_link[1]).read_text()
+    section = workflow.split("**MCP users**", 1)[1].split("**CLI/REST agents**", 1)[0]
     listed = set(re.findall(r"[a-z_]+", section))
     assert EXPECTED_TOOLS - listed == set()
 

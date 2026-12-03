@@ -353,6 +353,7 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
         )
 
     from openinvest.core.decision_evidence import advice_qualified
+    from openinvest.core.holder_direction import current_public_verdict, display_text
     qualified=advice_qualified(verdict)
     amount=verdict.get('alloc_cny') or 0
     actionable=(verdict.get('verdict') in {'BUY','ACCUMULATE'} and amount>0) or (verdict.get('verdict') in {'TRIM','SELL'} and amount<0)
@@ -362,6 +363,16 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
     elif not actionable:
         next_step=cio_render_hint+('\n\nNo executable amount was proposed. Continue the registered monitoring/review conditions; do not invent an order.' if lang=='en' else
             '\n\n本次没有可执行金额。继续已登记的监控与复核条件，不自行补造订单。')
+    public = current_public_verdict(ROOT / 'memory',args.symbol,verdict)
+    if public.get('qualification_reason')=='superseded_or_stale':
+        qualified=False
+        cio_memo=''
+        next_step='当前没有可展示的持仓判断。'
+    elif (projected := display_text(verdict)):
+        cio_memo = projected
+        next_step = projected
+    elif not qualified and verdict.get('decision_status') in ('REVIEW_REQUIRED','DATA_UNTRUSTED'):
+        cio_memo = '审核未通过，当前无法提供已核验的持仓方向。' if lang!='en' else 'Current exposure guidance is unavailable.'
     from openinvest.jobs.review_calc import confidence_display
     from openinvest.jobs.verdict_review import load_confidence_lookup
     _print_json({
@@ -372,7 +383,7 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
         "has_qualified_execution_amount":bool(qualified and actionable),
         "trade_authorized":False,
         "asset": target,
-        "verdict": verdict,
+        "verdict": public,
         **research_receipt(asset_result.get("input_health", {})),
         # 给用户看这个，不是 verdict.confidence（CIO 自报，只留档）——D10 P1
         "confidence_lookup": confidence_display(verdict, load_confidence_lookup(), with_raw=False),
@@ -400,8 +411,12 @@ def cmd_save_committee(args: argparse.Namespace) -> None:
     review_file=getattr(args,"reasoning_review_file",None)
     review_json=Path(review_file).read_text(encoding="utf-8") if review_file else None
     try:
-        _print_json(save_committee_transcript(args.symbol, raw, provider=provider, model=model,
-                                            context_id=getattr(args, "context_id", ""),reasoning_review_json=review_json))
+        response = save_committee_transcript(args.symbol, raw, provider=provider, model=model,
+                                            context_id=getattr(args, "context_id", ""),reasoning_review_json=review_json)
+        from openinvest.core.holder_direction import public_verdict
+        if isinstance(response.get('verdict'),dict):
+            response={**response,'verdict':public_verdict(response['verdict'],current=response.get('current_direction_valid',True))}
+        _print_json(response)
     except ValueError as e:   # CIO 解析不出裁决：不存档，退出码 1 让 agent 看见并重交
         _print_json({"status": "error", "error": str(e)})
         sys.exit(1)

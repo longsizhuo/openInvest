@@ -25,15 +25,15 @@ class CashSummary(BaseModel):
 
 
 class GoldHolding(BaseModel):
-    """黄金持仓 + 实时估值"""
+    """黄金持仓与期货汇率参考估值。"""
     grams: float = Field(..., description="持仓克数")
     avg_cost_cny_per_gram: float = Field(..., description="加权均价 CNY/g")
-    spot_cny_per_gram: Optional[float] = Field(None, description="实时现货价 CNY/g（yfinance）")
-    bank_cny_per_gram: Optional[float] = Field(None, description="渠道参考克价（含点差，渠道由 strategy.target_assets[GC=F] 决定）")
-    offset_pct: float = Field(0.0, description="渠道点差（spot → 实际买入克价的溢价）")
-    market_value_cny: Optional[float] = Field(None, description="持仓现值 CNY")
-    pnl_cny: Optional[float] = Field(None, description="浮盈 CNY")
-    is_stale: bool = Field(False, description="价格来自 DB 兜底（yfinance 不可用）")
+    spot_cny_per_gram: Optional[float] = Field(None, description="COMEX 黄金期货 (GC=F) × USD/CNY ÷ 31.1035 的人民币克价参考 (CNY/g)")
+    bank_cny_per_gram: Optional[float] = Field(None, description="换算参考 × (1 + 配置偏移) 的渠道估值 (CNY/g)。银行双边挂牌和账户实际成交价未知")
+    offset_pct: float = Field(0.0, description="渠道估值配置偏移的小数值")
+    market_value_cny: Optional[float] = Field(None, description="期货汇率换算参考 × 持仓克数 (CNY)")
+    pnl_cny: Optional[float] = Field(None, description="按期货汇率换算参考与账面均价计算的估算损益 (CNY)")
+    is_stale: bool = Field(False, description="行情来源陈旧或时点未核验，包括 DB 缓存兜底")
 
 
 class NDQHolding(BaseModel):
@@ -286,6 +286,10 @@ class CommitteeRunRequest(BaseModel):
             "（写 meta.json）+ 让 Macro 看到这些事件的结构化 brief；不影响 verdict "
             "解析逻辑。其他 caller 不需要传。"
         ),
+    )
+    source_request_id: Optional[str] = Field(
+        default=None, pattern=r"^[0-9a-f]{24}$",
+        description="Internal pending request ID for a Bank of Taiwan next-posting review.",
     )
 
 

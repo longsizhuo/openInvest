@@ -139,10 +139,10 @@ def get_regime_rules() -> RegimeRulesResponse:
             temperature=0.1,    # 更保守
             enable_tools=False,
             notes=[
-                "5 个 verdict: BUY / ACCUMULATE / HOLD / TRIM / SELL",
+                "裁决：BUY / ACCUMULATE / HOLD / TRIM / SELL / UNCLEAR",
                 "Sanity: confidence≥0.95+BUY → 自动降级 ACCUMULATE",
                 "Sanity: |alloc|>100k → clamp 到 ±100k",
-                "Sanity: 输入含 [WORKER_UNAVAILABLE] → 强制 HOLD + confidence≤0.4",
+                "必需角色输入不可用 → UNCLEAR，置信度与建议金额均为 0",
             ],
         ),
     ]
@@ -157,11 +157,11 @@ def get_regime_rules() -> RegimeRulesResponse:
             "4. range_bound (其他)",
             "5. unknown (数据不足 → 维持原计划)",
         ],
-        verdict_options=["BUY", "ACCUMULATE", "HOLD", "TRIM", "SELL"],
+        verdict_options=["BUY", "ACCUMULATE", "HOLD", "TRIM", "SELL", "UNCLEAR"],
         sanity_checks=[
             "confidence≥0.95 + verdict=BUY → 自动降级到 ACCUMULATE(0.6)",
             "|SUGGESTED_ALLOC_CNY| > 100,000 → clamp 到 ±100,000",
-            "输入含 [WORKER_UNAVAILABLE] → 强制 HOLD + confidence ≤ 0.4",
+            "必需角色输入不可用 → UNCLEAR，置信度与建议金额均为 0",
             "Risk=high_risk → 即便 Quant+Macro bullish 也最多 ACCUMULATE，禁 BUY",
             "CONCENTRATION > 60% → 任何加仓 ≤ dry_powder × 10%",
         ],

@@ -33,8 +33,11 @@ def test_actual_main_applies_scope_for_both_transports_and_never_spawns_schedule
     monkeypatch.setattr('sys.argv',['openinvest-mcp']+(['--http'] if http else []))
     names=[]
     def started():names.extend(tool.name for tool in asyncio.run(server.mcp.list_tools()))
+    async def stdio_started(proto):
+        names.extend(tool.name for tool in await server.mcp.list_tools())
     monkeypatch.setattr(server,'_serve_http',started)
-    monkeypatch.setattr(server.mcp,'run',started)
+    monkeypatch.setattr(server,'_claim_stdout_for_jsonrpc',object)
+    monkeypatch.setattr(server,'_run_stdio',stdio_started)
     monkeypatch.setattr(server,'_start_embedded_scheduler',lambda:pytest.fail('automation must not spawn other capabilities'))
     server.main()
     assert set(names)==server.AUTOMATION_ALLOWED_TOOLS

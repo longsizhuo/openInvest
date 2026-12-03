@@ -436,6 +436,181 @@ def test_committee_run_error_path(client, monkeypatch):
     assert "RuntimeError" in final["error"] and "LLM API down" in final["error"]
 
 
+@pytest.fixture
+def pending_next_bank_request(tmp_store, native_bank_session_clock):
+    from datetime import timedelta
+    import json
+
+    from openinvest.core.evidence_eligibility import digest
+    from openinvest.services.agent_queue import enqueue_committee
+    from openinvest.services.notification_outbox import NotificationOutbox
+    from openinvest.services.review_plans import observe_native_bank_quote
+    from tests.test_evidence_eligibility import approve
+    from tests.test_review_plans_quality import BANK_GOLD, _bank_quote, _bound_family_plan, _next_posting_spec
+
+    clock = native_bank_session_clock
+    expiry = clock[0] + timedelta(minutes=3)
+    _bound_family_plan(
+        tmp_store, _next_posting_spec(expiry), {"event_brief": ""},
+        symbol=BANK_GOLD, now=clock[0] - timedelta(minutes=1),
+    )
+    quote = _bank_quote(clock[0], origin="live")
+    approve(tmp_store.data_root, "native_bank_quote:" + digest(quote), quote)
+    triggered = observe_native_bank_quote(tmp_store, BANK_GOLD, quote, now=clock[0])
+    notice_id = triggered["notification_id"]
+    with NotificationOutbox(tmp_store).connection() as db:
+        row = db.execute("SELECT payload FROM notifications WHERE id=?", (notice_id,)).fetchone()
+    payload = json.loads(row["payload"])
+    source = {key: payload[key] for key in ("plan_scope", "plan_symbol", "plan_causes", "plan_bindings")}
+    request_id = enqueue_committee(
+        [BANK_GOLD], [], request_key="synthetic-next-bank-request", memory_root=tmp_store.root,
+        plan_source=source, valid_until=payload["followup"]["valid_until"], source_notification_id=notice_id,
+    ).removeprefix("queued:")
+    return BANK_GOLD, request_id, clock, expiry, triggered["plan_id"]
+
+
+@pytest.mark.parametrize("condition", ["current", "expired", "superseded", "other_symbol", "unknown_request", "wrong_events"])
+def test_committee_run_requires_current_next_bank_request(client, tmp_store, monkeypatch, pending_next_bank_request, condition):
+    from datetime import timedelta
+    import time
+
+    from openinvest.core import committee_runner
+    from tests.test_review_plans_quality import _bound_family_plan
+
+    symbol, request_id, clock, expiry, previous = pending_next_bank_request
+    calls = []
+
+    def run(*, symbols, before_model, **_):
+        before_model()
+        calls.append(symbols)
+        return {"symbols": symbols, "asset_committees": {}}
+
+    monkeypatch.setattr(committee_runner, "run_committee_session", run)
+    if condition == "expired":
+        clock[0] = expiry
+    if condition == "superseded":
+        from openinvest.services.agent_queue import bind_context_requests
+        from openinvest.services.review_plans import plan_brief
+
+        brief = plan_brief(tmp_store, symbol)
+        bound = bind_context_requests(tmp_store.root, symbol, "", clock[0].isoformat(),
+                                      source_plan_bindings=brief.plan_bindings)
+        assert [item["request_id"] for item in bound] == [request_id]
+        new_plan = {
+            "conditions": [{"metric": "bank_ask", "op": "<=", "value": 300, "unit": "CNY/g"}],
+            "logic": "all", "expires_at": (expiry + timedelta(minutes=2)).isoformat(),
+            "change_reason": "Require a cheaper native ask.", "replaces_plan_id": previous,
+        }
+        inputs = {"event_brief": "", "trigger_requests": bound,
+                  "source_plan_bindings": brief.plan_bindings, "source_plan_refs": brief.plan_refs}
+        assert _bound_family_plan(tmp_store, new_plan, inputs, symbol=symbol, now=clock[0])["plan_id"] != previous
+    body = {
+        "symbols": ["NDQ.AX"] if condition == "other_symbol" else [symbol],
+        "source_request_id": "f" * 24 if condition == "unknown_request" else request_id,
+        "event_ids": ["unbound"] if condition == "wrong_events" else [],
+    }
+    response = client.post("/api/committee/run", json=body)
+    assert response.status_code == 200
+    until = time.monotonic() + 5
+    while time.monotonic() < until:
+        status = client.get(response.json()["poll_url"]).json()
+        if status["status"] in ("done", "error"):
+            break
+        time.sleep(0.01)
+
+    if condition == "current":
+        assert status["status"] == "done" and calls == [[symbol]]
+    else:
+        assert status["status"] == "error" and calls == []
+        assert "Bank of Taiwan next-posting request" in status["error"]
+
+
+def test_next_bank_request_expired_during_market_prepare_never_starts_macro(client, monkeypatch, pending_next_bank_request):
+    import time
+
+    from openinvest.core.runner import session
+
+    symbol, request_id, clock, expires, _ = pending_next_bank_request
+    provider_calls = []
+
+    def market_input():
+        clock[0] = expires
+        return {}
+
+    monkeypatch.setattr(session, "resolve_event_brief_multi", lambda _: "")
+    monkeypatch.setattr(session, "get_macro_data", market_input)
+    monkeypatch.setattr(session, "run_macro_view", lambda *args, **kwargs: provider_calls.append("macro"))
+    response = client.post("/api/committee/run", json={"symbols": [symbol], "source_request_id": request_id})
+    assert response.status_code == 200
+    until = time.monotonic() + 5
+    while time.monotonic() < until:
+        result = client.get(response.json()["poll_url"]).json()
+        if result["status"] in ("done", "error"):
+            break
+        time.sleep(0.01)
+    assert result["status"] == "error"
+    assert "expired, superseded, or unavailable" in result["error"]
+    assert provider_calls == []
+
+
+def test_next_bank_request_uses_exact_reassessment_slot(tmp_store, monkeypatch, native_bank_session_clock):
+    from datetime import timedelta
+
+    from openinvest.connectors.web_api.routers import committee
+    from openinvest.services import review_plans
+    from openinvest.services.agent_queue import enqueue_committee
+    from openinvest.services.notification_outbox import NotificationOutbox
+    from tests.test_review_plans_quality import BANK_GOLD, _bank_quote
+
+    clock = native_bank_session_clock
+    expiry = clock[0] + timedelta(minutes=3)
+    record = {
+        "plan_id": "a" * 32, "symbol": BANK_GOLD, "purpose": "reassessment", "state": "triggered",
+        "spec": {"next_bank_posting": True, "expires_at": expiry.isoformat()},
+        "trigger_observation": {"quote": _bank_quote(clock[0], origin="live"), "evidence_mode": "live"},
+    }
+    slot = review_plans._key(BANK_GOLD, "reassessment")
+    tmp_store.state_set(slot, record)
+    monkeypatch.setattr(committee, "MemoryStore", lambda: tmp_store)
+    monkeypatch.setattr(review_plans, "plan_qualification", lambda *_args, **_kwargs: {"allowed": True})
+    binding = review_plans._notice_binding(record)
+    source = {
+        "plan_scope": NotificationOutbox(tmp_store).scope, "plan_symbol": BANK_GOLD,
+        "plan_bindings": [binding], "plan_causes": [[record["plan_id"], "triggered"]],
+    }
+    request_id = enqueue_committee(
+        [BANK_GOLD], [], request_key="synthetic-reassessment-request", memory_root=tmp_store.root,
+        plan_source=source, valid_until=expiry.timestamp(), source_notification_id="b" * 64,
+    ).removeprefix("queued:")
+
+    committee._require_next_bank_request(request_id, [BANK_GOLD], [])
+
+    unrelated = {**record, "purpose": "review"}
+    tmp_store.state_set(review_plans._key(BANK_GOLD, "review"), unrelated)
+    tmp_store.state_set(slot, {**record, "plan_id": "c" * 32})
+    with pytest.raises(ValueError, match="expired, superseded, or unavailable"):
+        committee._require_next_bank_request(request_id, [BANK_GOLD], [])
+
+
+def test_direct_trigger_forwards_only_supplied_source_request_id(monkeypatch):
+    from types import SimpleNamespace
+
+    from openinvest.services.event_trigger import _trigger_committee
+
+    bodies = []
+
+    def post(*args, json, **kwargs):
+        bodies.append(json)
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"task_id": "synthetic"})
+
+    monkeypatch.setattr("requests.post", post)
+    monkeypatch.setattr("openinvest.utils.llm.reasoning_by_agent", lambda: False)
+    assert _trigger_committee(["NDQ.AX"], ["event"]) == "synthetic"
+    assert _trigger_committee(["BOT-CNY-GOLD"], [], source_request_id="a" * 24) == "synthetic"
+    assert "source_request_id" not in bodies[0]
+    assert bodies[1]["source_request_id"] == "a" * 24
+
+
 def test_committee_status_404(client):
     r = client.get("/api/committee/nonexistent_task_xyz")
     assert r.status_code == 404
