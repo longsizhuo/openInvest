@@ -132,7 +132,7 @@ def run_committee_for_symbol(
     # 1. 拉 strategy 找 target（顾问模式跳过持仓校验）
     requested_symbol = symbol
     _advisory = is_advisory_mode()
-    from openinvest.core.decision_evidence import preparation_state
+    from openinvest.core.decision_evidence import preparation_state, utc_now
     from openinvest.core.memory_store import MemoryStore
     prepared_state = None if _advisory else preparation_state(MemoryStore().root)
     pm = PortfolioManager()
@@ -148,7 +148,7 @@ def run_committee_for_symbol(
 
     forecast_evaluation = None
     if forecast_request is not None:
-        from openinvest.core.decision_evidence import code_version, utc_now
+        from openinvest.core.decision_evidence import code_version
         from openinvest.core.evaluation_protocol import prepare_forecast_evaluation
         from openinvest.utils.llm import get_llm_config_safe
 
@@ -370,7 +370,7 @@ def run_committee_for_symbol(
         market_data = add_gold_reference_history(market_data, symbol, df, pm.store, fetch=get_history_data)
         market_data, jd_gold_quote = add_jd_gold_market_quote(market_data, target, position_facts, pm.store)
         portfolio_summary += existing_plans
-        from openinvest.core.decision_evidence import prepare_context, market_snapshot, utc_now
+        from openinvest.core.decision_evidence import prepare_context, market_snapshot
         from openinvest.services.agent_queue import bind_context_requests
         from openinvest.utils.llm import get_llm_config_safe
         trigger_requests = bind_context_requests(
@@ -379,7 +379,9 @@ def run_committee_for_symbol(
         portfolio_summary = add_private_bank_cost_review(portfolio_summary, trigger_requests)
         if df.attrs.get("native_bank_quote") is not None:
             input_health["native_bank_quote"] = df.attrs["native_bank_quote"]
+        input_health['analysis_as_of'] = utc_now().isoformat()
         context = prepare_context(pm.store.root, symbol, {
+            "analysis_as_of": input_health['analysis_as_of'],
             "asset": target, "market_data": market_data, "macro_view": macro_view,
             **({"jd_gold_market_quote": jd_gold_quote} if jd_gold_quote is not None else {}),
             **({"named_gold_close": named_gold_close} if named_gold_close is not None else {}),
@@ -413,6 +415,7 @@ def run_committee_for_symbol(
                         "config_sha256": context["config_sha256"]}
     else:
         position_facts = load_position_facts(symbol, pm, None, df, current_price, advisory=True)
+        input_health['analysis_as_of'] = utc_now().isoformat()
 
     # 6. 跑多轮辩论 + CIO
     # 顾问模式不落 transcript 到真实 memory——群聊问的资产多半不在用户 target_assets

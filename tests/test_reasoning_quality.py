@@ -62,9 +62,9 @@ def test_previous_model_direction_cannot_become_account_evidence_without_an_acti
     sources = proposal_sources({"portfolio_summary": f"{accounts}\n\n=== PREVIOUS COMMITTEE DIRECTION ===\n{previous}"}, {})
     assert sources["account"]["text"] == accounts
     assert sources["model_plans"]["text"] == "not_provided"
-    assert sources["prior_decision"] == {
-        "kind": "prior_model_advice_not_current_evidence_or_execution", "text": previous,
-    }
+    assert sources["prior_decision"]["text"] == previous
+    assert sources["prior_decision"]["evidence_class"] == "model_assumption"
+    assert sources["model_plans"]["evidence_class"] == "research_plan"
 
 
 def test_current_and_audit_only_plans_stay_distinct_from_an_earlier_verdict():
@@ -366,3 +366,105 @@ def test_note_channel_cannot_declare_a_changed_fact_or_authority_as_harmless():
         'basis_refs':[{'source_id':'market','quote':'RVOL 0.71'}],'explanation':'Synthetic invalid note.',
         'changes_asserted_fact':True,'changes_evidence_independence':False,'changes_user_authority':False}]
     assert parse_review(json.dumps(raw),req)['status']=='invalid_response'
+
+
+def test_account_and_scenario_witnesses_bind_to_separate_original_fields():
+    from openinvest.core.committee.reasoning_quality import proposal_sources
+
+    proposal = {"fields": {"alternatives": [{"assumptions": "本月用户没有用款需求。"}],
+                           "risk_review_plan": {"conditions": [
+                               {"metric": "bank_bid", "unit": "CNY/g", "op": "<", "value": 712}]},
+                           "scenario_analysis": [{"currency": "CNY", "unit": "g", "target_price": 700}]},
+                "memo": "市场可能继续下跌。"}
+    sources = proposal_sources({"position_facts": {"symbol": "BOT-CNY-GOLD",
+        "future_cash_need": {"value": 500, "currency": "CNY", "unit": "CNY", "status": "qualified",
+                             "scope": "本月", "visible_at": "2026-11-01T00:00:00Z", "source_ref": "declared:need"}}}, {})
+    req = make_request(sources=sources, proposal=proposal)
+    need = req["sources"]["account.future_cash_need"]
+    assert need["evidence_class"] == "account_fact"
+    assert need["dimensions"]["currency"] == "CNY"
+    assert need["dimensions"]["available_at"] == "2026-11-01T00:00:00Z"
+    assert req["sources"]["account.loss_budget"]["value"]["status"] == "unknown"
+    assert req["sources"]["scenario_analysis.0"]["evidence_class"] == "model_assumption"
+    condition = req["sources"]["risk_review_plan.conditions.0"]
+    assert condition["evidence_class"] == "research_plan" and condition["dimensions"]["side"] == "bank_bid"
+    assert condition["dimensions"]["observed_at"] is None
+    claim = proposal["fields"]["alternatives"][0]["assumptions"]
+    proof = '"value": 500'
+    report = parse_review(json.dumps(response(req, [{"code": "invented_user_constraint", "blocking": True,
+        "assertion_scope": "constraint_authority", "claim_quote": claim,
+        "basis_refs": [{"source_id": "account.future_cash_need", "quote": proof}]}])), req)
+    assert report["status"] == "failed"
+    witness, = report["issue_bindings"]
+    assert witness["claim_path"] == "proposal.fields.alternatives.0.assumptions"
+    assert claim[witness["claim_start"]:witness["claim_end"]] == claim
+    ref, = witness["basis"]
+    assert need["text"][ref["source_start"]:ref["source_end"]] == proof
+
+
+def test_json_serialization_artifacts_cannot_supply_a_proposal_quote():
+    req = request()
+    issue = {"code": "source_misquotation", "blocking": True, "claim_quote": '", "wire": "',
+             "basis_refs": [{"source_id": "market", "quote": "RVOL 0.71"}]}
+    assert parse_review(json.dumps(response(req, [issue])), req)["error"] == "review_claim_reference"
+
+
+def test_zero_position_and_cash_cover_only_the_named_product_currency_and_ledger():
+    from openinvest.core.committee.account_claims import unsupported_account_claims
+
+    zero = {"status": "verified_zero", "value": 0, "source_ref": "ledger:sample"}
+    account = {"ledger_domain": "client_reported", "symbol": "AAPL", "quantity": {**zero, "product": "AAPL"},
+               "cash": {"USD": zero, "CNY": {**zero, "status": "qualified", "value": 10}}}
+    for text in ("用户未持有该标的。", "用户未持有 AAPL。", "账户USD现金为零。"):
+        assert unsupported_account_claims(text, {}, account) == []
+    for text, field in (("用户没有持仓。", "quantity"), ("用户未持有该标的 NVDA。", "quantity"),
+                        ("账户现金为零。", "cash"), ("账户CNY现金为零。", "cash"),
+                        ("账户USD现金为零且CNY也为零。", "cash"), ("账户估值为零。", "valuation")):
+        assert [e["field"] for e in unsupported_account_claims(text, {}, account)] == [field]
+    paper = {**account, "ledger_domain": "paper_simulation"}
+    assert unsupported_account_claims("纸面账户USD现金为零。", {}, paper) == []
+    assert unsupported_account_claims("账户USD现金为零。", {}, paper)[0]["field"] == "cash"
+
+
+@pytest.mark.parametrize("memo", [
+    "用户无持仓数据。", "无现金需求信息。", "目前没有流动性需求被提供。",
+    "不能反推用户可承受亏损或仓位上限。", "公司的资金需求并不能证明用户能承受进一步亏损。",
+    "The company has no cash needs. We need to confirm whether the user can bear this loss.",
+    "如果用户没有用款需求，再评估持有。", "资产流动性充足，个人用款日程待确认。",
+])
+def test_evidence_gaps_and_public_conditions_do_not_assign_private_values(memo):
+    from openinvest.core.committee.account_claims import unsupported_account_claims
+    assert unsupported_account_claims(memo, {}, {}) == []
+
+
+def test_late_account_declaration_cannot_support_a_review_or_reach_the_verifier():
+    from openinvest.core.committee.reasoning_quality import proposal_sources
+    from openinvest.core.evidence_eligibility import digest
+
+    snapshot = {"symbol": "TEST", "future_cash_need": {"value": 918273.0, "currency": "CNY", "status": "qualified",
+                "scope": "December", "source_ref": "late-declaration", "visible_at": "2027-01-01T00:00:00Z"}}
+    snapshot["position_ref"] = digest(snapshot)
+    sources = proposal_sources({"analysis_as_of": "2026-12-01T00:00:00Z", "position_facts": snapshot}, {})
+    assert sources["account.future_cash_need"]["value"]["status"] == "unknown"
+    req = make_request(sources=sources, proposal={"fields": {}, "memo": "The user has no cash needs."})
+    assert "918273" not in json.dumps(req)
+    errors = req["sources"]["scenario_math"]["value"]["errors"]
+    assert [(err["field"], err["source_id"]) for err in errors] == [("future_cash_need", "account.future_cash_need")]
+    assert snapshot["future_cash_need"]["value"] == 918273.0
+
+
+def test_verifier_witness_offset_selects_the_quoted_posting():
+    from openinvest.core.committee.reasoning_quality import proposal_sources
+
+    quote = "bank bid 700.0 CNY/g"
+    line = "2026-11-09T10:00:00+08:00 | bank bid 700.0 CNY/g | bank ask 702.0 CNY/g"
+    tape = line + "\n" + line.replace("10:00:00", "11:00:00")
+    req = make_request(sources=proposal_sources({"market_data": tape}, {}),
+                       proposal={"memo": "The second bank bid was higher."})
+    start = tape.rindex(quote)
+    issue = {"code": "source_misquotation", "blocking": True, "claim_quote": req["proposal"]["memo"],
+             "basis_refs": [{"source_id": "market", "quote": quote, "source_start": start}]}
+    result = parse_review(json.dumps(response(req, [issue])), req)
+    assert result["issue_bindings"][0]["basis"][0]["dimensions"]["observed_at"] == "2026-11-09T11:00:00+08:00"
+    issue["basis_refs"][0]["source_start"] += 1
+    assert parse_review(json.dumps(response(req, [issue])), req)["error"] == "review_basis_reference"

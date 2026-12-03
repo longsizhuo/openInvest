@@ -31,7 +31,8 @@ def no_trade_price_scenario(position, target_price, currency, unit):
     if not number(target_price) or target_price<0:
         raise ValueError('scenario_target_price_invalid')
     q=quantity.get('value');p=quote.get('price');c=cost.get('value')
-    q_ok=quantity.get('status')=='qualified' and number(q) and bool(quantity.get('source_ref')) and quantity.get('unit')==unit
+    q_ok=((quantity.get('status')=='qualified' or (quantity.get('status')=='verified_zero' and q==0)) and number(q)
+          and bool(quantity.get('source_ref')) and quantity.get('unit')==unit)
     p_ok=(quote.get('status')=='qualified' and number(p) and p>0 and bool(quote.get('source_ref'))
           and quote.get('currency')==currency and quote.get('unit')==unit)
     c_ok=(cost.get('status')=='qualified' and number(c) and c>=0 and bool(cost.get('source_ref'))

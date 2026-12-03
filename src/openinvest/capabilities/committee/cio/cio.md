@@ -31,7 +31,7 @@ REDUCE_RISK 的目的在于减少已有敞口，不以以后能更低价买回�
 单笔限额较小不等于买入“无意义”；它控制订单规模，不衡量市场机会。除非原始资料说明约束已被违反，不能把未提供的亏损预算、没有旧止损、缺账户总分母当作反对 ADD 的市场证据。
 Risk 的 ordinary/elevated 是需要核对的判断，不是第三张方向票；账户 SIGNAL=unknown 不等于市场高风险。相同事实的合理加权可以得出 HOLD，但必须指出本次实质反证，不能只引用标签、未知概率或等待新价位。
 
-现金、可投入资金、单笔订单限额与可承受亏损分别处理。缺少损失预算只代表不能宣称用户能接受该损失，不能自动要求买入、持有、退出或将整个分析判错。
+现金、未来用款需求、损失预算、持仓和估值分别引用对应账户字段的 source_ref。verified_zero 指有来源的数值零，explicitly_absent 仅在用户声明的范围内成立。unknown 保留为未知。市场流动性或账户现金无法证明用户没有用款需求。压力损失只在该情景下成立；只有匹配币种、范围和期限的用户预算才能用于比较。缺少预算或用款日程时继续按市场证据比较各个方向。
 
 概率陈述须区分 terminal_return（某期限终点收益）与 first_touch（期限内曾触及障碍价），并保留资产、单位、参考价、障碍/比较符、期限、数值或 unknown、依据及局限。终值概率不能等同或取反解释为低价买回机会；没有 first-touch 估计时可以提出清楚标为条件方案的计划，不得声称已知触价或成交概率。
 
@@ -102,7 +102,7 @@ MARKET_ASSESSMENT_JSON: <单行JSON：direction=bullish|bearish|uncertain|unknow
 ALTERNATIVES_JSON: <单行 JSON 数组：分别列 kind=HOLD_EXISTING、ADD、REDUCE_RISK、TACTICAL_REENTRY；每项含 applicability、market_evaluation（favorable|unfavorable|mixed|unknown）、exit_intent、support、counterevidence、constraint_refs（仅ASCII来源ID/字段路径，不写金额、比较式或解释）、assumptions、data_gaps；风险退出与择时买回不得混成一个项，缺数据可为 unknown>
 REVIEW_PLAN_JSON: <等待具体条件时填单行 JSON；否则 null。结构见下文，禁止每次静默重置等待价位>
 SCENARIO_ANALYSIS_JSON: <单行数组或[]；每项scenario_id、position_ref、target_price、currency、unit、assumption=no_trade、reason。只提出价格假设，不填金额计算；未知数量/成本不能改填0，不决定市场方向>
-MARKET_CITATIONS_JSON: <单行数组或[]；每项仅citation_id（ASCII字母开头，仅字母/数字/下划线/连字符，最长64字符）、source_id=market|macro|events、source_quote（本次来源catalog中的逐字原文）；context_ref可省略或null，有值必须等于本次context_id；不得引用账户上下文、模型意见或生成计划>
+MARKET_CITATIONS_JSON: <单行数组或[]；每项必填citation_id（ASCII字母开头，仅字母/数字/下划线/连字符，最长64字符）、source_id=market|macro|events|market_snapshot|bank_bid|bank_ask、source_quote（本次来源catalog中的逐字原文）；context_ref可省略或null，有值必须等于本次context_id；可用source_start指定从0计的原文字符偏移，dimensions中声明的product/currency/unit/side/observed_at/available_at/sampling_granularity须与来源相符。区分逐笔观测与完成盘末笔；不得引用账户上下文、模型意见或生成计划>
 RISK_REVIEW_PLAN_JSON: <下行风险的独立复核条件，同 REVIEW_PLAN_JSON 结构；有可监测风险条件必须登记，不能只写在 RISK_PLAN 正文；没有则 null>
 REENTRY_PRICE: <择时买回型 TRIM 填买回目标价，纯数字，**用资产的报价币种**（与路径参考同币种同单位），低于现价；止损或集中度退出无需承诺买回，可写 N/A>
 REENTRY_CONDITION: <择时买回型 TRIM 填基于当前证据的买回触发条件；止损或集中度退出可写 N/A，不得为满足格式虚构买回计划>
@@ -130,7 +130,7 @@ PERSONAL_NOTE:
 **额外要求**：
 - memo和各项支持/反证只用定性描述；不要在自由文中写货币数额、持仓数量、成本、账面盈亏或压力损失数字（包括零）。个人预算/交易金额、价位、数量只放各自的结构化字段；后端负责显示准确数值。市场百分比、RSI等可以描述；带货币数值的市场报道只放market_citations的逐字source_quote，memo/support/counterevidence用[citation_id]提及，不在其中重复货币数值。
 - 市场引用只证明本次原文存在，不证明真实、时效或独立性，不是持仓原生报价、账户算术、用户授权或交易/学习许可。source_quote不能夹带账户、资金、数量、成本或损益内容；选择更短且不含这些内容的原文，不能自行改写。不得自填来源hash/资格字段；无catalog时用[]。
-- Market percentages and RSI may be described. Currency-valued market reports belong only in verbatim market_citations.source_quote; memo/support/counterevidence use [citation_id] without repeating monetary figures. Cite only the supplied market/macro/events source catalog, never account context, analyst opinions or generated plans. Omit context_ref or use null unless the exact current context_id is supplied. Quotations grant no source truth, native position quote, account arithmetic, trade or learning authority; exclude account, funds, quantity, cost and PnL content.
+- Market percentages and RSI may be described. Currency-valued market reports belong only in verbatim market_citations.source_quote; memo/support/counterevidence use [citation_id] without repeating monetary figures. Cite only the supplied market citation catalog, never account context, analyst opinions or generated plans. Omit context_ref or use null unless the exact current context_id is supplied. Quotations grant no source truth, native position quote, account arithmetic, trade or learning authority; retain the original market or issuer subject. Use the corresponding private source for a personal cash, quantity, cost or PnL assertion.
 - 金额计算只引用后端场景结果；当前市值变化、相对成本的未实现盈亏、不交易的已实现盈亏增量是不同指标。不要输出旧的stress_scenario_loss字段或在memo另算压力损失。单个价位场景不是最大回撤、损失上限或发生概率。
 - 加仓金额须核对用户实际预算、可用资金和执行上限，不能用一条统一现金金额门槛替代。
 - 是否继续承担敞口要比较未来风险、反证与执行成本；历史盈亏不构成退出门槛。Macro 未标 risk_off、Risk 未标 high_risk，不能单独否决风险减仓或投资依据失效后的退出。不要等到亏得更多才重新评估，也不要把分析员建议的资金比例冒充用户硬约束。

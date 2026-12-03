@@ -169,6 +169,18 @@ def protocol_field(line):
     return None
 
 
+def proposal_text_fields(value, path):
+    """Yield each original string and its location without serializing JSON punctuation."""
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, dict):
+        for name, item in value.items():
+            yield from proposal_text_fields(item, f"{path}.{name}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from proposal_text_fields(item, f"{path}.{index}")
+
+
 class DuplicateCioJSONField(ValueError):
     pass
 

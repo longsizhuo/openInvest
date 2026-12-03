@@ -78,7 +78,10 @@ class CommitteeReport:
     def to_cio_brief(self) -> str:
         """组装给 CIO 看的输入 - 含 cross-challenge round 后的调整"""
         from openinvest.core.committee.evidence import cio_source_context, research_context
-        from openinvest.services.position_facts import market_reference_context, position_facts_context, position_scenario_context
+        from openinvest.services.position_facts import (
+            market_reference_context, position_facts_context, position_inputs_at, position_scenario_context,
+        )
+        position = position_inputs_at(self.position_facts, self.analysis_as_of)
         lines = [
             f"=== ASSET: {self.asset.get('display_name', self.asset.get('symbol'))} ===",
             cio_source_context(self.market_data, self.regime_brief, self.analysis_as_of,
@@ -86,11 +89,11 @@ class CommitteeReport:
                                historical_qualification=self.historical_qualification) + research_context(self.research_view),
             f"\n=== MACRO STRATEGIST (跨资产共享) ===\n{self.macro_view}",
         ]
-        if self.position_facts:
-            lines.append(position_facts_context(self.position_facts))
+        if position:
+            lines.append(position_facts_context(position))
         if self.market_reference:
             lines.append(market_reference_context(self.market_reference)
-                         + position_scenario_context(self.position_facts, self.market_reference))
+                         + position_scenario_context(position, self.market_reference))
         # 确定性事实块（必须纳入推理，非投票）：估值 + 情绪表盘
         if self.valuation_brief:
             lines.append(
@@ -182,6 +185,9 @@ def run_committee(
               - "converged" (提前退出)
               - "cio_start" / "cio_done"
     """
+    from openinvest.core.committee.scenarios import market_citation_catalog, visible_market_reference
+    cutoff = (input_health or {}).get("analysis_as_of") or (input_health or {}).get("prepared_at")
+    market_reference = visible_market_reference(market_reference, cutoff, (input_health or {}).get("native_bank_quote"))
     sym = asset["symbol"]
 
     def emit(phase: str, **extra: Any) -> None:
@@ -201,7 +207,7 @@ def run_committee(
         sentiment_brief=sentiment_brief,
         valuation_brief=valuation_brief,
         regime_brief=regime_brief,
-        analysis_as_of=(input_health or {}).get("prepared_at"),
+        analysis_as_of=cutoff,
         source_macro_data=source_macro_data,
         source_event_brief=source_event_brief,
         historical_qualification=historical_qualification or {},
@@ -284,10 +290,12 @@ def run_committee(
     from openinvest.core.committee.evidence import (
         execution_constraints_context, risk_market_handoff, risk_opening_context, risk_rebuttal_context,
     )
+    from openinvest.services.position_facts import position_inputs_at
     constraint_context=execution_constraints_context(single_invest_cap,execution_constraint_facts)
     risk_input_r1=risk_opening_context(asset,market_data,portfolio_summary,prior_insights=prior_insights,
         regime_brief=regime_brief,sentiment_brief=sentiment_brief,historical_qualification=historical_qualification,
-        single_invest_cap=single_invest_cap,execution_constraint_facts=execution_constraint_facts,position_facts=position_facts)
+        single_invest_cap=single_invest_cap,execution_constraint_facts=execution_constraint_facts,
+        position_facts=position_inputs_at(position_facts, cutoff))
     if forecast_evaluation:
         market_question = (
             "\n\n=== REGISTERED MARKET QUESTION ===\n"
@@ -418,8 +426,10 @@ def run_committee(
     # CIO 看完整辩论历史（不只是最后一轮），让它能识别 agent 是否在讨论中漂移
     cio_brief = report.to_cio_brief()
     cio_brief+="\n\n"+constraint_context
-    from openinvest.core.committee.scenarios import market_citation_catalog
-    citation_sources=market_citation_catalog({'market_data':market_data,'macro_data':source_macro_data,'event_brief':source_event_brief})
+    market_inputs = {'market_data': market_data, 'macro_data': source_macro_data, 'event_brief': source_event_brief,
+                     'market_reference': market_reference, 'native_bank_quote': (input_health or {}).get('native_bank_quote'),
+                     'analysis_as_of': report.analysis_as_of}
+    citation_sources = market_citation_catalog(market_inputs)
     cio_brief+='\n\n=== MARKET CITATION CATALOG ===\n'+json.dumps({
         'context_ref':(input_health or {}).get('context_id'),'sources':citation_sources},ensure_ascii=False,sort_keys=True)
     if named_gold_close is not None:
@@ -517,7 +527,7 @@ def run_committee(
     from openinvest.core.committee.scenarios import validate_scenarios,apply_scenario_validation,proposed_scenarios,render_scenarios
     scenario_check=validate_scenarios(position_facts,proposed_scenarios(cio_parsed),memo=report.cio_memo,
         context_id=(input_health or {}).get('context_id'),fields=cio_parsed.get('_raw_proposal'),market_reference=market_reference,
-        market_sources=citation_sources)
+        market_sources=citation_sources, analysis_as_of=cutoff)
     if duplicate_cio_json:
         scenario_check['errors'].append({'code':'duplicate_cio_json_key'})
         scenario_check['status']='invalid'
@@ -532,11 +542,11 @@ def run_committee(
     for round_number, (quant, risk) in enumerate(zip(quant_history, risk_history, strict=True), start=1):
         analyst_sections[f"QUANT_R{round_number}"] = quant
         analyst_sections[f"RISK_R{round_number}"] = risk
-    request=make_request(sources=proposal_sources({"market_data":market_data,"macro_data":source_macro_data,
-        "event_brief":source_event_brief,"regime_brief":regime_brief,"portfolio_summary":portfolio_summary,
+    request=make_request(sources=proposal_sources({**market_inputs,
+        "regime_brief":regime_brief,"portfolio_summary":portfolio_summary,
         "path_reference":reentry_reference,"valuation_brief":valuation_brief,"sentiment_brief":sentiment_brief,
-        "single_invest_cap":single_invest_cap,"execution_constraint_facts":execution_constraint_facts,"analysis_as_of":report.analysis_as_of,
-        "historical_qualification":historical_qualification,"position_facts":position_facts,"market_reference":market_reference,
+        "single_invest_cap":single_invest_cap,"execution_constraint_facts":execution_constraint_facts,
+        "historical_qualification":historical_qualification,"position_facts":position_facts,
         "forecast_evaluation":forecast_evaluation, "named_gold_close":named_gold_close,
         "research_view":research_view,
         "context_id":(input_health or {}).get("context_id")},

@@ -20,10 +20,12 @@ CHANNEL = "浙商积存金"
 @pytest.fixture
 def proxy_source(monkeypatch):
     store = MemoryStore()
-    store.write("user", "user", {"risk_tolerance": "Balanced", "base_currency": "CNY"}, "Synthetic")
+    store.write("user", "user", {"risk_tolerance": "Balanced", "base_currency": "CNY", "updated": NOW.isoformat(),
+        "future_cash_need": {"status": "explicitly_absent", "scope": "December 2026 withdrawals"}}, "Synthetic")
     store.write("strategy", "strategy", {"target_assets": [{"symbol": SYMBOL, "display_name": "Synthetic gold"}]}, "Synthetic")
     store.write("portfolio", "portfolio", {
         "schema_version": 2,
+        "updated": NOW.isoformat(),
         "cash": {"CNY": 10000.0},
         "ledger_domain": "client_reported",
         "holdings": [{
@@ -60,6 +62,9 @@ def _assert_position_and_market(result, pricing):
     assert (result["market_reference"]["price"], result["market_reference"]["currency"],
             result["market_reference"]["unit"]) == (4000.0, "USD", "oz")
     position = result["position_facts"]
+    assert position["future_cash_need"]["status"] == "explicitly_absent"
+    assert position["loss_budget"]["status"] == position["valuation"]["status"] == "unknown"
+    assert position["cash"]["CNY"]["status"] == "qualified"
     assert (position["quantity"]["value"], position["quantity"]["unit"]) == (20.0, "g")
     assert (position["cost"]["value"], position["cost"]["currency"], position["cost"]["unit"]) == (700.0, "CNY", "g")
     assert position["quote"]["price"] is None and position["quote"]["status"] == "unknown"
@@ -112,9 +117,11 @@ def test_normal_entry_uses_reference_only_for_portfolio_valuation(monkeypatch, p
 
     coord = coordinator.prepare_committee_brief(SYMBOL)
     _assert_position_and_market(coord, pricing)
+    assert coord["position_facts"] == captures[0]["position_facts"]
     direct_brief = CommitteeReport(asset={"symbol": SYMBOL}, position_facts=captures[0]["position_facts"],
                                    market_reference=captures[0]["market_reference"]).to_cio_brief()
     for prompt in (direct_brief, coord["prompts"]["cio"]):
+        assert coord["position_facts"]["future_cash_need"]["source_ref"] in prompt
         assert prompt.count("=== GOLD HOLDER SCENARIO UNITS ===") == 1
         assert 'currency="CNY" and unit="g"' in prompt
         assert "COMEX USD/oz levels are market evidence only" in prompt

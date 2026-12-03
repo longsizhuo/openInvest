@@ -1661,3 +1661,132 @@ def test_per_unit_average_cost_identity_does_not_bind_a_current_private_cost_rel
     for separator in ("，", "。", "；", "。 "):
         assert "market_citation_account_reference_forbidden" in codes(
             "本次挂牌卖出价低于已核纸面含费均价" + separator + formula)
+
+
+def test_citation_error_preserves_an_independent_bound_market_observation():
+    result = validate([citation(), citation(citation_id="unbound", source_quote="A different price.")],
+                      memo="能源市场压力来自[oil_report]，我的账户现金为[oil_report]。")
+    assert [row["citation_id"] for row in result["market_citation_validation"]["citations"]] == ["oil_report"]
+    assert "oil_report" in render_market_citations(result)
+    assert "A different price" not in render_market_citations(result)
+    assert {error["code"] for error in result["errors"]} == {
+        "market_citation_quote_not_in_source", "market_citation_account_reference_forbidden"}
+    claim, = (error["claim_quote"] for error in result["errors"] if "claim_quote" in error)
+    assert claim == "我的账户现金为[oil_report]。"
+
+
+def test_source_location_selects_the_public_occurrence_without_laundering_a_private_one():
+    excerpt = "Gold at USD 39/oz."
+    text = f"客户账户：{excerpt}\n{excerpt}"
+    sources = market_citation_catalog({"market_data": text})
+    item = citation(source_id="market", source_quote=excerpt)
+    assert validate_market_citations([item], market_sources=sources)["errors"]
+    result = validate_market_citations([{**item, "source_start": text.rindex(excerpt)}], market_sources=sources)
+    row, = result["citations"]
+    assert not result["errors"]
+    assert text[row["source_start"]:row["source_end"]] == excerpt
+    assert row["dimensions"]["currency"] == "USD" and row["dimensions"]["unit"] == "oz"
+    for invalid in (text.index(excerpt), -1, len(text), True, "0"):
+        assert validate_market_citations([{**item, "source_start": invalid}], market_sources=sources)["errors"]
+
+
+def test_market_observation_dimensions_bind_product_side_time_and_granularity():
+    from openinvest.core.evidence_eligibility import digest
+
+    posting = {"bid": 500.0, "ask": 505.0, "symbol": "BOT-CNY-GOLD", "currency": "CNY", "unit": "g",
+               "observed_at": "2026-11-09T08:35:00Z", "received_at": "2026-11-09T08:36:00Z"}
+    reference = {"status": "qualified", "price": 502.5, "product": "BOT-CNY-GOLD", "currency": "CNY", "unit": "g",
+                 "scope": "market_snapshot_not_position_quote", "asof": "2026-11-09T08:35:00Z",
+                 "available_at": "2026-11-09T08:36:00Z", "freshness": "observed_quote",
+                 "price_basis": "native_bank_bid_ask_midpoint", "source_ref": "market_reference:" + digest(posting)}
+    sources = market_citation_catalog({"market_reference": reference, "native_bank_quote": posting})
+    assert set(sources) == {"bank_bid", "bank_ask", "market_snapshot"}
+    assert not market_citation_catalog({"market_reference": reference, "native_bank_quote": posting,
+                                        "analysis_as_of": "2026-11-09T16:35:59+08:00"})
+    assert set(market_citation_catalog({"market_reference": reference, "native_bank_quote": posting,
+                                        "analysis_as_of": "2026-11-09T16:36:00+08:00"})) == set(sources)
+    item = citation(source_id="bank_bid", source_quote='"price": 500.0')
+    dims = {"product": "BOT-CNY-GOLD", "currency": "CNY", "unit": "g", "side": "bank_bid",
+            "available_at": "2026-11-09T08:36:00Z", "observed_at": "2026-11-09T08:35:00Z",
+            "sampling_granularity": "posting"}
+    receipt = validate_market_citations([{**item, "dimensions": dims}], market_sources=sources)
+    assert receipt["status"] == "bound" and receipt["citations"][0]["dimensions"] == dims
+    assert receipt["citations"][0]["evidence_class"] == "public_market"
+    for key, value in {"side": "bank_ask", "product": "GC=F", "currency": "USD", "unit": "oz",
+                       "available_at": "2026-11-09T08:35:00Z", "observed_at": "2026-11-08",
+                       "sampling_granularity": "completed_session_close"}.items():
+        assert validate_market_citations([{**item, "dimensions": {key: value}}], market_sources=sources)["errors"] == [
+            {"code": "market_citation_dimensions_mismatch", "path": "market_citations.0"}]
+    assert validate_market_citations([{**item, "source_id": "bank_ask"}], market_sources=sources)["errors"]
+    assert set(market_citation_catalog({"market_reference": reference, "native_bank_quote": {**posting, "bid": 499}})) == {
+        "market_snapshot"}
+
+
+def test_completed_session_sample_only_blocks_a_claim_of_an_observed_intraday_extreme():
+    quote = "Median interim difference for retaining exposure (lowest posted bid minus first subsequent bid): -0.904%."
+    market = "Historical execution clock: each recorded posting in these paths is the last verified posting of a completed session."
+    sources = market_citation_catalog({"market_data": market + "\n" + quote})
+    fields = {"market_citations": [citation(citation_id="history", source_id="market", source_quote=quote)]}
+
+    def check(memo):
+        return validate_scenarios(None, [], memo=memo, fields=fields, market_sources=sources)
+
+    for opinion in ("历史盘中最低挂牌未知。[history]", "无法推断历史盘中最低价。[history]", "完成盘末笔的中位落差更深。[history]"):
+        assert not check(opinion)["errors"]
+    result = check("价格修复仍可能延续。历史盘中最低挂牌支持这个比较。[history]")
+    assert result["errors"] == [{"code": "market_citation_sampling_mismatch", "path": "memo",
+                                "claim_quote": "历史盘中最低挂牌支持这个比较。", "citation_ids": ["history"],
+                                "sampled": "completed_session_close", "asserted": "intraday_minimum"}]
+
+
+@pytest.mark.parametrize("market_claim,account_claim", [
+    ("The company has no cash needs", "the user has no cash needs"),
+    ("发行公司无近期用款需求", "用户无近期用款需求"),
+])
+def test_attributed_issuer_cash_need_cannot_supply_a_household_cash_need(market_claim, account_claim):
+    sources = market_citation_catalog({"event_brief": market_claim})
+    fields = {"market_citations": [citation(citation_id="issuer", source_quote=market_claim)]}
+    market = market_claim + "[issuer]。"
+    assert not validate_scenarios(None, [], fields=fields, memo=market, market_sources=sources)["errors"]
+    decision = validate_scenarios(None, [], fields=fields, memo=market + account_claim, market_sources=sources)
+    assert any(error.get("field") == "future_cash_need" and error["claim_quote"] == account_claim
+               for error in decision["errors"])
+    assert decision["market_citation_validation"]["status"] == "bound"
+
+
+def test_undeclared_citation_cannot_assign_a_personal_balance():
+    result = validate_scenarios(None, [], memo="市场趋势向上。账户现金为[missing]。", fields={"market_citations": []})
+    assert result["errors"] == [{"code": "market_citation_account_reference_forbidden", "path": "memo",
+                               "claim_quote": "账户现金为[missing]。",
+                               "reason": "market_report_reference_cannot_supply_an_account_value"}]
+
+
+
+def test_timestamped_public_posting_retains_its_clock_in_a_mixed_market_report():
+    quote = "2026-11-09T16:35:00+08:00 | bank bid 872.30000 CNY/g | bank ask 882.80000 CNY/g"
+    sources = market_citation_catalog({"analysis_as_of": "2026-11-09T08:34:00Z", "market_data": quote + "\nRSI 48"})
+    receipt = validate_market_citations([citation(source_id="market", source_quote="bank bid 872.30000 CNY/g"),
+                                        citation(citation_id="trend", source_id="market", source_quote="RSI 48")],
+                                       market_sources=sources)
+    assert receipt["errors"] == [{"code": "market_citation_future_observation", "path": "market_citations.0"}]
+    assert [row["citation_id"] for row in receipt["citations"]] == ["trend"]
+
+
+
+def test_claim_from_an_independent_intraday_series_keeps_its_sampling_basis():
+    history = "Historical execution clock: each recorded posting in these paths is the last verified posting of a completed session."
+    tape = "Intraday historical chart, lowest posted bid of all observed ticks: 10 CNY/g."
+    text = history + "\nIntraday historical chart (all ticks):\n" + tape
+    fields = {"market_citations": [citation(citation_id="Ticks", source_id="market", source_quote=tape,
+                                            source_start=text.index(tape))]}
+    assert validate_scenarios(None, [], memo="历史盘中最低挂牌见[Ticks]。", fields=fields,
+                              market_sources=market_citation_catalog({"market_data": text}))["errors"] == []
+
+
+def test_market_price_text_cannot_substitute_a_future_observation_for_a_public_citation():
+    reference = {"status": "qualified", "scope": "market_snapshot_not_position_quote", "source_ref": "sealed",
+                 "product": "GC=F", "currency": "USD", "unit": "oz", "price": 500,
+                 "asof": "2026-11-09T16:35:00+08:00", "available_at": "2026-11-09T16:36:00+08:00"}
+    for cutoff, delivered in (("2026-11-09T08:35:00Z", False), ("2026-11-09T08:36:00Z", True)):
+        result = validate_scenarios(None, [], memo="市场现价500美元/盎司", market_reference=reference, analysis_as_of=cutoff)
+        assert (not result["errors"]) is delivered

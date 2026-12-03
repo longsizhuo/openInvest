@@ -217,6 +217,24 @@ class PortfolioData(BaseModel):
 
 # ============ user.md ============
 
+class DeclaredAccountConstraint(BaseModel):
+    """User-declared amount or explicit absence for the stated purpose and horizon."""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    status: Literal["reported", "explicitly_absent"]
+    scope: str = Field(min_length=1)
+    value: float | None = Field(None, strict=True, ge=0, allow_inf_nan=False)
+    currency: str | None = Field(None, pattern="^[A-Z]{3}$")
+
+    @model_validator(mode="after")
+    def check_amount(self):
+        if self.status == "reported" and (self.value is None or self.currency is None):
+            raise ValueError("a reported amount requires a value and currency")
+        if self.status == "explicitly_absent" and (self.value is not None or self.currency is not None):
+            raise ValueError("an explicit absence cannot include an amount")
+        return self
+
+
 class UserData(BaseModel):
     """user.md frontmatter（用户偏好）"""
     model_config = ConfigDict(extra="allow")
@@ -227,6 +245,8 @@ class UserData(BaseModel):
         pattern="^(Conservative|Balanced|Aggressive)$",
     )
     user_email: Optional[str] = None
+    future_cash_need: DeclaredAccountConstraint | None = None
+    loss_budget: DeclaredAccountConstraint | None = None
 
 
 # ============ portfolio_history.jsonl —— 统一 Activity（ADR-027 D2）============

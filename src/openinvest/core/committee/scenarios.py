@@ -10,7 +10,10 @@ import math
 import re
 
 from openinvest.calc.position_scenarios import no_trade_price_scenario,number,canonical_unit
+from openinvest.core.committee.account_claims import mask_public_cash_fields, unsupported_account_claims
+from openinvest.core.committee.cio_parse import proposal_text_fields
 from openinvest.core.evidence_eligibility import digest
+from openinvest.utils.market_observation import utc_time
 
 # This legacy protocol field mixed prose, different PnL bases and scenario
 # amounts. Financial scenarios now use typed requests and backend arithmetic.
@@ -42,14 +45,64 @@ _VALUE_TOKEN=re.compile(r'(?:[\s,，:：=;；.。\[\]()（）"\'“”‘’*_`<
     r'\b(?:is|are|equals?|equal|to|not|about|approximately|value|amount|total|balance|loss|pnl|of|at|see|reference|above|below)\b)',re.I)
 
 
+_PRICE_SOURCES = {"market_snapshot", "bank_bid", "bank_ask"}
+_CITATION_KINDS = {**{key: kind for key, (_, kind) in _MARKET_SOURCES.items()},
+                   **dict.fromkeys(_PRICE_SOURCES, "public_price_observation")}
+_DIMENSIONS = ("product", "currency", "unit", "side", "observed_at", "available_at", "sampling_granularity")
+
+
+def visible_market_reference(reference, analysis_as_of, native_bank_quote=None):
+    """Project a sealed reference at the decision cutoff. Missing clocks stay missing."""
+    if not reference:
+        return reference
+    cutoff = utc_time(analysis_as_of)
+    clocks = [(reference.get("asof"), reference.get("available_at"))]
+    if native_bank_quote and reference.get("source_ref") == "market_reference:" + digest(native_bank_quote):
+        clocks.append((native_bank_quote.get("observed_at"), native_bank_quote.get("received_at")))
+    for observation, receipt in clocks:
+        observed, available = utc_time(observation), utc_time(receipt)
+        if ((observed and available and observed > available)
+                or (cutoff and any(stamp > cutoff for stamp in (observed, available) if stamp))):
+            return None
+    return reference
+
+
 def market_citation_catalog(facts):
     """Project only original market inputs; hashes bind bytes, never truth."""
     facts=facts if isinstance(facts,dict) else {}
-    result={}
-    for source_id,(key,kind) in _MARKET_SOURCES.items():
-        text=facts.get(key)
-        if isinstance(text,str) and text.strip() and text.strip()!='not_provided':
-            result[source_id]={'kind':kind,'text':text,'source_sha256':hashlib.sha256(text.encode()).hexdigest()}
+    result = {}
+    cutoff = utc_time(facts.get("analysis_as_of"))
+    for source_id, (key, kind) in _MARKET_SOURCES.items():
+        text = facts.get(key)
+        if isinstance(text, str) and text.strip() and text.strip() != "not_provided":
+            result[source_id] = {"kind": kind, "text": text, "evidence_class": "public_market",
+                                 "analysis_as_of": cutoff.isoformat() if cutoff else None,
+                                 "source_sha256": hashlib.sha256(text.encode()).hexdigest()}
+
+    posting = facts.get("native_bank_quote")
+    reference = visible_market_reference(facts.get("market_reference"), cutoff, posting) or {}
+    if (reference.get("status") != "qualified" or reference.get("scope") != "market_snapshot_not_position_quote"
+            or not reference.get("source_ref") or not number(reference.get("price")) or reference["price"] <= 0):
+        return result
+    bank = reference.get("price_basis") == "native_bank_bid_ask_midpoint"
+    completed = reference.get("freshness") == "completed_session_reference"
+    dimensions = {"product": reference.get("product"), "currency": reference.get("currency"), "unit": reference.get("unit"),
+                  "observed_at": reference.get("asof"), "available_at": reference.get("available_at"),
+                  "sampling_granularity": "completed_session_close" if completed else "posting" if bank else "quote"}
+    side = "midpoint" if bank else "close" if completed else None
+    prices = {"market_snapshot": (reference["price"], side)}
+    if bank and posting and reference["source_ref"] == "market_reference:" + digest(posting):
+        dimensions.update(product=posting["symbol"], currency=posting["currency"], unit=posting["unit"],
+                          observed_at=posting["observed_at"], available_at=posting["received_at"], sampling_granularity="posting")
+        prices.update(bank_bid=(posting["bid"], "bank_bid"), bank_ask=(posting["ask"], "bank_ask"))
+    for key in ("observed_at", "available_at"):
+        if not utc_time(dimensions[key]):
+            dimensions[key] = None
+    for source_id, (price, side) in prices.items():
+        observation = {**dimensions, "side": side, "price": price, "source_ref": reference["source_ref"]}
+        text = json.dumps(observation, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        result[source_id] = {"kind": "public_price_observation", "evidence_class": "public_market", "value": observation,
+                             "text": text, "source_sha256": hashlib.sha256(text.encode()).hexdigest()}
     return result
 
 
@@ -109,10 +162,11 @@ def _quote_mentions_account(quote, source_id):
     elif source_id == 'events':
         text = _PUBLIC_INVENTORY.sub(" public inventory", text)
         text = _PUBLIC_FLOW.sub(r"\g<flow>public inventory", text)
+    text = mask_public_cash_fields(text)
     return any(pattern.search(text) for pattern in (_ACCOUNT_METRIC, _PNL_METRIC, _CITATION_ACCOUNT_SCOPE))
 
 
-def _private_source_span(source, quote, source_id):
+def _private_source_span(source, quote, source_id, source_start=None):
     """A substring cut out of a private statement retains its source scope."""
     if not quote or _quote_mentions_account(quote, source_id):
         return True
@@ -121,7 +175,7 @@ def _private_source_span(source, quote, source_id):
     starts = [0] + [bound.end() for bound in _SOURCE_BOUNDARY.finditer(source)]
     starts.append(len(source))
     checked = set()
-    start = source.find(quote)
+    start = source.find(quote) if source_start is None else source_start
     while start >= 0:
         first = bisect_right(starts, start) - 1
         last = bisect_right(starts, start + len(quote) - 1) - 1
@@ -133,8 +187,43 @@ def _private_source_span(source, quote, source_id):
                 if _quote_mentions_account(context, source_id):
                     return True
                 checked.add(index)
+        if source_start is not None:
+            break
         start = source.find(quote, start + 1)
     return False
+
+
+_CURRENCY_UNIT = re.compile(rf"\b([A-Z]{{3}})(?:[ \t]+{_NUMBER})?/(g|oz|share|barrel)\b")
+_BANK_TIMESTAMP_ROW = re.compile(
+    r"(?P<stamp>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d) \| (?P<bid>bank bid \d+(?:\.\d+)? CNY/g) \| (?P<ask>bank ask \d+(?:\.\d+)? CNY/g)"
+)
+
+
+def public_quote_dimensions(source_id, source, quote, source_start=None):
+    """Describe the sampled record containing the selected public excerpt."""
+    if source_id in _PRICE_SOURCES:
+        return {key: source["value"][key] for key in _DIMENSIONS}
+    dims = dict.fromkeys(_DIMENSIONS)
+    units = set(_CURRENCY_UNIT.findall(quote))
+    if len(units) == 1:
+        dims["currency"], dims["unit"] = units.pop()
+    if source_id == "market":
+        text = source["text"]
+        start = text.index(quote) if source_start is None else source_start
+        left = text.rfind("\n", 0, start) + 1
+        right = text.find("\n", start + len(quote))
+        record = text[left:right if right >= 0 else len(text)]
+        posting = _BANK_TIMESTAMP_ROW.fullmatch(record)
+        if posting and utc_time(posting["stamp"]):
+            sides = [side for side in ("bid", "ask") if start < left + posting.end(side) and
+                     start + len(quote) > left + posting.start(side)]
+            dims.update(currency="CNY", unit="g", observed_at=posting["stamp"], sampling_granularity="posting",
+                        side=("bank_" + "_and_".join(sides)) if sides else None)
+        elif record.startswith("Median interim difference for retaining exposure (lowest posted bid minus first subsequent bid):"):
+            section = text[:left].rsplit("\n\n", 1)[-1]
+            if "each recorded posting in these paths is the last verified posting of a completed session." in section:
+                dims["sampling_granularity"] = "completed_session_close"
+    return dims
 
 
 def validate_market_citations(citations, *, market_sources=None, context_id=None):
@@ -150,7 +239,7 @@ def validate_market_citations(citations, *, market_sources=None, context_id=None
         before=len(errors)
         if not isinstance(item,dict):fail('market_citation_schema_invalid',index);continue
         if (not {'citation_id','source_id','source_quote'}<=set(item)
-                or set(item)-{'citation_id','source_id','source_quote','context_ref'}):
+                or set(item)-{'citation_id','source_id','source_quote','context_ref','source_start','dimensions'}):
             fail('market_citation_schema_invalid',index)
         ident=item.get('citation_id');source_id=item.get('source_id');quote=item.get('source_quote')
         if not isinstance(ident,str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,63}',ident):
@@ -159,23 +248,46 @@ def validate_market_citations(citations, *, market_sources=None, context_id=None
         if (item.get('context_ref') is not None
                 and (not isinstance(item['context_ref'],str) or not context_id or item['context_ref']!=context_id)):
             fail('market_citation_context_binding_invalid',index)
-        source=sources.get(source_id) if isinstance(source_id,str) and source_id in _MARKET_SOURCES else None
-        if (not isinstance(source,dict) or source.get('kind')!=_MARKET_SOURCES.get(source_id,('',None))[1]
-                or not isinstance(source.get('text'),str) or not source['text'].strip()):
-            fail('market_citation_source_invalid',index);source=None
+        source = sources.get(source_id) if isinstance(source_id, str) else None
+        kind = _CITATION_KINDS.get(source_id) if isinstance(source_id, str) else None
+        if (not kind or not isinstance(source, dict) or source.get("kind") != kind
+                or not isinstance(source.get("text"), str) or not source["text"].strip()):
+            fail("market_citation_source_invalid", index)
+            source = None
         if source is not None:
             source_hash=hashlib.sha256(source['text'].encode()).hexdigest()
             if source.get('source_sha256')!=source_hash:fail('market_citation_source_binding_invalid',index)
+            if source_id in _PRICE_SOURCES:
+                observation = source.get("value")
+                if (not isinstance(observation, dict) or not set(_DIMENSIONS) <= observation.keys()
+                        or json.dumps(observation, ensure_ascii=False, sort_keys=True) != source["text"]):
+                    fail("market_citation_source_binding_invalid", index)
+                    source = None
         if not isinstance(quote,str) or not quote.strip():fail('market_citation_quote_invalid',index)
         elif not re.search(r'[A-Za-z\u3400-\u9fff]', re.sub(_CURRENCY+r'|\b(?:oz|grams?|shares?|tonnes?)\b|盎司|克|吨|股', '', quote, flags=re.I)):
             fail('market_citation_quote_lacks_subject',index)
-        elif source is not None and quote not in source['text']:fail('market_citation_quote_not_in_source',index)
-        if isinstance(quote,str) and source is not None and _private_source_span(source['text'], quote, source_id):
-            fail('market_citation_account_scope_forbidden',index)
+        if isinstance(quote, str) and quote and source is not None:
+            start = item.get("source_start", source["text"].find(quote))
+            if type(start) is not int or start < 0 or not source["text"].startswith(quote, start):
+                fail("market_citation_quote_not_in_source", index)
+            elif _private_source_span(source["text"], quote, source_id, item.get("source_start")):
+                fail("market_citation_account_scope_forbidden", index)
+            else:
+                dimensions = public_quote_dimensions(source_id, source, quote, start)
+                cutoff = utc_time(source.get("analysis_as_of"))
+                observed = utc_time(dimensions["observed_at"])
+                if cutoff and observed and observed > cutoff:
+                    fail("market_citation_future_observation", index)
+                if "dimensions" in item:
+                    claimed = item["dimensions"]
+                    if not isinstance(claimed, dict) or any(
+                            not isinstance(value, str) or dimensions.get(key) != value for key, value in claimed.items()):
+                        fail("market_citation_dimensions_mismatch", index)
         if len(errors)==before:
-            rows.append({'citation_id':ident,'source_id':source_id,'source_quote':quote,'source_kind':source['kind'],
+            rows.append({'citation_index':index,'citation_id':ident,'source_id':source_id,'source_quote':quote,'source_kind':source['kind'],
                          'source_sha256':source_hash,'quote_sha256':hashlib.sha256(quote.encode()).hexdigest(),
-                         'context_ref':context_id,'scope':'quoted_market_report_not_verified_truth'})
+                         'source_start': start, 'source_end': start + len(quote), 'evidence_class': 'public_market',
+                         'dimensions': dimensions, 'context_ref':context_id,'scope':'quoted_market_report_not_verified_truth'})
     return {'schema':'openinvest.market_citation_validation.v1','status':'invalid' if errors else 'bound' if rows else 'not_requested',
             'context_ref':context_id,'citations':rows,'errors':errors,'source_validity_changed':False,
             'native_position_quote_qualification_granted':False,'trading_or_learning_permission_granted':False}
@@ -184,7 +296,7 @@ def validate_market_citations(citations, *, market_sources=None, context_id=None
 def render_market_citations(validation):
     """Display only bound reports, separately from advice and account math."""
     receipt=validation.get('market_citation_validation') or {}
-    if receipt.get('status')!='bound':return ''
+    if not receipt.get('citations'):return ''
     from openinvest.capabilities.committee.i18n import bilingual
     lines=['\n\n### '+bilingual('来源报道（仅核对原文存在）','Source reports (quotation existence only)'),
            bilingual('以下为输入来源的逐字报道，不证明其真实、时效或独立性；不是持仓原生报价、账户计算、交易或学习许可。',
@@ -272,14 +384,6 @@ def narrative_schema_errors(fields):
                 if not isinstance(refs,list) or any(not isinstance(ref,str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.:/#-]*',ref) for ref in refs):
                     fail(f'alternatives.{i}.constraint_refs')
     return errors
-
-
-def _string_leaves(value,path):
-    if isinstance(value,str):yield path,value
-    elif isinstance(value,dict):
-        for name,item in value.items():yield from _string_leaves(item,path+'.'+str(name))
-    elif isinstance(value,list):
-        for i,item in enumerate(value):yield from _string_leaves(item,path+'.'+str(i))
 
 
 def _reference_groups(value,path):
@@ -604,6 +708,7 @@ _QUALITATIVE_CITATION_CONTEXTS = (
 
 
 def _account_value_labels(text):
+    text = mask_public_cash_fields(text)
     return [*_REFERENCE_FINANCIAL_LABEL.finditer(text), *_FEE_REFERENCE_LABEL.finditer(text),
             *_QUANTIFIED_FEE.finditer(text)]
 
@@ -630,6 +735,7 @@ def _posted_on(claimed, source):
 # claim in the same memo. Independent review verifies the market conclusion.
 _MARKET_OPERAND = re.compile(r"(?P<term>组合|现金|成本|(?:交易|赎回)?费用|手续费)" + _ATTACHED_MARKET_REFERENCES)
 _SENTENCE_END = re.compile(r"[。！？!?\r\n]|(?<!\.)\.(?![\d.])")
+_CLAIM_END = re.compile(r"[。！？!?，；;\r\n]|(?<!\d),(?!\d)|(?<!\.)\.(?![\d.])")
 # Only movements of the two different sides of a public quote count as a
 # price pattern. Never treat an owner's portfolio or charge as a quote side.
 _QUOTE_RISE = r"上(?:涨|升|行|调|移|扬)|抬(?:升|高)|走(?:高|强)|回(?:升|暖)|改善|修复"
@@ -818,7 +924,7 @@ def _account_citation_value(text, citation_sources, bound_bank_premiums, complet
     caveat = _terminal_cost_caveat(text, citation_sources) if citation_sources else None
     qualitative_links = (_qualitative_annotation_links(text, citation_sources, bound_bank_premiums, completed_premium_day)
                          if citation_sources else set())
-    for ident in citation_sources:
+    for ident in sorted(set(citation_sources) | set(re.findall(_CITATION_TAG, text))):
         for reference in re.finditer(r'(?<![A-Za-z0-9_-])'+re.escape(ident)+r'(?![A-Za-z0-9_-])',text,re.I):
             for label in labels:
                 if label.end()<=reference.start():between=text[label.end():reference.start()]
@@ -829,8 +935,12 @@ def _account_citation_value(text, citation_sources, bound_bank_premiums, complet
                         continue
                     if caveat and caveat[0] <= label.start() and label.end() == caveat[1] and reference.start() > label.end():
                         continue
-                    return True
-    return False
+                    start = min(label.start(), reference.start())
+                    end = max(label.end(), reference.end())
+                    previous = list(_CLAIM_END.finditer(text, 0, start))
+                    following = _CLAIM_END.search(text, end)
+                    return text[previous[-1].end() if previous else 0:following.end() if following else len(text)].strip()
+    return None
 
 
 def _value_link(text):
@@ -891,6 +1001,35 @@ def _market_price_reference_text(text, reference):
     return pattern.sub(replace,text)
 
 
+_INTRADAY_MIN = re.compile(r"历史(?:样本)?(?:盘中|盘内|日内)(?:的)?最(?:低|小)(?:挂牌|报价|价|点)?|"
+                           r"historical intraday (?:minimum|low)s?", re.I)
+_MIN_UNAVAILABLE = re.compile(r"(?:未知|不明|未(?:知|提供|记录|核实)|不可(?:知|得)|"
+                              r"(?:are|is) (?:unknown|unavailable|unverified))", re.I)
+
+
+def _sampling_errors(text, path, session_minimum_ids):
+    # A trailing group of references can support the two clauses of a single
+    # assertion. Keep other sentences (and their statistical populations) separate.
+    for match in _INTRADAY_MIN.finditer(text):
+        previous = list(_SENTENCE_END.finditer(text, 0, match.start()))
+        start = previous[-1].end() if previous else 0
+        end_marker = _SENTENCE_END.search(text, match.end())
+        end = end_marker.end() if end_marker else len(text)
+        claim = text[start:end]
+        clause = re.split(r"[，,；;。.!?！？]", text[match.end():end], maxsplit=1)[0]
+        before = re.split(r"[，,；;。.!?！？]", text[start:match.start()])[-1]
+        if (_MIN_UNAVAILABLE.search(clause)
+                or re.search(r"(?:无法|不能|不足以|尚未)(?:得到|确认|判断|证明|推断|反映|知晓)?$|(?:未提供|未记录)$", before)
+                or re.search(r"(?:若|如果|假如|whether|if)\s*$", before, re.I)):
+            continue
+        attached = re.match(r"(?:[ \t]*" + _CITATION_TAG + ")+", text[end:])
+        refs = set(re.findall(_CITATION_TAG, claim + (attached.group() if attached else "")))
+        implicated = sorted(refs & session_minimum_ids)
+        if implicated:
+            yield {"code": "market_citation_sampling_mismatch", "path": path, "claim_quote": claim.strip(),
+                   "citation_ids": implicated, "sampled": "completed_session_close", "asserted": "intraday_minimum"}
+
+
 def untyped_financial_statements(memo, fields=None, *, currencies=(), market_reference=None, market_sources=None, context_id=None):
     """Check every retained prose leaf; only schema-shaped slots are exempt.
 
@@ -906,29 +1045,30 @@ def untyped_financial_statements(memo, fields=None, *, currencies=(), market_ref
     exempt = {}
     bound_citation_sources = {}
     bound_bank_premiums = {}
+    session_minimum_ids = set()
     def bind_citations(value,path):
         receipt=validate_market_citations(value,market_sources=market_sources,context_id=context_id)
         structure.extend(receipt['errors'])
-        # A malformed collection grants no exemptions, including duplicate IDs.
-        if not receipt['errors']:
-            for i,item in enumerate(value):
-                exempt[f'{path}.{i}.source_quote']=item['source_quote']
-                bound_citation_sources.setdefault(item['citation_id'], set()).add(item['source_id'])
-                if item["source_id"] == "market" and (
-                        premium := _BANK_ASK_PREMIUM_REPORT.fullmatch(item["source_quote"])
-                        or _BANK_BREAKEVEN_REPORT.fullmatch(item["source_quote"])):
-                    bound_bank_premiums[item["citation_id"]] = premium[1]
-                elif item["source_id"] == "market" and (premium := _BANK_DATED_ASK_PREMIUM_REPORT.fullmatch(item["source_quote"])):
-                    ask, bid = Decimal(premium["ask"]), Decimal(premium["bid"])
-                    try:
-                        day = (datetime.fromisoformat(premium["date"] + premium["intraday"]) if premium["intraday"]
-                               else date.fromisoformat(premium["date"]))
-                    except ValueError:
-                        continue
-                    if 0 < bid <= ask and f"{100 * (ask - bid) / bid:.3f}" == premium["premium"]:
-                        bound_bank_premiums[item["citation_id"]] = (premium["premium"], day)
+        for item in receipt["citations"]:
+            if item["dimensions"]["sampling_granularity"] == "completed_session_close":
+                session_minimum_ids.add(item["citation_id"])
+            exempt[f'{path}.{item["citation_index"]}.source_quote'] = item["source_quote"]
+            bound_citation_sources.setdefault(item["citation_id"], set()).add(item["source_id"])
+            if item["source_id"] == "market" and (
+                    premium := _BANK_ASK_PREMIUM_REPORT.fullmatch(item["source_quote"])
+                    or _BANK_BREAKEVEN_REPORT.fullmatch(item["source_quote"])):
+                bound_bank_premiums[item["citation_id"]] = premium[1]
+            elif item["source_id"] == "market" and (premium := _BANK_DATED_ASK_PREMIUM_REPORT.fullmatch(item["source_quote"])):
+                ask, bid = Decimal(premium["ask"]), Decimal(premium["bid"])
+                try:
+                    day = (datetime.fromisoformat(premium["date"] + premium["intraday"]) if premium["intraday"]
+                           else date.fromisoformat(premium["date"]))
+                except ValueError:
+                    continue
+                if 0 < bid <= ask and f"{100 * (ask - bid) / bid:.3f}" == premium["premium"]:
+                    bound_bank_premiums[item["citation_id"]] = (premium["premium"], day)
     if 'market_citations' in fields:bind_citations(fields['market_citations'],'fields.market_citations')
-    fragments=list(_string_leaves(fields,'fields'))
+    fragments=list(proposal_text_fields(fields,'fields'))
     for line in str(memo or '').splitlines():
         matched=protocol_field(line)
         if matched:
@@ -939,7 +1079,7 @@ def untyped_financial_statements(memo, fields=None, *, currencies=(), market_ref
                     parsed=strict_cio_json(value)
                     structure.extend(narrative_schema_errors({name:parsed}))
                     if name=='market_citations':bind_citations(parsed,'protocol.market_citations')
-                    fragments.extend(_string_leaves(parsed,'protocol.'+name))
+                    fragments.extend(proposal_text_fields(parsed,'protocol.'+name))
                     continue
                 except (ValueError,TypeError):
                     error = {'code':'invalid_protocol_json','path':name}
@@ -954,10 +1094,14 @@ def untyped_financial_statements(memo, fields=None, *, currencies=(), market_ref
     groups=[('memo',str(memo or '')),*_reference_groups(fields,'fields')]
     completed_premium_day = _only_completed_premium_day(market_sources)
     for path,text in groups:
-        if path not in exempt and _account_citation_value(
-                text, bound_citation_sources, bound_bank_premiums, completed_premium_day):
+        if path in exempt:
+            continue
+        claim = _account_citation_value(text, bound_citation_sources, bound_bank_premiums, completed_premium_day)
+        if claim:
             structure.append({'code':'market_citation_account_reference_forbidden','path':path,
-                              'claim_quote':text,'reason':'market_report_reference_cannot_supply_an_account_value'})
+                              'claim_quote':claim,'reason':'market_report_reference_cannot_supply_an_account_value'})
+        if session_minimum_ids:
+            structure.extend(_sampling_errors(text, path, session_minimum_ids))
     native=[re.escape(c) for c in currencies if isinstance(c,str) and re.fullmatch('[A-Z]{3}',c)]
     native_money=(re.compile(r'(?:'+('|'.join(native))+r')\s*'+_NUMBER+r'|'+_NUMBER+r'\s*(?:'+('|'.join(native))+r')') if native else None)
     return structure+[{'code':'untyped_financial_narrative','path':path,'claim_sha256':hashlib.sha256(text.encode()).hexdigest(),
@@ -973,7 +1117,9 @@ BASES={'current_market_value':'quantity_times_current_mark','scenario_market_val
        'realized_pnl_total':'execution_history_required','maximum_drawdown':'price_path_required'}
 
 
-def validate_scenarios(position, requests, *, memo='', context_id=None, fields=None, market_reference=None, market_sources=None):
+def validate_scenarios(position, requests, *, memo='', context_id=None, fields=None, market_reference=None,
+                       market_sources=None, analysis_as_of=None):
+    market_reference = visible_market_reference(market_reference, analysis_as_of)
     supplied=position if isinstance(position,dict) else {}
     currencies=[(supplied.get('quote') or {}).get('currency'),(supplied.get('cost') or {}).get('currency')]
     errors=untyped_financial_statements(memo,{**(fields or {}),'scenario_analysis':requests},currencies=currencies,
@@ -1010,6 +1156,9 @@ def validate_scenarios(position, requests, *, memo='', context_id=None, fields=N
     position=supplied;expected_ref=position.get('position_ref')
     if position and expected_ref!=digest({k:v for k,v in position.items() if k!='position_ref'}):
         errors.append({'code':'position_snapshot_binding_invalid'});position={};expected_ref=None
+    from openinvest.services.position_facts import position_inputs_at
+    position = position_inputs_at(position, analysis_as_of)
+    errors.extend(unsupported_account_claims(memo, fields or {}, position))
     seen=set()
     for request in requests:
         if not isinstance(request,dict):errors.append({'code':'scenario_schema_invalid'});continue

@@ -72,8 +72,6 @@ def execution_constraints_context(single_invest_cap=None,resolved=None):
               "effective_amount":single_invest_cap,"effective_currency":base_currency(),
               "source_ref":"execution_layer.single_invest_cap","scope":"new_purchase_order_limit_only",
               "zero_means":"no_limit_from_this_field_not_zero_cash_or_permission_to_buy"},
-             "loss_budget":{"state":"use_explicit_user_context_if_present_otherwise_unknown",
-                            "cash_is_not_a_loss_budget":True},
              "model_proposed_levels":{"authority":"review_proposal_not_an_existing_user_stop_or_trade_permission"}}
     payload["configured_modeling_policy"]={"authority":"effective_configuration_not_verified_user_intent",
         "concentration_lens_enabled":policy.concentration_lens_enabled,

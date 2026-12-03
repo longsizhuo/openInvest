@@ -37,11 +37,23 @@ def source_status_readable(evidence: Dict[str, Any]) -> bool:
     return evidence.get("status") in _READABLE_LEDGER_STATUSES
 
 
-def holding_source_grade(evidence: Dict[str, Any], symbol: str) -> Dict[str, Any]:
+def unavailable_at_cutoff(stamp, cutoff):
+    from openinvest.utils.market_observation import utc_time
+    if stamp is None or cutoff is None:
+        return False
+    instant = utc_time(stamp)
+    limit = utc_time(cutoff)
+    return instant is None or limit is None or instant > limit
+
+
+def holding_source_grade(evidence: Dict[str, Any], symbol: str, *, cutoff=None) -> Dict[str, Any]:
     """Missing provenance never defaults to a reported client balance."""
     grade = dict((evidence.get("holdings") or {}).get(symbol) or {})
     for field in ("current_quantity", "current_value", "cost_basis"):
         grade[field] = (grade.get(field) or "unknown") if source_status_readable(evidence) else "unknown"
+        observation = (grade.get("balance_observations") or {}).get(field) or {}
+        if unavailable_at_cutoff(observation.get("observed_at"), cutoff) or unavailable_at_cutoff(observation.get("as_of"), cutoff):
+            grade[field] = "unavailable_at_analysis_cutoff"
     return grade
 
 
@@ -77,81 +89,95 @@ def portfolio_summary_text(
     from openinvest.utils.base_currency import base_currency, money
     base = base_currency()
     from openinvest.services.ledger_evidence import account_source_status
+    from openinvest.calc.position_scenarios import number
+    from openinvest.core.decision_evidence import utc_now
+    from openinvest.services.review_plan_conditions import _BANK_GOLD_SYMBOL
+    cutoff = utc_now()
     ledger_evidence=account_source_status(pm)
     source_available = source_status_readable(ledger_evidence)
-    cash_qualified = source_available and ledger_evidence.get("allocation_cash_eligible", True)
+    if source_available and unavailable_at_cutoff(pm.portfolio.get("updated"), cutoff):
+        return "账户账本在本次分析截点尚不可见，现金、持仓与估值均未知。\n"
+    cash = pm.cash
+    cash_eligible = source_available and ledger_evidence.get("allocation_cash_eligible") is True
+    cash_qualified = cash_eligible and bool(cash) and all(number(value) for value in cash.values())
     paper = ledger_evidence.get("ledger_domain") in {"paper_simulation", "broker_paper"}
     def has_market_price(symbol):
         price = current_prices.get(symbol)
-        return isinstance(price, (int, float)) and math.isfinite(price) and price > 0
-    valuation_qualified = all(
-        balance_field_qualified(holding_source_grade(ledger_evidence, str(h.get("symbol") or "")), "current_quantity")
-        and (has_market_price(str(h.get("symbol") or ""))
-             or balance_field_qualified(holding_source_grade(ledger_evidence, str(h.get("symbol") or "")), "cost_basis"))
-        for h in pm.holdings if not h.get("is_tracking_only"))
-    cash_base = pm.cash_amount(base)
-    aud_cash = pm.cash_amount("AUD")
-    risk_level = str(pm.user.get("risk_tolerance") or "未提供")
+        return symbol != _BANK_GOLD_SYMBOL and number(price) and price > 0
+    holdings = [h for h in pm.holdings if not h.get("is_tracking_only")]
+    grades = {h.get("symbol"): holding_source_grade(ledger_evidence, h.get("symbol"), cutoff=cutoff) for h in holdings}
+    pending = pm.pending_fund_orders() if source_available else []
+    valuation_inputs_present = (
+        all(number(o.get("amount")) and o.get("currency") for o in pending)
+        and all(number(h.get("units")) and (h["units"] == 0 or (h.get("cost_currency") and h.get("unit_label")))
+                and grades[h.get("symbol")]["current_quantity"] != "unavailable_at_analysis_cutoff" for h in holdings))
+    valuation_qualified = valuation_inputs_present and all(
+        balance_field_qualified(grades[h.get("symbol")], "current_quantity")
+        and (h["units"] == 0 or has_market_price(h.get("symbol"))) for h in holdings)
+    cash_base = cash.get(base)
+    risk_level = "未提供" if unavailable_at_cutoff(pm.user.get("updated"), cutoff) else str(pm.user.get("risk_tolerance") or "未提供")
     # 可投子弹 = 所有币种现金折算成基准币种（方案 A，2026-10）；只有基准币种现金时与旧口径相同
     from openinvest.utils.fx import dry_powder as _dry_powder
     dry_powder, dp_missing = _dry_powder(pm, base) if cash_qualified else (None, [])
-    foreign_cash = {str(c).upper(): float(a or 0) for c, a in pm.cash.items()
-                    if str(c).upper() != base and float(a or 0) > 0}
+    foreign_cash = {c: a for c, a in cash.items() if c != base and number(a) and a != 0}
 
     # 总资产是否可用：NaN / 非有限（上游某腿不可解析污染了 total）时显式降级，
     # 绝不渲染 ¥nan 或据假值算集中度。
     total_ok = (
-        cash_qualified and valuation_qualified and isinstance(total_assets, (int, float))
+        cash_qualified and not dp_missing and valuation_qualified and isinstance(total_assets, (int, float))
         and math.isfinite(total_assets)
         and total_assets > 0
     )
     total_str = money(total_assets, base) if total_ok else ("¥不可用" if base == "CNY" else "不可用")
     if not source_available:
         total_str = "未知（来源资格暂无法核对）"
+    elif not valuation_inputs_present:
+        total_str = "未知（估值数量、币种、单位或在途金额不完整）"
     elif not valuation_qualified and isinstance(total_assets, (int, float)) and math.isfinite(total_assets):
         total_str = "未核跟踪投影 " + money(total_assets, base) + "（非已确认账户余额）"
     if excluded and source_available:
-        total_str += f"（未计入 {'、'.join(excluded)}：拉不到汇率或价格，实际总资产更高）"
+        total_str += f"（未计入 {'、'.join(excluded)}：拉不到汇率或价格，仅含已计入部分）"
 
     # 现金部分（多币种通用）
     lines = [
         f"用户风险偏好: {risk_level}",
         f"总资产估算: {total_str}",
-        f"  - {base} 现金: " + (money(cash_base, base) if cash_qualified else "未知（来源或费用待核）"),
-        f"  - 可投子弹 (dry_powder): " + (money(dry_powder, base) if cash_qualified else "未知（来源或费用待核）")
+        f"  - {base} 现金: " + (money(cash_base, base) if cash_eligible and number(cash_base) else "未知（来源或费用待核）"),
+        f"  - 可投子弹 (dry_powder): " + (money(dry_powder, base) if cash_qualified and not dp_missing else "未知（来源、汇率或费用待核）")
         + ("（含外币现金按汇率折算）" if cash_qualified and set(foreign_cash) - set(dp_missing) else "")
         + (f"（未计入 {'、'.join(dp_missing)} 现金：拉不到汇率）" if dp_missing else ""),
     ]
     if paper:
         lines.insert(0,'[PAPER ACCOUNT] 这里是纸面/模拟账户；金额不是用户真实资金能力，也不证明实盘采纳。')
+    if holdings:
+        lines.append("按行情换算的市值、浮动损益均为估算。假设跌幅仅描述该情景；用户损失预算另取声明。")
     if ledger_evidence['status']=='requires_reconciliation':
         lines.append('[QUALITY_ALERT] 账本有独立列出的来源/用途缺口（数量、成本、账户域或费用等）；不能把未核字段当作实盘成交、可承受亏损或实际收益。')
     elif not source_available:
         lines.insert(0,'[QUALITY_ALERT] 账本来源资格暂无法核对；数量、成本、可用资金和盈亏均未知。')
-    if cash_qualified and aud_cash > 0 and base != "AUD":
-        lines.append(f"  - AUD 现金: ${aud_cash:,.0f}")
     for ccy, amt in sorted(foreign_cash.items()):
-        if cash_qualified and ccy != "AUD":
-            lines.append(f"  - {ccy} 现金: {amt:,.0f} {ccy}")
+        if cash_eligible:
+            display = f"${amt:,.0f}" if ccy == "AUD" else f"{amt:,.0f} {ccy}"
+            lines.append(f"  - {ccy} 现金: {display}")
 
     # 在途场外基金申购（ADR-027）：现金已扣、份额还没到，总资产已按面值含它——明说，免得 Risk 看到
     # "总资产 > 现金 + 持仓"自己去对账，或把这只基金当成没仓位。没有 pending_fund_orders 的替身 = 没有在途
-    pending_fn = getattr(pm, "pending_fund_orders", None)
-    for o in (pending_fn() if source_available and callable(pending_fn) else []):
-        ccy = str(o.get("currency") or "CNY").upper()
-        amt = float(o.get("amount") or 0)
+    for o in pending:
+        ccy = o.get("currency")
+        amt = o.get("amount")
+        if not ccy or not number(amt):
+            lines.append(f"  - 在途申购 {o.get('symbol')}: 金额或币种未知。")
+            continue
         lines.append(
             f"  - 在途申购 {o.get('symbol')}: {money(amt, base) if ccy == base else f'{amt:,.2f} {ccy}'}"
             f"（现金已扣、份额预计 {o.get('expected_confirm_date')} 确认，已按面值含在总资产里）")
 
     # 持仓部分：遍历实际 holdings，按 unit_label / cost_currency 通用化展示
     real_holdings = [
-        h for h in pm.holdings
-        if not h.get("is_tracking_only") and (float(h.get("units", 0) or 0) > 0
-            or not balance_field_qualified(holding_source_grade(ledger_evidence, str(h.get("symbol") or "")), "current_quantity"))
+        h for h in holdings if h.get("units") != 0 or not balance_field_qualified(grades[h.get("symbol")], "current_quantity")
     ]
     if not real_holdings:
-        lines.append("  - **当前无实仓持仓**（onboarding 后请通过 GUI/NapCat 添加）" if source_available
+        lines.append("  - 本次账本未列出正数实仓；其他持仓未知。" if source_available
                      else "  - 持仓来源资格未知，暂不能确认当前持仓。")
 
     # 算每个 holding 的 market value（基准币种）用于集中度
@@ -167,10 +193,11 @@ def portfolio_summary_text(
     holding_values: Dict[str, float] = {}
     for h in real_holdings:
         sym = str(h.get("symbol", ""))
-        units = float(h.get("units", 0) or 0)
-        ccy = str(h.get("cost_currency", "CNY"))
+        units = h.get("units")
+        ccy = h.get("cost_currency")
         cur = current_prices.get(sym)
-        if not source_available:
+        if (not source_available or not number(units) or not ccy or not h.get("unit_label")
+                or grades[sym]["current_quantity"] == "unavailable_at_analysis_cutoff"):
             continue
         # NaN 价等同缺价：不写进 holding_values（否则 NaN 市值会污染下游展示）
         if not has_market_price(sym):
@@ -184,26 +211,26 @@ def portfolio_summary_text(
 
     for h in real_holdings:
         sym = str(h.get("symbol", ""))
-        units = float(h.get("units", 0) or 0)
-        cost = float(h.get("avg_cost", 0) or 0)
-        unit_label = str(h.get("unit_label", "份"))
-        ccy = str(h.get("cost_currency", "CNY"))
+        units = h.get("units")
+        cost = h.get("avg_cost")
+        unit_label = h.get("unit_label")
+        ccy = h.get("cost_currency")
         display = h.get("display_name") or sym
         channel = h.get("channel") or ""
         channel_str = f" ({channel})" if channel else ""
 
-        grade=holding_source_grade(ledger_evidence,sym)
+        grade=grades[sym]
         observations = {field: observation for field, observation in (grade.get("balance_observations") or {}).items()
                         if grade.get(field) == "client_observed_balance"}
         observation_lines = (["    已声明余额观察（保留原 as_of，不反推其它字段）：" + json.dumps(observations, ensure_ascii=False)]
                              if observations else [])
-        if not balance_field_qualified(grade, "current_quantity"):
+        if not number(units) or not unit_label or not balance_field_qualified(grade, "current_quantity"):
             value=holding_values.get(sym)
             lines.append(f'  - **{display}** ({sym}){channel_str}: 未核对的跟踪/价值代理；不提供真实数量、持仓总成本或浮盈。'
                          +(f'代理估值约 {money(value,base)}，不是已确认平台余额。' if value is not None else '代理估值暂不可用。'))
             lines.extend(observation_lines)
             continue
-        if not balance_field_qualified(grade, "cost_basis"):
+        if not number(cost) or not ccy or not balance_field_qualified(grade, "cost_basis"):
             reason = "手续费待核，成本未知" if grade.get("cost_basis") == "broker_commission_pending" else "成本来源待核"
             lines.append(f'  - **{display}** ({sym}){channel_str}: 已记录数量 {units:.4f} {unit_label}；{reason}，不报告浮盈。')
             lines.extend(observation_lines)
@@ -261,7 +288,7 @@ def portfolio_summary_text(
         value = holding_values.get(sym)
         # 集中度 = 该 asset 基准币种市值 / total_assets —— 仅 lens 开启时渲染（ADR-020）
         if _show_conc:
-            if total_ok and value is not None:
+            if total_ok and not excluded and value is not None:
                 conc_pct = value / total_assets * 100
                 line += (
                     f", **集中度 {conc_pct:.1f}%** "
