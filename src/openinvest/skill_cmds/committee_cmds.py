@@ -154,6 +154,14 @@ def _read_json_object(path: Path) -> dict:
 def cmd_research_bundle(args: argparse.Namespace) -> None:
     from openinvest.services.research_bundle import get_research_bundle, resolve_research_view
 
+    if args.operation == "publish":
+        from openinvest.services.research_publisher import publish_research_bundle
+
+        _print_json(publish_research_bundle(
+            args.archive, as_of=args.as_of.isoformat(), version=args.version, author=args.author,
+            expires_at=args.expires_at, signing_key=args.signing_key, output_dir=args.output_dir,
+        ))
+        return
     if args.operation == "get":
         _print_json(get_research_bundle(args.universe_id, args.as_of, args.version))
         return

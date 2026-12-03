@@ -95,11 +95,11 @@ def estimate_covariance(panel: ReturnPanel, policy: CovariancePolicy) -> Covaria
     """
     assets, intervals = panel["assets"], panel["intervals"]
     _check_assets(assets)
+    if len(intervals) < 2:
+        raise ValueError("sample covariance requires at least two complete intervals")
     rows = np.asarray(panel["returns"], dtype=float)
     if rows.shape != (len(intervals), len(assets)) or not np.isfinite(rows).all():
         raise ValueError("return panel must contain one finite return per interval and asset")
-    if len(intervals) < 2:
-        raise ValueError("sample covariance requires at least two complete intervals")
     frequency, periods, shrinkage = policy["frequency"], policy["periods_per_year"], policy["shrinkage"]
     if frequency not in {"daily", "weekly"} or not math.isfinite(periods) or periods <= 0 or not 0 <= shrinkage <= 1:
         raise ValueError("specify daily/weekly frequency, positive periods_per_year, and shrinkage in [0, 1]")

@@ -182,6 +182,7 @@ def research_publication(tmp_path):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from openinvest.core.evidence_eligibility import digest
     from openinvest.services.research_bundle import get_research_bundle
+    from tests.integrity_helpers import review_synthetic_release
 
     key = Ed25519PrivateKey.generate()
     origin = tmp_path / 'public-origin'
@@ -205,28 +206,8 @@ def research_publication(tmp_path):
         released = origin / payload['universe_id'] / f'{version}.json'
         released.parent.mkdir(parents=True, exist_ok=True)
         released.write_text(json.dumps({'payload': payload, 'signature': key.sign(raw).hex()}))
-        config = root / 'integrity/research_authority.json'
-        config.parent.mkdir(parents=True, exist_ok=True)
-        authority = json.loads(config.read_text()) if config.exists() else {
-            'origin': str(origin), 'public_key': key.public_key().public_bytes_raw().hex(),
-            'universes': {'public-us': 'u1'}, 'feature_version': 'f1', 'revoked_sha256': [], 'approvals': {},
-        }
-        reviewers = {'engineering': 'engineer', 'data': 'data-reviewer', 'statistics': 'statistician'}
-        authority['approvals'][digest(payload)] = {
-            name: {'reviewed_at': payload['first_available_at'], 'reviewers': dict(reviewers)} for name in approved
-        }
-        config.write_text(json.dumps(authority))
-        registry = config.with_name('eligibility.json')
-        records = json.loads(registry.read_text()) if registry.exists() else {'schema': 1, 'artifacts': {}}
-        for name, content_hash in {f'research_protocol:{payload["protocol_sha256"]}': payload['protocol_sha256'],
-                                   **payload['parent_hashes']}.items():
-            records['artifacts'][name] = {
-                'sha256': content_hash, 'origin': 'verified_point_in_time', 'source_validity': 'valid',
-                'allowed_uses': ['advice', 'evaluate'], 'review_id': 'test-source-review',
-                'reviewed_at': payload['first_available_at'], 'parents': [],
-            }
-        registry.write_text(json.dumps(records))
-        config.with_name('exclusions.jsonl').touch()
+        review_synthetic_release(root, origin, key.public_key().public_bytes_raw().hex(), payload,
+                                 approved, feature_version='f1')
         return get_research_bundle(payload['universe_id'], payload['first_available_at'], version, root=root)
 
     return publish

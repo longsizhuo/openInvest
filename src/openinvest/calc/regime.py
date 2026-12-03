@@ -55,9 +55,13 @@ def _build_thresholds_from_config() -> Dict[str, float]:
     }
 
 
-# 向后兼容：旧代码 import THRESHOLDS 仍可用（键已换尺度无关口径）
-# 推荐用 get_thresholds() 实时读取（set_config_override 后生效）
-THRESHOLDS: Dict[str, float] = _build_thresholds_from_config()
+def __getattr__(name: str):
+    # Keep the legacy snapshot lazy: an explicitly configured classifier can
+    # be imported for public research without loading local account overrides.
+    if name == "THRESHOLDS":
+        globals()[name] = _build_thresholds_from_config()
+        return globals()[name]
+    raise AttributeError(name)
 
 
 def get_thresholds() -> Dict[str, float]:
@@ -68,6 +72,7 @@ def get_thresholds() -> Dict[str, float]:
 def classify_regime(
     metrics: Dict[str, Any],
     symbol: Optional[str] = None,
+    *, thresholds: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """根据 market_metrics.compute_metrics 的输出判定 regime。
 
@@ -76,6 +81,7 @@ def classify_regime(
                  必需字段: ma20, ma120, atr_pct, price_quantile_2y
         symbol: 资产 yfinance ticker（如 "GC=F"）——仅用于 audit 回溯；
                  阈值已尺度无关（#113），不再有 per-asset 覆盖。
+        thresholds: 显式研究协议参数；未提供时读取当前配置。
 
     Returns:
         {
@@ -97,7 +103,8 @@ def classify_regime(
         5. range_bound — 未满足上述分类阈值；不代表波动或下跌风险正常
         6. unknown    — 缺关键数据
     """
-    thresholds = get_thresholds()
+    if thresholds is None:
+        thresholds = get_thresholds()
     ma20 = metrics.get("ma20")
     ma120 = metrics.get("ma120")
     atr_pct = metrics.get("atr_pct")
