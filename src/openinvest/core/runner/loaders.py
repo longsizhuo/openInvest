@@ -305,6 +305,50 @@ def add_private_bank_cost_review(summary, requests):
 
 
 
+def add_news_reaction(market, symbol, frame, event_brief, research, as_of):
+    """Bind a source release to the last two adjacent completed trading-day closes."""
+    from datetime import datetime, time, timedelta
+    import json
+    from zoneinfo import ZoneInfo
+    from openinvest.calc.news_reaction import compare_news_reaction
+    from openinvest.utils.exchange_fee import macro_daily_source
+    from openinvest.utils.market_observation import utc_time
+
+    reports = getattr(event_brief, "release_reports", ())
+    if not reports or len(frame) < 2:
+        return market, None
+    qualified = macro_daily_source(frame, symbol, max_age=4, now=as_of)
+    if not qualified:
+        return market, None
+    source, close, _ = qualified
+    if (source.get("latest_bar_completed") is not True or source.get("history_basis_qualified") is not True
+            or not source.get("currency")):
+        return market, None
+    zone = ZoneInfo(source["exchange_timezone"])
+    previous_bar = frame.index[-2]
+    previous_day = (previous_bar.tz_convert(zone) if previous_bar.tzinfo else previous_bar).date()
+    previous = float(frame["Close"].iloc[-2])
+    closed = utc_time(source["completion_ends"][source["session_date"]])
+    pair = {previous_day.isoformat(): previous, source["session_date"]: close}
+    if (source.get("daily_close_pair") != pair or previous_day.isoformat() not in source["completed_session_dates"]
+            or not 0 < (closed.astimezone(zone).date() - previous_day).days <= 4):
+        return market, None
+    prior_end = utc_time(source["completion_ends"].get(previous_day.isoformat()))
+    # An already started successor can certify a prior close without publishing
+    # its exact time. In that case only next-day releases can bracket the pair.
+    previous_by = prior_end or datetime.combine(previous_day + timedelta(days=1), time.min, tzinfo=zone)
+    bar = {"previous_session": previous_day.isoformat(), "previous_close": previous,
+           "previous_close_by": previous_by.isoformat(), "session": source["session_date"],
+           "closed_at": closed.isoformat(), "close": close, "received_at": source["received_at"],
+           "currency": source["currency"], "price_basis": source["price_basis"]}
+    reaction = compare_news_reaction(symbol, reports, bar, research, as_of)
+    if reaction is None:
+        return market, None
+    # Only the observed close pair belongs in the market citation catalog.
+    return market + "\n" + json.dumps({"completed_close_pair": bar, "return_fraction": reaction["price_reaction"]["return_fraction"]},
+                                       ensure_ascii=False, sort_keys=True, allow_nan=False), reaction
+
+
 def load_committee_research(bundle_ref, *, as_of=None, event_as_of=None):
     """Resolve the whole public bundle once, against the local decision clock."""
     require_research_account(bundle_ref)

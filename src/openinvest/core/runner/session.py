@@ -32,7 +32,7 @@ from openinvest.core.runner.event_brief import _get_event_store, _resolve_event_
 from openinvest.core.runner.loaders import (
     _build_default_portfolio_summary, add_bank_entry_brief, add_bank_plan_trigger_evidence, add_gold_reference_history,
     add_jd_gold_market_quote, add_named_gold_close, add_private_bank_cost_review, append_event_stance_line,
-    load_committee_history, load_committee_research, load_named_gold_close,
+    add_news_reaction, load_committee_history, load_committee_research, load_named_gold_close,
     load_market_reference, load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief,
 )
 from openinvest.core.runner.intervention import _extract_regime_label, _save_path_snapshot, gold_defense_dca_plan, record_intervention
@@ -93,6 +93,7 @@ def run_committee_for_symbol(
     before_model: Optional[Callable[[], None]] = None,
     forecast_request: Optional[Dict[str, Any]] = None,
     _resolved_research: dict | None = None,
+    _event_as_of: datetime | None = None,
 ) -> Dict[str, Any]:
     """端到端跑单资产 committee
 
@@ -216,6 +217,8 @@ def run_committee_for_symbol(
 
     # 4. Macro view —— 共享版优先（多资产 orchestrator 已经跑过一次）
     input_health: Dict[str, Any] = dict(shared_input_health or {})
+    from openinvest.core.committee.evidence import low_price_evidence
+    input_health["low_price"] = low_price_evidence(metrics.get("price_quantile_2y"), df.attrs.get("source_observation"))
     if shared_macro_view is not None:
         macro_view = shared_macro_view
         emit("macro_done", macro_preview=macro_view[:240], shared=True)
@@ -351,6 +354,9 @@ def run_committee_for_symbol(
     ))
     market_reference = load_market_reference(symbol, df, current_price)
     research = research_for_symbol(_resolved_research, symbol)
+    market_data, news_reaction = add_news_reaction(
+        market_data, symbol, df, effective_event_brief, research, _event_as_of or utc_now(),
+    )
     position_facts = None
     named_gold_close = None
     if not _advisory:
@@ -390,7 +396,7 @@ def run_committee_for_symbol(
             "current_price": current_price, "sentiment_brief": effective_sentiment_brief,
             "valuation_brief": effective_valuation_brief, "event_brief": effective_event_brief,
             "input_health": input_health, "defense_dca": defense_dca,
-            "ohlcv_snapshot": market_snapshot(df),
+            "ohlcv_snapshot": market_snapshot(df), "low_price": input_health["low_price"],
             "native_bank_tape_id": df.attrs.get("native_bank_tape_id"),
             "native_bank_tape_valid_until": df.attrs.get("native_bank_tape_valid_until"),
             **({"native_bank_holiday_candidate_id": df.attrs["native_bank_holiday_candidate_id"]}
@@ -405,6 +411,7 @@ def run_committee_for_symbol(
             "position_facts":position_facts,
             "market_reference":market_reference,
             "research_view": research,
+            **({"news_reaction": news_reaction} if news_reaction else {}),
             **({"forecast_evaluation": forecast_evaluation} if forecast_evaluation else {}),
             "trigger_requests": trigger_requests,
         }, model=get_llm_config_safe()[2] or "unknown", expected_state=prepared_state)
@@ -443,6 +450,7 @@ def run_committee_for_symbol(
         position_facts=position_facts,
         market_reference=market_reference,
         research_view=research,
+        **({"news_reaction": news_reaction} if news_reaction else {}),
         historical_qualification=historical_qualification,
         max_debate_rounds=max_debate_rounds,
         progress_callback=progress_callback,
@@ -456,6 +464,8 @@ def run_committee_for_symbol(
     )
     # The committee adds worker and validation outcomes to the original input snapshot.
     result.setdefault("input_health", input_health)
+    if news_reaction:
+        result["news_reaction"] = news_reaction
     if research is not None:
         result["research_view"] = research
 
@@ -735,6 +745,7 @@ def run_committee_session(
             shared_input_health=shared_health,
             **model_options,
             _resolved_research=research,
+            **({"_event_as_of": event_as_of} if event_as_of else {}),
             # prior_insights_override 不传 → service 内 load_prior_insights(sym)
             # 每个资产 insights 不同，session 不预加载
             # valuation_brief_override 不传 → service 内 load_valuation_brief(sym)

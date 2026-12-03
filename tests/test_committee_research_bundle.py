@@ -232,3 +232,125 @@ def test_public_research_request_cannot_open_private_cache_or_account(tmp_path, 
     assert "local account context" in json.loads(capfd.readouterr().out)["error"]
     with pytest.raises(ToolError, match="local account context"):
         asyncio.run(run_committee(symbol="AAPL", research_bundle_ref=ref))
+
+
+def test_captured_wire_release_reaches_both_paths_with_qualified_dist_and_version(account, research_publication, monkeypatch):
+    from datetime import time
+    import pandas as pd
+    from openinvest.core.runner import event_brief as events
+    from openinvest.db.event_store import EventStore
+    from openinvest.services import agent_queue, news_collection
+    from openinvest.services.event_ingest import ingest_events
+    from tests.test_news_reaction import closing_frame, release, QUANTILES
+
+    now = datetime.now(timezone.utc)
+    end = datetime.combine(now.date(), time.min, timezone.utc) - timedelta(hours=1)
+    published = end - timedelta(hours=2)
+    previous = end - timedelta(days=1)
+    fields = release()
+    text = fields["headline"]["quote"] + " " + fields["guidance"]["quote"]
+
+    def item(ident, when, content):
+        return {"id": ident, "create_time": when.astimezone(news_collection.CST).strftime("%Y-%m-%d %H:%M:%S"),
+                "rich_text": content}
+
+    monkeypatch.setattr(news_collection, "SOURCES", ("sina:152",))
+    body = json.dumps({"result": {"data": {"feed": {"list": [item("fixture", published, text),
+                      item("boundary", previous, "outside requested feed interval")]}}}}).encode()
+    monkeypatch.setattr("openinvest.db.event_store.DB_PATH", str(account.data_root / "db/events.db"))
+    monkeypatch.setattr("openinvest.services.event_trigger._watched_symbols", lambda: [])
+    monkeypatch.setattr("openinvest.services.embeddings.embed_text", lambda _: None)
+    news_collection.collect(store=account, since=(published - timedelta(hours=1)).isoformat(), now=now,
+                            fetcher=lambda *_: ("https://feed.invalid/releases", body))
+    candidate, = agent_queue.pending_news_items(memory_root=account.root)
+    submitted = {"url": candidate["url"], "source_snapshot_id": candidate["source_snapshot_id"], "title": text,
+                 "one_line_claim": "AAA posts a loss in line with consensus", "stance": "risk", "severity": "high",
+                 "event_type": "earnings", "affected_symbols": ["AAA"], "release_comparison": fields}
+    receipt = ingest_events([submitted])
+    assert receipt["ingested"] == 1
+    store = EventStore(str(account.data_root / "db/events.db"))
+    eid = receipt["events"][0]["event_id"]
+    monkeypatch.setattr(events, "_get_event_store", lambda: store)
+    monkeypatch.setattr(coordinator, "resolve_event_brief_multi", events.resolve_event_brief_multi)
+    brief = events.resolve_event_brief_multi(["AAA"])
+    assert brief.release_reports[0]["comparison"] == fields
+    assert brief.release_reports[0]["event_id"] == eid
+
+    ref = research_publication(account.data_root, schema_version=2, input_as_of="2025-01-02T00:00:00Z",
+        fields={"return_distribution": {"kind": "predictive", "unit": "simple_return_fraction",
+                "values": {"AAA": {"regime": "range_bound", "windows": {
+                    h: QUANTILES for h in ("5d", "20d", "60d")}}}}},
+        approved=("return_distribution",))
+    # Model outputs and transport are isolated; the source and distribution eligibility checks run normally.
+    at = datetime.now(timezone.utc)
+    monkeypatch.setattr(decision_evidence, "utc_now", lambda: at)
+    frame = closing_frame()
+    frame.index = pd.date_range(previous.date(), periods=2)
+    labels = [previous.date().isoformat(), end.date().isoformat()]
+    frame.attrs["source_observation"].update(
+        exchange_timezone="UTC", session_date=labels[-1], received_at=now.isoformat(),
+        completed_session_dates=labels, completion_ends=dict(zip(labels, [previous.isoformat(), end.isoformat()])),
+        daily_close_pair=dict(zip(labels, frame["Close"])),
+        bar_asof=str(frame.index[-1]),
+    )
+    monkeypatch.setattr(exchange_fee, "get_history_data", lambda *_: frame)
+    monkeypatch.setattr(session, "get_history_data", lambda *_: frame)
+    captured = {}
+    monkeypatch.setattr(debate, "_create_agent", _make_hold_cio_agent_factory(captured))
+    row = session.run_committee_session(
+        ["AAA"], research_bundle_ref=ref, on_asset_error="raise", max_workers=1, max_debate_rounds=1,
+        macro_view_override="MOCK_MACRO", portfolio_summary_override="MOCK_PORTFOLIO",
+        sentiment_brief_override="MOCK_SENTIMENT",
+    )["asset_committees"]["AAA"]
+    prepared = coordinator.prepare_committee_brief("AAA", research_bundle_ref=ref)
+    assert row["news_reaction"] == prepared["news_reaction"]
+    assert row["news_reaction"]["classification"] == "contrarian_tranche_review"
+    for role in ("quant", "risk", "cio"):
+        assert "contrarian_tranche_review" in captured[role]
+    assert "contrarian_tranche_review" in prepared["prompts"]["cio"]
+    assert "contrarian_tranche_review" not in prepared["market_citation_sources"]["market"]["text"]
+    assert fields["guidance"]["quote"] not in prepared["market_data"]
+    assert fields["guidance"]["quote"] in prepared["event_brief"]
+    for ident in (prepared["context_id"], row["input_health"]["context_id"]):
+        sealed = decision_evidence.load_context(account.root, ident, "AAA")
+        assert sealed["inputs"]["news_reaction"] == row["news_reaction"]
+        assert sealed["source_event_versions"] == brief.event_versions == {eid: store.get_event(eid)["_version_id"]}
+    store.conn.close()
+
+
+def test_positive_medium_distribution_without_news_reaches_both_cio_contracts(account, research_publication, monkeypatch):
+    from tests.test_reasoning_review_flow import transcript
+
+    medians = {"5d": -0.01, "20d": -0.005, "60d": 0.025}
+    distribution = {"kind": "predictive", "unit": "simple_return_fraction", "values": {"AAA": {
+        "regime": "range_bound", "windows": {h: {"n": 50, "p10": -0.1, "p50": p, "p90": 0.1}
+                                             for h, p in medians.items()}}}}
+    ref = research_publication(account.data_root, schema_version=2, input_as_of="2025-01-02T12:00:00Z",
+                               fields={"return_distribution": distribution}, approved=("return_distribution",))
+    raw = transcript()
+    captured = {}
+
+    class StubCio:
+        def run(self, prompt):
+            captured["cio"] = prompt
+            return raw.split("=== CIO ===\n")[1]
+
+    def agent(prompt, **kwargs):
+        if kwargs["role"] == "cio":
+            return StubCio()
+        return _make_hold_cio_agent_factory(captured)(prompt, **kwargs)
+
+    monkeypatch.setenv("INVEST_FORCE_JSON_OUTPUT", "0")
+    monkeypatch.setenv("INVEST_REASONING_BY", "agent")
+    monkeypatch.setattr(debate, "_create_agent", agent)
+    direct_result = direct(["AAA"], ref)["AAA"]
+    brief = coordinator.prepare_committee_brief("AAA", research_bundle_ref=ref, provider="unit", model="fixture")
+    host_result = coordinator.save_committee_transcript("AAA", raw, provider="unit", model="fixture",
+                                                        context_id=brief["context_id"])
+
+    for prompt in (captured["cio"], brief["prompts"]["cio"]):
+        packet = json.loads(prompt.split("ALLOCATION_REVIEW_JSON: ")[1].splitlines()[0])
+        assert packet == {"horizons": ["60d"], "positive_median_simple_returns": {"60d": 0.025}, "low_price": None}
+    for result in (direct_result, host_result):
+        assert result["verdict"]["reasoning_review"]["contract_error"] == "regret_horizon_required"
+        assert result["verdict"]["_raw_proposal"]["verdict"] == "HOLD"

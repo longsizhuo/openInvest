@@ -274,6 +274,7 @@ def run(
         'normalization_reused':len(reused),'source_verification_pending':verification_pending,
         # 看门狗读这个：归一化失败批数（缺 key / 额度 / 解析失败），job 本身仍算 success
         "normalize_failed": norm_stats.get("failed_batches", 0),
+        "rejected_release_comparisons": norm_stats.get("rejected_release_comparisons", 0),
         **trig,
         "dry_run": dry_run,
     }

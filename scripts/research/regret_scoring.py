@@ -17,7 +17,7 @@ from scripts.research.regret_paired import paired_windows
 from scripts.research.regret_window import ResearchWindow
 
 
-def _score_window(window: ResearchWindow, horizon: int, lambda_loss: Decimal, lambda_miss: Decimal):
+def score_window(window: ResearchWindow, horizon: int, lambda_loss: Decimal, lambda_miss: Decimal):
     """Return the scores, or a specific archive coverage gap. Never compress the calendar."""
     if window.origin is None:
         return {}, window.unavailable
@@ -56,7 +56,7 @@ def rescore(trajectories, horizons, lambda_loss=Decimal(1), lambda_miss=Decimal(
         seen.add(key)
         assessment, quote, attribution = add_evidence(trace["proposal"])
         for x in horizons:
-            scores, missing = _score_window(window, x, lambda_loss, lambda_miss)
+            scores, missing = score_window(window, x, lambda_loss, lambda_miss)
             terminal = window.future[x - 1] if len(window.future) >= x else None
             row = {k: v for k, v in trace.items() if k != "proposal"}
             row.update(horizon=x, lambda_loss=lambda_loss, lambda_miss=lambda_miss,

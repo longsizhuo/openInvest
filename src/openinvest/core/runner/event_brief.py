@@ -148,7 +148,7 @@ def _with_source_quality(brief,*,store=None):
     from openinvest.core.runner.event_format import EventBrief
     note=(f"[SOURCE_QUALITY] {state['current_unqualified_events']} 条近期事件未通过来源用途核验，未作为当前来源事实使用；"
           "这不是没有新闻或风险正常的证据。\n\n") if state.get("current_unqualified_events") else ""
-    return EventBrief(note+str(brief),getattr(brief,"event_versions",{}),state)
+    return EventBrief(note+str(brief),getattr(brief,"event_versions",{}),state, getattr(brief, "release_reports", ()))
 
 
 def _resolve_event_brief(

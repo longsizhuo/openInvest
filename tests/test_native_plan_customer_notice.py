@@ -1,6 +1,7 @@
 """Exercise the actual plan-receipt, verifier, release and channel gates in one ledger."""
 from datetime import datetime, timedelta, timezone
 import json
+import re
 
 import pytest
 import requests
@@ -417,7 +418,12 @@ def test_private_cost_result_requires_exact_completion_and_current_owner_release
     source = ready["direction_trigger"]
     assert source["category"] == "bank_entry_cost_review" and source["notification_id"] == source_id
     assert set(source) == {"category", "notification_id", "request_id", "valid_until"}
-    outgoing = json.dumps(ready, ensure_ascii=False)
+    # A valid digest can contain the digit sequence 1733. Keep checking every
+    # channel and metadata field for the private amount, excluding only opaque IDs.
+    outgoing = re.sub(
+        r'"(?:decision_id|context_id|notification_id|request_id|holder_release)": "[0-9a-f-]{24,64}"',
+        '""', json.dumps(ready, ensure_ascii=False),
+    )
     assert "759.93" not in outgoing and "1733" not in outgoing and "Synthetic private debate marker" not in outgoing
     assert not evidence.current_decision(store.root, {"decision_id": did}, SYMBOL, purpose="execution")
 

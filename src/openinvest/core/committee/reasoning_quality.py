@@ -11,7 +11,7 @@ from openinvest.core.committee.cio_parse import proposal_text_fields
 from openinvest.core.evidence_eligibility import digest
 
 POLICY="cio_reasoning_quality_v6"
-REVIEW_SCHEMA_VERSION = 4
+REVIEW_SCHEMA_VERSION = 5
 CHECKS={"source_attribution","time_and_units","arithmetic","internal_consistency",
         "constraint_authority","exit_purpose","probability_event_definition"}
 CODES={"source_misquotation","unsupported_case_fact","arithmetic_or_unit_error","internal_contradiction",
@@ -44,6 +44,8 @@ If holder_direction.basis is market_only_for_holder, require the actual chosen a
 If holder_direction.basis is bank_entry_cost, the action must be BUY or ACCUMULATE with public market support and substantive counterevidence independent of the lower book-cost comparison. The typed position must provide the source-qualified Bank of Taiwan CNY/g holding and bank_entry_cost with pre_fee_relation=below, bound to the market reference. The actual all-in cost per gram must remain below the recorded book cost. Treat unknown extra fees or next quotes as conditional. A below-cost posted ask neither establishes an expected return nor permits sizing an order.
 Separate market direction/evidence from account suitability, execution readiness and the chosen action. A valid positive market assessment may coexist with zero executable allocation.
 For ADD versus HOLD, check the stated objective and the time and sides of any cost comparison. A historical average entry cost measures whether the average can fall, not whether an addition can earn a prospective net return. A past move smaller than the spread cannot prove the future return is too small. A claim of a guaranteed fill or bid-side exit from a midpoint or an unverified channel is unsupported. Do not flag a reasonable HOLD or ADD solely because the underlying forecast is debatable.
+Compare ADD, HOLD and the selected exit over the same stated horizon. For a LIQUIDITY_EXIT, verify the positive source-qualified account.future_cash_need from constraint_refs; public market quotes cannot establish the cash need. In a qualified low price range or when a qualified medium-term median is positive, check the selected alternative's regret_horizon, opportunity_cost.versus, distinct consequences on_recovery/on_failure and cited support. For HOLD, require the specific observed fact that argues against a first tranche and the upside that waiting would forgo on a recovery at that horizon. For ADD examine a failed rebound; for a reduction examine the recovery forgone versus the downside avoided. A bare appeal to near-term uncertainty or an unrelated citation does not supply the required countercase. Flag a missing required comparison as analysis_contract_missing (protocol_structure), using the supplied allocation_review source as the contract basis. Leave the investment judgment to the CIO.
+A five-session round-trip comparison applies to that short exit horizon. It cannot veto a staged medium-term allocation by itself. Keep actual spreads, fees and downside exposure in the medium-horizon comparison. A positive historical median is a conditional scenario, not a guaranteed payoff or permission to trade.
 For a next_bank_posting opportunity plan, distinguish what warrants a new analysis from what warrants changing direction. The next qualified two-sided Bank of Taiwan quote can resolve a concrete question about adding, holding, or reducing even when further evidence is needed to change direction. A level needed before a review is worthwhile belongs in a regular plan. Any successor to a triggered posting plan must identify what new evidence justifies another review.
 For reassessment_plan, verify that the proposed BUY, ACCUMULATE, TRIM, or SELL depends on rechecking a named premise at the first new qualified two-sided Bank of Taiwan posting before it can be used as active advice. Both confirmation and failure warrant the new analysis. It is a one-time review and must not use or replace the ordinary opportunity or risk plan as a substitute. Do not infer a fill, future direction, or trading permission from a review condition.
 When a sell-and-repurchase scenario uses a bank bid for the sale and a bank ask for the later purchase, both quoted price sides already incorporate the spread. Only charges outside those postings are separate. Unknown future sides or charges leave the exact net proceeds unknown.
@@ -325,13 +327,16 @@ def make_request(*,sources:dict,proposal:dict,model:str="unknown") -> dict:
 
 def proposal_sources(facts:dict,sections:dict) -> dict:
     """Keep generated plans and analyst judgments out of user/market authority."""
-    from openinvest.core.committee.evidence import execution_constraints_context, research_context
+    from openinvest.core.committee.evidence import allocation_review, execution_constraints_context, research_context
     from openinvest.core.committee.scenarios import market_citation_catalog, visible_market_reference
     from openinvest.services.position_facts import position_inputs_at
     cutoff = facts.get("analysis_as_of") or facts.get("prepared_at")
     sources={name:{'kind':kind,'text':'not_provided'} for name,kind in (
         ('market','market_input'),('macro','macro_input'),('events','normalized_reports_not_verified_truth'))}
     sources.update(market_citation_catalog(facts))
+    if comparison := allocation_review(facts.get("symbol"), facts.get("low_price"), facts.get("research_view")):
+        sources["allocation_review"] = _scoped_source("protocol_structure", "medium_horizon_opportunity_cost_required",
+                                                    comparison)
     if research := research_context(facts.get("research_view")):
         sources["research"] = {"kind": "qualified_public_research_parameters", "text": research}
     for name,key,kind in [("regime","regime_brief","rule_classification_and_historical_reference"),
@@ -489,8 +494,8 @@ def parse_review(raw:str,request:dict) -> dict:
                 "error":str(exc),"source_qualification_granted":False,"trade_authorized":False}
 
 
-def alternative_contract(proposal:dict, *, schema_version=REVIEW_SCHEMA_VERSION) -> dict:
-    if type(schema_version) is not int or schema_version not in (2, 3, REVIEW_SCHEMA_VERSION):
+def alternative_contract(proposal:dict, *, schema_version=REVIEW_SCHEMA_VERSION, sources=None) -> dict:
+    if type(schema_version) is not int or schema_version not in (2, 3, 4, REVIEW_SCHEMA_VERSION):
         return {"valid":False,"reason":"unsupported_verifier_contract"}
     alternatives=proposal.get("alternatives")
     if not isinstance(alternatives,list):return {"valid":False,"reason":"typed_alternatives_missing"}
@@ -513,7 +518,7 @@ def alternative_contract(proposal:dict, *, schema_version=REVIEW_SCHEMA_VERSION)
         expected = EXIT_INTENTS.get(entry["kind"])
         if (expected or schema_version >= 4) and entry.get("exit_intent") != expected:
             return {"valid": False, "reason": "alternative_exit_intent", "kind": entry["kind"]}
-        if expected and schema_version >= 4:
+        if schema_version >= 5 or (expected and schema_version >= 4):
             for key in ("support", "counterevidence"):
                 evidence = entry.get(key)
                 items = evidence if isinstance(evidence, list) else [evidence]
@@ -543,6 +548,31 @@ def alternative_contract(proposal:dict, *, schema_version=REVIEW_SCHEMA_VERSION)
                 return {"valid": False, "reason": "tactical_exit_path_missing"}
     elif intent is not None:
         return {"valid": False, "reason": "chosen_exit_intent"}
+    review = (sources or {}).get("allocation_review")
+    if schema_version >= 5 and review and action != "UNCLEAR":
+        selected_kind = ({"BUY": "ADD", "ACCUMULATE": "ADD", "HOLD": "HOLD_EXISTING"}.get(action)
+                         or next(kind for kind in kinds if EXIT_INTENTS.get(kind) == intent))
+        selected = alternatives[kinds.index(selected_kind)]
+        if selected.get("regret_horizon") not in review["value"]["horizons"]:
+            return {"valid": False, "reason": "regret_horizon_required", "kind": selected_kind}
+        cost = selected.get("opportunity_cost")
+        comparison = "ADD" if action == "HOLD" else "HOLD_EXISTING"
+        if (not isinstance(cost, dict) or cost.get("versus") != comparison
+                or not all(isinstance(cost.get(key), str) and cost[key].strip() for key in ("on_recovery", "on_failure"))
+                or cost["on_recovery"].strip() == cost["on_failure"].strip()):
+            return {"valid": False, "reason": "opportunity_cost_required", "kind": selected_kind}
+        if selected_kind == "LIQUIDITY_EXIT":
+            need = sources["account.future_cash_need"]["value"]
+            if ("account.future_cash_need" not in (selected.get("constraint_refs") or [])
+                    or need.get("status") != "qualified" or not need.get("source_ref")):
+                return {"valid": False, "reason": "liquidity_need_source_required", "kind": selected_kind}
+            return {"valid": True}
+        support = selected["support"]
+        support = support if isinstance(support, str) else " ".join(support)
+        calculation = sources.get("scenario_math", {}).get("value", {})
+        citations = calculation.get("market_citation_validation", {}).get("citations", [])
+        if not any(f"[{row['citation_id']}]" in support for row in citations):
+            return {"valid": False, "reason": "action_support_citation_required", "kind": selected_kind}
     return {"valid":True}
 
 

@@ -42,7 +42,7 @@ def _json_output_addendum() -> str:
   "hold_reason": "maintain_position|wait_for_entry_quote|wait_for_market_evidence|wait_for_edge|user_constraint|data_untrusted" 或 null,
   "holder_direction": {"basis": "market_only_for_holder|bank_entry_cost|account_specific|unknown", "support_citation": "exact ID of the market quote supporting the chosen action", "counter_citation": "different exact ID of substantive counterevidence"},
   "market_assessment": {"event": "terminal_return", "direction": "bullish|bearish|uncertain|unknown", "horizon": "判断期限或未知", "support": "本次市场支持证据", "counterevidence": "实质反证及局限", "execution_data_gaps": "只列执行资料缺口，不作为市场看空证据"},
-  "alternatives": 数组；必须分别列 HOLD_EXISTING、ADD、REDUCE_RISK、THESIS_EXIT、TACTICAL_REENTRY，可增加 LIQUIDITY_EXIT；每项含 kind、applicability（applicable|not_applicable|unknown，依据持仓、可用资金与明确约束；不偏好不等于不适用）、market_evaluation（每项必填 favorable|unfavorable|mixed|unknown，只衡量市场依据）、exit_intent、support、counterevidence、constraint_refs、assumptions、data_gaps；每个退出项按各自目的填写支持证据与反证，未知项写明缺口；TRIM/SELL 的 exit_intent 绑定所选退出项，择时再入场须单列 reentry_condition 和 expected_path,
+  "alternatives": 数组；必须分别列 HOLD_EXISTING、ADD、REDUCE_RISK、THESIS_EXIT、TACTICAL_REENTRY，可增加 LIQUIDITY_EXIT；每项含 kind、applicability（applicable|not_applicable|unknown，依据持仓、可用资金与明确约束；不偏好不等于不适用）、market_evaluation（每项必填 favorable|unfavorable|mixed|unknown，只衡量市场依据）、exit_intent、support、counterevidence、constraint_refs、assumptions、data_gaps；每项都须写明支持与反证，退出项按各自目的举证；低位或中期分布占优时所选项另填 regret_horizon、opportunity_cost，并在 support 引用市场原文 [citation_id]；TRIM/SELL 的 exit_intent 绑定所选退出项，择时再入场须单列 reentry_condition 和 expected_path,
   "review_plan": 按上述结构给出条件、单位、带时区有效期和变更理由的对象，或 null,
   "scenario_analysis": 数组或空数组；每项只给 scenario_id、position_ref（逐字引用 typed position facts）、target_price、currency、unit、assumption="no_trade"、reason。金额由后端复算，不自填损失、未实现或已实现盈亏；缺数据保持未知，不以缺少场景为方向门槛,
   "market_citations": 数组或[]；每项必填citation_id（ASCII字母开头，仅字母/数字/下划线/连字符，最长64字符）、source_id（market|macro|events|market_snapshot|bank_bid|bank_ask）、source_quote（逐字引用本次原始市场来源，保留发行人或市场主语；私人账户字段只能引用各自账户事实）；context_ref可省略或null，有值必须逐字等于本次context_id。可用source_start指定原文字符偏移（从0计），dimensions仅填有来源的product/currency/unit/side/observed_at/available_at/sampling_granularity；逐笔、完成盘末笔与盘中极值不可互替,
@@ -66,7 +66,7 @@ Ignore the `VERDICT: / CONFIDENCE: ...` text format above. Output **a single JSO
   "hold_reason": "maintain_position|wait_for_entry_quote|wait_for_market_evidence|wait_for_edge|user_constraint|data_untrusted" or null,
   "holder_direction": {"basis": "market_only_for_holder|bank_entry_cost|account_specific|unknown", "support_citation": "exact ID of the market quote supporting the chosen action", "counter_citation": "different exact ID of substantive counterevidence"},
   "market_assessment": {"event": "terminal_return", "direction": "bullish|bearish|uncertain|unknown", "horizon": "horizon or unknown", "support": "market support", "counterevidence": "material counterevidence and limitations", "execution_data_gaps": "execution gaps, not bearish market evidence"},
-  "alternatives": an array with separate HOLD_EXISTING, ADD, REDUCE_RISK, THESIS_EXIT and TACTICAL_REENTRY entries; optional LIQUIDITY_EXIT. Each includes kind, applicability (applicable|not_applicable|unknown based on holdings, available funds and stated constraints; an unchosen option may be applicable), market_evaluation (required for each option; favorable|unfavorable|mixed|unknown based on market evidence only), exit_intent, support, counterevidence, constraint_refs, assumptions and data_gaps. Give each exit its own purpose, support and counterevidence, naming any evidence gap. Bind a TRIM or SELL to the selected exit_intent. A tactical exit requires its own reentry_condition and expected_path,
+  "alternatives": an array with separate HOLD_EXISTING, ADD, REDUCE_RISK, THESIS_EXIT and TACTICAL_REENTRY entries; optional LIQUIDITY_EXIT. Each includes kind, applicability (applicable|not_applicable|unknown based on holdings, available funds and stated constraints; an unchosen option may be applicable), market_evaluation (required for each option; favorable|unfavorable|mixed|unknown based on market evidence only), exit_intent, support, counterevidence, constraint_refs, assumptions and data_gaps. Supply support and counterevidence for every option, addressing each exit’s own purpose. At a low price rank or with a favorable medium-term distribution include regret_horizon and opportunity_cost in the selected option and cite [citation_id] in its support. Bind a TRIM or SELL to the selected exit_intent. A tactical exit requires its own reentry_condition and expected_path,
   "review_plan": conditions, units, timezone-aware expiry and explicit replacement reason using the structure above, or null,
   "scenario_analysis": array or []; each entry contains scenario_id, position_ref (exact sealed typed position ref), target_price, currency, unit, assumption="no_trade", reason. The backend calculates amounts; do not supply loss/unrealized/realized PnL. Missing scenario data does not select an action,
   "market_citations": array or []; each entry requires citation_id (ASCII letter first, letters/digits/underscore/hyphen, maximum 64 characters), source_id (market|macro|events|market_snapshot|bank_bid|bank_ask), source_quote (verbatim public input retaining the issuer or market subject; personal account assertions require the corresponding account source); context_ref may be omitted or null, otherwise it must exactly match the current context_id. Optional source_start selects the zero-based character offset; optional dimensions must match the source product/currency/unit/side/observed_at/available_at/sampling_granularity. A session-final posting cannot establish an intraday extreme,
@@ -143,6 +143,14 @@ def build_cio_prompt(asset: Dict[str, Any], json_mode: bool = False) -> str:
             "does not distinguish the options, say that direction is unresolved and identify the missing or conflicting evidence.",
         ),
         ADD_DECISION=bilingual(
+            "**中期分批比较**：在 ADD、HOLD_EXISTING 和各退出项分别提供该项的支持与反证。"
+            "当 ALLOCATION_REVIEW_JSON 给出低位实证或正的中期期末中位收益，"
+            "在所选项填写 regret_horizon（从正中位收益的期限中选20d或60d；仅低位触发时任选一个）及 opportunity_cost 对象。"
+            "这两个期限均为日历天。opportunity_cost.versus 在 HOLD 时填 ADD，其余方向填 HOLD_EXISTING。分别在 on_recovery 和 on_failure 说明反弹延续和失败时相对它的代价。"
+            "HOLD 须交代反弹延续时相对首批加仓的踏空代价，ADD 须交代假反弹相对等待的新增下行，减仓须衡量放弃反弹与避免下行。"
+            "所选项的 support 用 [citation_id] 绑定实质支持事实：选择等待时必须说明哪一条当时的反证使首批加仓不合适。用款退出在 constraint_refs 绑定已核实的 account.future_cash_need。"
+            "有研究分位可据以说明条件情景；无含费可成交收益时定性说明并明确净差未知。"
+            "五盘内覆盖双边点差属于短线来回交易的检验，不能作为20d/60d分批配置的否决条件；按选定期限评估费用与下行。\n"
             "**加仓判断**\n"
             "- 分别评估顺势增加敞口与摊低历史买入均价。低于原均价仅是摊低均价的条件；"
             "除非用户明确规定只在低于均价时买入，否则当前买价高于原均价不否决顺势加仓，低于原均价也不证明值得买。"
@@ -161,6 +169,16 @@ def build_cio_prompt(asset: Dict[str, Any], json_mode: bool = False) -> str:
             "若仍等待，说明新条件会补足哪条证据。当前报价已经满足的比较条件不能当成未来确认。"
             "已有足够证据时，缺成交量、未见第二次突破或未来报价未知都不是单独的否决条件。"
             "已达旧复核条件须交代结果；新价位属于模型提出的复核条件。偏多仍可对应 HOLD，资金和风险约束分别核对。",
+            "**Medium-term tranches.** Give each ADD, HOLD_EXISTING and exit alternative its own support and counterevidence. "
+            "When ALLOCATION_REVIEW_JSON identifies a qualified low price rank or a positive 20d/60d "
+            "terminal median, record regret_horizon and opportunity_cost in the chosen alternative. Select a "
+            "positive-median horizon if supplied, otherwise use 20d or 60d at a low price rank. Both use calendar days. Set opportunity_cost.versus to ADD for HOLD and HOLD_EXISTING for other actions. Describe the two conditional consequences in on_recovery and on_failure. "
+            "Compare the cost of being wrong against another action at that horizon: the upside a HOLD misses versus a "
+            "first tranche, the extra downside an ADD carries in a failed rebound, or the rebound a reduction gives up "
+            "versus the downside avoided. In support, bind a material fact to [citation_id]; for HOLD explain the current "
+            "counterevidence against adding a first tranche. For a liquidity exit, bind its qualified account.future_cash_need in constraint_refs. Use supplied quantiles as conditional scenarios, and leave "
+            "an unmeasured net difference qualitative. Five-session spread coverage is a short round-trip test and cannot "
+            "veto medium-term tranches. Assess actual fees and downside at the chosen horizon.\n"
             "**Adding exposure**\n"
             "- Evaluate adding on a supported recovery and lowering the historical average entry cost separately. "
             "An entry above book cost does not defeat the case for adding unless the user explicitly sets that condition. "

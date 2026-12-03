@@ -29,7 +29,7 @@ from openinvest.core.runner.event_brief import resolve_event_brief_multi
 from openinvest.core.runner.loaders import (
     add_bank_entry_brief, add_bank_plan_trigger_evidence, add_gold_reference_history, append_event_stance_line,
     add_jd_gold_market_quote, add_named_gold_close, add_private_bank_cost_review, load_committee_history, load_committee_research, load_market_reference, load_named_gold_close,
-    load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief,
+    add_news_reaction, load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief,
 )
 from openinvest.services.analysis_targets import committee_target
 from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
@@ -116,7 +116,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     from openinvest.core.decision_evidence import preparation_state, market_snapshot
     from openinvest.core.memory_store import MemoryStore
 
-    from openinvest.core.committee.evidence import research_for_symbol, research_context
+    from openinvest.core.committee.evidence import allocation_review, low_price_evidence, research_for_symbol, research_context
     prepared_state = preparation_state(MemoryStore().root)
     pm = PortfolioManager()
     target, symbol = committee_target(pm, symbol)
@@ -265,9 +265,12 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     if path_profile is not None:path_profile={**path_profile,"forecast_qualification":historical_qualification}
 
     from openinvest.core.decision_evidence import utc_now
-    from openinvest.core.committee.evidence import cio_source_context
+    from openinvest.core.committee.evidence import cio_source_context, news_reaction_context
     market, jd_gold_quote = add_jd_gold_market_quote(market, target, position_facts, pm.store)
-    analysis_as_of = utc_now().isoformat()
+    clock = utc_now()
+    analysis_as_of = clock.isoformat()
+    market, news_reaction = add_news_reaction(market, symbol, df_target, event_brief, research, clock)
+    research_block += news_reaction_context(news_reaction)
     source_context = cio_source_context(market, regime_brief, analysis_as_of,
                                         macro_data=str(macro_data), event_brief=event_brief,historical_qualification=historical_qualification)
     facts = {
@@ -275,6 +278,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         **({"jd_gold_market_quote": jd_gold_quote} if jd_gold_quote is not None else {}),
         **({"named_gold_close": named_gold_close} if named_gold_close is not None else {}),
         "research_view": research,
+        **({"news_reaction": news_reaction} if news_reaction else {}),
         "regime_brief": regime_brief, "sentiment_brief": sentiment_brief,
         "path_profile": path_profile, "atr_pct": metrics.get("atr_pct"),
         "historical_qualification":historical_qualification,"historical_reference_audit":historical_audit,
@@ -283,6 +287,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         "path_reference": reentry_reference,
         "current_price": metrics.get("current_price"),
         "ohlcv_snapshot": market_snapshot(df_target),
+        "low_price": low_price_evidence(metrics.get("price_quantile_2y"), frame_attributes.get("source_observation")),
         "native_bank_tape_id": frame_attributes.get("native_bank_tape_id"),
         "native_bank_tape_valid_until": frame_attributes.get("native_bank_tape_valid_until"),
         **({"native_bank_holiday_candidate_id": frame_attributes["native_bank_holiday_candidate_id"]}
@@ -331,6 +336,8 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         "risk_round2_after_quant": build_risk_officer_prompt(target, "rebuttal")+"\n\n"+constraints+"\n\n"+position_context + research_block,
         "cio": build_cio_prompt(target) + "\n\n" + source_context+"\n\n"+constraints+"\n\n"+position_context+scenario_context+citation_context + research_block,
     }
+    if comparison := allocation_review(symbol, facts["low_price"], research):
+        prompts["cio"] += "\nALLOCATION_REVIEW_JSON: " + json.dumps(comparison, ensure_ascii=False)
     if named_gold_close is not None:
         from openinvest.services.gold_named_review import CIO_INSTRUCTIONS
         prompts["cio"] += "\n\n" + CIO_INSTRUCTIONS
@@ -355,6 +362,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         "position_facts": facts['position_facts'],
         "market_reference": facts['market_reference'],
         "research_view": research,
+        **({"news_reaction": news_reaction} if news_reaction else {}),
         "market_citation_sources": citation_sources,
         "macro_data": facts["macro_data"],
         # 事件层 RAG 召回（Macro 专用，与 Direct run_macro_view(event_brief=) 同口径）
@@ -726,22 +734,26 @@ def save_committee_transcript(symbol: str, raw: str, *, provider: str = "claude"
     if parsed_cio.get("_verdict_parse_failed"):
         raise ValueError("CIO 段解析不出裁决（UNCLEAR），请修正后重交")
     from openinvest.core.committee.reasoning_quality import make_request,proposal_sources
-    from openinvest.services.reasoning_review import review_once,external_request,preserve_submission
+    from openinvest.services.reasoning_review import review_once,external_request,preserve_submission,submitted_review
     from openinvest.core.committee.agent_io import _create_agent,_ask
     from openinvest.utils.llm import get_llm_config_safe,reasoning_by_agent
     backend_allowed=not reasoning_by_agent()
-    request=make_request(sources=proposal_sources({**context["inputs"],"context_id":context_id},sections),
-        proposal={"fields":parsed_cio.get("_raw_proposal") or {},"memo":cio,"wire":cio},
-        model=get_llm_config_safe()[2] if backend_allowed else "host_reported:"+provider+":"+(model or "unknown"))
     signature = digest({"symbol": symbol, "transcript": raw, "provider": provider, "model": model})
     receipt = store.root / ".evidence/receipts" / f"{context_id}.json"
     with _file_lock(receipt):
+        issued = None
         if receipt.exists():
             prior = json.loads(receipt.read_text())
             if prior.get("signature") != signature:
                 raise ValueError("context_id already submitted with different content; prepare a new request")
             if prior.get("state")=="awaiting_verification":
-                pass
+                issued = submitted_review(store.root, context_id)
+                if not issued["resume_allowed"]:
+                    raise ValueError("original_verification_context_no_longer_current")
+                request = json.loads(issued["user_prompt"])
+                if (request["sources"]["analysis_context"]["value"] != context_id
+                        or request["proposal"]["wire"] != cio):
+                    raise ValueError("original_verification_submission_binding_failure")
             elif prior.get("state") != "done":
                 raise ValueError("Previous submission outcome is uncertain; inspect evidence before retrying")
             else:
@@ -751,6 +763,10 @@ def save_committee_transcript(symbol: str, raw: str, *, provider: str = "claude"
                 valid = current_decision(store.root, prior["response"], symbol)
                 return {**prior["response"], "replayed": True, "response_type": "historical_receipt", "current_advice_valid": valid,
                         "current_direction_valid": current_decision(store.root,prior["response"],symbol,purpose="display")}
+        else:
+            request=make_request(sources=proposal_sources({**context["inputs"],"context_id":context_id,"symbol":symbol},sections),
+                proposal={"fields":parsed_cio.get("_raw_proposal") or {},"memo":cio,"wire":cio},
+                model=get_llm_config_safe()[2] if backend_allowed else "host_reported:"+provider+":"+(model or "unknown"))
         preserve_submission(store.root,context_id,symbol,raw,provider,model)
         review=review_once(request,memory_root=store.root,agent_factory=_create_agent,ask=_ask,asset=symbol,
                            external_raw=reasoning_review_json,backend_allowed=backend_allowed)
@@ -759,6 +775,8 @@ def save_committee_transcript(symbol: str, raw: str, *, provider: str = "claude"
             mark_requests_waiting_review(store.root,context["inputs"].get("trigger_requests",[]),context_id,request["request_sha256"],review["status"])
             response={**external_request(request),"reasoning_review":review,"context_id":context_id,
                       "proposal_preserved":True,"replayed":False}
+            if issued is not None:
+                response.update(system_prompt=issued["system_prompt"], user_prompt=issued["user_prompt"])
             _atomic_write_text(receipt,json.dumps({"signature":signature,"state":"awaiting_verification","response":response},ensure_ascii=False))
             return response
         _atomic_write_text(receipt, json.dumps({"signature": signature, "state": "started"}))

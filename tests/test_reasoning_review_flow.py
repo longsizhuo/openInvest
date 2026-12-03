@@ -171,3 +171,36 @@ def test_billed_empty_verifier_does_not_automatically_charge_same_request_again(
     second=review_once(req,memory_root=tmp_path/'memory',agent_factory=lambda *a,**kw:object(),ask=ask,asset='TEST')
     assert first['status']=='unavailable' and first['retryable'] is False
     assert second['replayed'] and called==[1]
+
+
+def test_coordinator_resumes_only_the_issued_v4_request_after_the_v5_upgrade(tmp_path, monkeypatch):
+    from openinvest.core.committee import reasoning_quality
+    from openinvest.services import reasoning_review
+    from tests.integrity_helpers import context_id
+
+    monkeypatch.setattr("openinvest.core.memory_store.MEMORY_ROOT", tmp_path / "memory")
+    monkeypatch.setattr("openinvest.paths.INVEST_ROOT", tmp_path)
+    monkeypatch.setenv("INVEST_REASONING_BY", "agent")
+    ctx = context_id("SYNTHETIC", current_price=100)
+    rows = exit_alternatives()
+    del rows[0]["support"]  # Accepted under the v4 contract actually issued to the host.
+    raw = transcript(rows)
+    args = {"provider": "unit", "model": "fixture", "context_id": ctx}
+    with monkeypatch.context() as v4:
+        for module in (reasoning_quality, reasoning_review):
+            v4.setattr(module, "REVIEW_SCHEMA_VERSION", 4)
+            v4.setattr(module, "SYSTEM_PROMPT", "Original v4 verification instructions.")
+        issued = save_committee_transcript("SYNTHETIC", raw, **args)
+    assert issued["status"] == "verification_required"
+    assert json.loads(issued["user_prompt"])["verifier_contract"]["schema_version"] == 4
+    assert reasoning_review.submitted_review(tmp_path / "memory", ctx)["resume_allowed"]
+
+    retry = save_committee_transcript("SYNTHETIC", raw, reasoning_review_json="{}", **args)
+    assert retry["reasoning_review"]["status"] == "invalid_response"
+    assert retry["user_prompt"] == issued["user_prompt"] and retry["system_prompt"] == issued["system_prompt"]
+    response = json.dumps({"request_sha256": issued["request_sha256"], "checks": dict.fromkeys(CHECKS, "passed"),
+                           "issues": []})
+    done = save_committee_transcript("SYNTHETIC", raw, reasoning_review_json=response, **args)
+    assert done["verdict"]["reasoning_review"]["status"] == "passed"
+    assert done["verdict"]["reasoning_review"]["request_sha256"] == issued["request_sha256"]
+    assert len(list((tmp_path / "memory/.evidence/reasoning/drafts").glob("*.json"))) == 1

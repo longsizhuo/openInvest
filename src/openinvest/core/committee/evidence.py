@@ -52,6 +52,51 @@ def research_for_symbol(view: dict | None, symbol: str) -> dict | None:
     }
 
 
+def low_price_evidence(price_rank: float | None, source_observation: dict | None) -> dict | None:
+    """Bind a low rank to the qualified history and policy in force at preparation."""
+    from openinvest.core.config import load_config
+
+    if price_rank is None or (source_observation or {}).get("history_basis_qualified") is not True:
+        return None
+    threshold = load_config().regime.low_quantile_threshold
+    return {"rank": price_rank, "threshold": threshold} if price_rank <= threshold else None
+
+
+def allocation_review(symbol, low_price, research):
+    """Describe the required comparison, independent of news and the selected action."""
+    medium = ("20d", "60d")
+    positive = {}
+    if (research and research["status"] == "available" and research["use"] == "advice"
+            and research["symbol"] == symbol and "return_distribution" in research["parameters"]):
+        windows = research["parameters"]["return_distribution"]["value"]["windows"]
+        positive = {h: windows[h]["p50"] for h in medium if windows[h]["p50"] > 0}
+    if not positive and not low_price:
+        return None
+    return {"horizons": list(positive or medium), "positive_median_simple_returns": positive,
+            "low_price": low_price}
+
+
+def news_reaction_context(reaction: dict | None) -> str:
+    """Show the interpretation outside every citable source; keep verbatim reports in the event brief."""
+    if not reaction:
+        return ""
+    measured = []
+    for report in reaction["reports"]:
+        fields = report["comparison"]
+        pairs = {k: {name: v for name, v in pair.items() if name != "quote"}
+                 for k, pair in (fields or {}).items() if k in ("headline", "guidance") and pair}
+        measured.append({**report, "comparison": pairs})
+    reading = {
+        "contrarian_tranche_review": "价格急跌与 20d/60d 研究分布背离，可复核反向小额分批配置；比较短期下行与中期踏空。",
+        "fundamental_deterioration": "发行人下调指引，构成基本面反证；不能仅因价格下跌而认定错杀。",
+        "inconclusive": "现有证据不足以认定情绪错杀。",
+    }[reaction["classification"]]
+    return ("\n\n=== 二阶预期差 / NEWS REACTION ASSESSMENT ===\n" + reading
+            + " 收盘区间包含其他市场变化；已如期的宏观读数本身不能证明发行人基本面改善。"
+              "研究分位数以发布时的 regime 为条件，须保留 p10 下行风险。\n"
+            + json.dumps({**reaction, "reports": measured}, sort_keys=True, ensure_ascii=False, allow_nan=False))
+
+
 def research_context(research: dict | None) -> str:
     if not research or not research["parameters"]:
         return ""

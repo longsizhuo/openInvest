@@ -33,7 +33,7 @@ def test_market_judgment_does_not_choose_account_feasibility_or_direction(market
 @pytest.mark.parametrize("bad", [None, "not_applicable", "", {}, 1])
 def test_invalid_new_option_is_rejected_before_real_verifier_dispatch(bad):
     req = make_request(sources={}, proposal={"fields": {"alternatives": options(bad)}, "memo": "Synthetic."})
-    assert req["verifier_contract"]["schema_version"] == 4
+    assert req["verifier_contract"]["schema_version"] == 5
     def unexpected(*a, **kw):
         pytest.fail("invalid option reached model verifier")
     review = review_once(req, memory_root=None, agent_factory=unexpected, ask=unexpected, asset="TEST")
@@ -85,7 +85,7 @@ def test_direct_committee_rejects_invalid_market_axis_even_when_agent_would_appr
     assert verdict["_raw_proposal"]["verdict"] == "BUY" and verdict["alloc_cny"] == 0
 
 
-@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("version", [2, 3, 4])
 def test_issued_receipt_is_read_back_unchanged_and_unsupported_versions_fail(tmp_path, monkeypatch, version):
     rows = [{"kind": kind, "applicability": "unknown", "market_evaluation": "unknown", "exit_intent": intent}
             for kind, intent in (("HOLD_EXISTING", None), ("ADD", None),
@@ -93,7 +93,12 @@ def test_issued_receipt_is_read_back_unchanged_and_unsupported_versions_fail(tmp
     if version == 2:
         for row in rows:
             del row["market_evaluation"]
-    req = make_request(sources={}, proposal={"fields": {"alternatives": rows}})
+    fields = {"alternatives": rows}
+    if version == 4:
+        fields = exit_proposal(None, "HOLD")
+        # v4 required support only on exit alternatives.
+        del fields["alternatives"][0]["support"]
+    req = make_request(sources={}, proposal={"fields": fields})
     req["verifier_contract"]["schema_version"] = version
     req["request_sha256"] = digest({k: v for k, v in req.items() if k != "request_sha256"})
     root = tmp_path / "memory"
@@ -115,7 +120,7 @@ def test_issued_receipt_is_read_back_unchanged_and_unsupported_versions_fail(tmp
     old = path.read_bytes()
     assert review_once(req, **args)["replayed"]
     assert path.read_bytes() == old
-    for version in (None, 1, 5, True, "3"):
+    for version in (None, 1, 6, True, "3"):
         assert not alternative_contract({"alternatives": options("mixed")}, schema_version=version)["valid"]
 
 
@@ -218,3 +223,106 @@ def test_explicit_plan_expiry_requires_an_absolute_instant(key):
         errors = narrative_schema_errors({key: {**plan, "expires_at": invalid}})
         assert {"code": "proposal_schema_invalid", "path": key + ".expires_at"} in errors
     assert narrative_schema_errors({key: {**plan, "expires_at": "2026-08-26T17:22:00+08:00"}}) == []
+
+
+@pytest.mark.parametrize("kind", ["HOLD_EXISTING", "ADD", "REDUCE_RISK"])
+@pytest.mark.parametrize("field", ["support", "counterevidence"])
+def test_every_alternative_must_present_both_sides(kind, field):
+    proposal = exit_proposal(None, "HOLD")
+    del next(row for row in proposal["alternatives"] if row["kind"] == kind)[field]
+    assert alternative_contract(proposal) == {"valid": False, "reason": "alternative_" + field, "kind": kind}
+
+
+def test_low_price_uses_qualified_observations_and_the_effective_threshold():
+    from openinvest.core.committee.evidence import low_price_evidence
+    from openinvest.core.config import set_config_override
+
+    set_config_override({"regime": {"low_quantile_threshold": 0.15}})
+    observed = {"history_basis_qualified": True}
+    assert low_price_evidence(0.15, observed) == {"rank": 0.15, "threshold": 0.15}
+    assert low_price_evidence(0.16, observed) is None
+    for unknown in (None, {}, {"history_basis_qualified": False}):
+        assert low_price_evidence(0.01, unknown) is None
+
+
+def medium_research(symbol="SYNTHETIC"):
+    return {"symbol": symbol, "use": "advice", "status": "available", "parameters": {
+        "return_distribution": {"kind": "predictive", "unit": "simple_return_fraction", "value": {"windows": {
+            "5d": {"p50": -0.01}, "20d": {"p50": -0.005}, "60d": {"p50": 0.025}}}}}}
+
+
+@pytest.mark.parametrize("change", [{"symbol": "OTHER"}, {"status": "unavailable"}, {"use": "evaluate"},
+                                    {"parameters": {}}])
+def test_other_symbols_and_unqualified_research_cannot_trigger_the_burden(change):
+    from openinvest.core.committee.evidence import allocation_review
+
+    assert allocation_review("SYNTHETIC", None, {**medium_research(), **change}) is None
+
+
+@pytest.mark.parametrize(("verdict", "intent", "kind", "cost"), [
+    ("HOLD", None, "HOLD_EXISTING", "Waiting would forgo the first tranche's upside if the recovery continues."),
+    ("ACCUMULATE", None, "ADD", "An early tranche loses more than holding the existing position if the rally fails."),
+    ("TRIM", "risk_reduction", "REDUCE_RISK", "A partial sale would miss a recovery on the reduced exposure."),
+])
+@pytest.mark.parametrize("trigger", ["low_price", "research"])
+def test_medium_horizon_contract_checks_selected_action_and_binds_actual_evidence(verdict, intent, kind, cost, trigger):
+    from openinvest.core.committee.reasoning_quality import proposal_sources
+
+    source = "New orders contracted this month. The prior quarter's margin was sustained."
+    facts = {"market_data": source, "symbol": "SYNTHETIC",
+             **({"low_price": {"rank": 0.1, "threshold": 0.2}} if trigger == "low_price"
+                else {"research_view": medium_research()})}
+    sources = proposal_sources(facts, {})
+    selected = exit_proposal(intent, verdict)
+    row = next(opt for opt in selected["alternatives"] if opt["kind"] == kind)
+
+    def review():
+        req = make_request(sources=sources, proposal={"fields": selected, "memo": "Synthetic"})
+        return review_once(req, memory_root=None, agent_factory=None, ask=None, asset="SYNTHETIC", backend_allowed=False)
+
+    row["support"] = "Near-term uncertainty."
+    assert review()["contract_error"] == "regret_horizon_required"
+    row["regret_horizon"] = "5d"  # A short round trip cannot answer the allocation question.
+    assert review()["contract_error"] == "regret_horizon_required"
+    row["regret_horizon"] = "20d"
+    if trigger == "research":
+        assert review()["contract_error"] == "regret_horizon_required"
+        row["regret_horizon"] = "60d"
+    assert review()["contract_error"] == "opportunity_cost_required"
+    row["opportunity_cost"] = {"versus": "ADD" if verdict == "HOLD" else "HOLD_EXISTING",
+                               "on_recovery": "Short-term uncertainty.", "on_failure": "Short-term uncertainty."}
+    assert review()["contract_error"] == "opportunity_cost_required"
+    row["opportunity_cost"].update(on_recovery=cost if verdict != "ACCUMULATE" else "The first tranche gains on a rebound.",
+                                   on_failure=cost if verdict == "ACCUMULATE" else "Less exposure to the continued decline.")
+    assert review()["contract_error"] == "action_support_citation_required"
+    bullish = verdict == "ACCUMULATE"
+    clause = source.split(". ")[1] if bullish else source.split(". ")[0] + "."
+    row["support"] = ("Margins held [observation]." if bullish else "Orders contracted [observation].")
+    row["counterevidence"] = ("Orders contracted." if bullish else "Margins held.")
+    assert review()["contract_error"] == "action_support_citation_required"
+    selected["market_citations"] = [{"source_id": "market", "citation_id": "observation", "source_quote": clause}]
+    assert review()["reason"] == "external_verifier_required"
+    selected["market_citations"][0]["source_quote"] = "Orders expanded sharply."
+    assert review()["contract_error"] == "financial_scenario_invalid"
+
+
+def test_a_qualified_liquidity_exit_binds_account_need_instead_of_a_market_quote():
+    from openinvest.core.committee.reasoning_quality import proposal_sources
+    from openinvest.services.position_facts import build_position_facts
+
+    position = build_position_facts("SYNTHETIC", user_constraints={"future_cash_need": {
+        "status": "reported", "scope": "next month", "value": 500.0, "currency": "CNY"}}, user_visible_at="2026-01-01T00:00:00Z")
+    facts = {"symbol": "SYNTHETIC", "analysis_as_of": "2026-01-02T00:00:00Z", "position_facts": position,
+             "low_price": {"rank": 0.12, "threshold": 0.2}}
+    proposal = exit_proposal("liquidity_need", "SELL")
+    selected = {"kind": "LIQUIDITY_EXIT", "exit_intent": "liquidity_need", "applicability": "applicable",
+                "market_evaluation": "mixed", "support": "An upcoming payment must be funded.",
+                "counterevidence": "A recovery would reward retained exposure.", "regret_horizon": "20d",
+                "opportunity_cost": {"versus": "HOLD_EXISTING", "on_recovery": "The sold tranche misses the gain.",
+                                     "on_failure": "The sold tranche avoids the decline."}}
+    proposal["alternatives"].append(selected)
+    sources = proposal_sources(facts, {})
+    assert alternative_contract(proposal, sources=sources)["reason"] == "liquidity_need_source_required"
+    selected["constraint_refs"] = ["account.future_cash_need"]
+    assert alternative_contract(proposal, sources=sources)["valid"]
+    assert not alternative_contract(proposal, sources=proposal_sources({**facts, "position_facts": None}, {}))["valid"]

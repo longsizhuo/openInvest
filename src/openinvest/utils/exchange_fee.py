@@ -76,7 +76,7 @@ def _source_json(value):
 
 def _persist_source(symbol, saved):
     """Share the original acquisition witness, never a refreshed cache clock."""
-    value = {key:saved[key] for key in ('provider','metadata','basis','signature','received_at','failed','observed_prices')}
+    value = {key:saved[key] for key in ('provider','metadata','basis','signature','received_at','failed','observed_prices','daily_close_pair')}
     payload = json.dumps({'schema':1,'symbol':symbol,**value},sort_keys=True,separators=(',',':'),default=_source_json)
     digest = hashlib.sha256(payload.encode()).hexdigest()
     with _STORE._lock, _STORE.conn:
@@ -128,20 +128,20 @@ def _history_basis(store, symbol, frame):
 
 
 def _history_source(frame, symbol, *, provider=None, metadata=None, basis='adjusted_close', failed=False, received_at=None,
-                    observed_prices=None):
+                    observed_prices=None, daily_close_pair=None):
     from openinvest.utils.market_observation import history_observation,utc_time
     saved = _source_cache(symbol)
     signature = _frame_signature(frame)
     if provider is not None:
         saved.update(provider=provider, metadata=metadata or {}, basis=basis, signature=signature,
                      received_at=received_at or datetime.now(timezone.utc).isoformat(), failed=failed,
-                     observed_prices=dict(observed_prices or {}))
+                     observed_prices=dict(observed_prices or {}), daily_close_pair=daily_close_pair)
         _persist_source(symbol,saved)
     else:
         restored = _restore_source(symbol,signature)
         if (restored and (saved.get('signature') != signature or utc_time(saved.get('received_at')) is None
                           or utc_time(restored['received_at']) >= utc_time(saved['received_at']))):
-            saved.update(restored)
+            saved.update(restored, daily_close_pair=restored.get('daily_close_pair'))
     aligned = saved.get('signature') == signature
     selected = saved.get('provider', 'cache_unverified') if aligned else 'cache_unverified'
     source_failed = failed or saved.get('failed', False)
@@ -155,6 +155,8 @@ def _history_source(frame, symbol, *, provider=None, metadata=None, basis='adjus
     latest_observed = (aligned and latest_date in saved.get('observed_prices',{})
         and saved['observed_prices'][latest_date] == float(frame['Close'].iloc[-1]))
     result['latest_price_observed'] = bool(latest_observed)
+    if aligned and saved.get('daily_close_pair'):
+        result['daily_close_pair'] = saved['daily_close_pair']
     if not latest_observed:
         # Metadata from a successful historical row cannot date a retained,
         # unrefreshed latest price. Keep the old value solely as a reference.
@@ -387,6 +389,7 @@ def adjusted_with_raw(df: pd.DataFrame) -> pd.DataFrame:
         out["Close"] = df["Adj Close"]
         out = out.drop(columns=["Adj Close"])
     out["CloseRaw"] = df["Close"]
+    out.attrs["price_basis"] = "adjusted_close" if "Adj Close" in df.columns else "raw_close"
     return out
 
 
@@ -487,6 +490,7 @@ def get_history_data(
     selected_received_at = None
     observed_prices = {}
     selected_basis = 'adjusted_close'
+    daily_close_pair = None
     if should_fetch_yf:
         yf_got_data = False
         _STORE.mark_fetched('ATTEMPT:yfinance:'+symbol)
@@ -509,6 +513,11 @@ def get_history_data(
             if not df_yf.empty:
                 from openinvest.utils.market_observation import provider_metadata
                 selected_metadata = provider_metadata(ticker)
+                if "price_basis" in df_yf.attrs:
+                    selected_basis = df_yf.attrs["price_basis"]
+                    tail = df_yf["Close"].tail(2)
+                    if len(tail) == 2 and np.isfinite(tail).all() and (tail > 0).all():
+                        daily_close_pair = {stamp.date().isoformat(): float(close) for stamp, close in tail.items()}
                 nan_days = {}
                 rebuilt = {}
                 for idx, row in df_yf.iterrows():
@@ -569,7 +578,7 @@ def get_history_data(
     if not df_db.empty:
         _history_source(df_db, symbol, provider=selected_provider, metadata=selected_metadata,
                         basis=selected_basis, failed=yf_fetch_failed, received_at=selected_received_at,
-                        observed_prices=observed_prices)
+                        observed_prices=observed_prices, daily_close_pair=daily_close_pair)
         out = _apply_period(_apply_cutoff(df_db, as_of_date), period)
         basis = _history_basis(_STORE,symbol,out)
         out.attrs['source_observation'] = {**out.attrs.get('source_observation',{}),**basis}
@@ -625,14 +634,14 @@ def _get_fund_history(symbol: str, period: str, as_of_date: Optional[str]) -> pd
 # ==========================================
 # 3. 对外接口
 # ==========================================
-def macro_daily_source(frame, symbol, *, max_age):
+def macro_daily_source(frame, symbol, *, max_age, now=None):
     """Qualify a daily factor without requiring an intraday live quote."""
     from zoneinfo import ZoneInfo
     from openinvest.utils.market_observation import frame_observation, observation_now, utc_time
 
     if frame is None or frame.empty or "Close" not in frame:
         return None
-    now = observation_now()
+    now = now or observation_now()
     source = frame_observation(frame, now=now)
     if (source.get("contract") != "openinvest.market_observation.v1"
             or source.get("interval") != "1d" or source.get("provider") != "yfinance"

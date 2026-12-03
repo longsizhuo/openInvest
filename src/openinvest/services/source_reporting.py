@@ -258,6 +258,8 @@ EVENT_FIELDS=("event_id","one_line_claim","event_type","stance","severity","ts",
 
 def event_payload(event):
     result={key:event.get(key) for key in EVENT_FIELDS}
+    if event.get("release_comparison") is not None:
+        result["release_comparison"] = event["release_comparison"]
     result["severity"]={1:"low",2:"mid",3:"high"}.get(result["severity"],result["severity"])
     for key in ("entities","affected_symbols"):result[key]=sorted(set(result[key] or []))
     return result
