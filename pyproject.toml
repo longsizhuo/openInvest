@@ -48,7 +48,7 @@ ibkr = ["ib_async>=2.1.0,<3"]  # jobs/ibkr_autopilot 经本机 IB Gateway（TWS 
 
 [project.urls]
 Homepage = "https://github.com/longsizhuo/openInvest"
-Documentation = "https://github.com/longsizhuo/openInvest/tree/main/docs/wiki"
+Documentation = "https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/README.md"
 Repository = "https://github.com/longsizhuo/openInvest"
 Issues = "https://github.com/longsizhuo/openInvest/issues"
 Changelog = "https://github.com/longsizhuo/openInvest/blob/main/CHANGELOG.md"
