@@ -79,6 +79,6 @@ LLM-driven decision support — **not investment advice**. LLMs make mistakes an
 ## Links
 
 - [Repository & full docs (中文)](https://github.com/longsizhuo/openInvest)
-- [Wiki](https://github.com/longsizhuo/openInvest/tree/main/docs/wiki)
+- [Wiki](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/README.md)
 - [RFC: Agent-Native Investment Runtime](https://github.com/longsizhuo/openInvest/issues/133)
 - License: MIT
