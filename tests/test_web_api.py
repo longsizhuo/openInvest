@@ -136,6 +136,25 @@ def client(tmp_store, monkeypatch):
 
 # ---------- 端点测试 ----------
 
+def test_decisions_preserve_feedback_and_execution_evidence(client, tmp_store):
+    from datetime import date
+    from openinvest.core.decision_ledger import record_feedback
+
+    day = date.today().isoformat()
+    directory = tmp_store.root / ".committee" / day
+    directory.mkdir(parents=True)
+    (directory / "AAPL.md").write_text("**Symbol**: AAPL\n**Verdict**: BUY (confidence 0.70)\n")
+    key = f"{day}/AAPL"
+    record_feedback(key, "deferred")
+    receipt = client.post("/api/decisions/execution", json={"decision_id": key, "executed": False})
+    assert receipt.status_code == 200 and receipt.json()["execution_evidence"] == "self_reported"
+    response = client.get("/api/decisions")
+    assert response.status_code == 200
+    row, = response.json()["decisions"]
+    assert row["feedback_status"] == "deferred" and row["executed"] is False
+    assert response.json()["summary"]["adoption_denominator"] == 0
+
+
 def test_health(client):
     r = client.get("/api/health")
     assert r.status_code == 200

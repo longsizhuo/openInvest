@@ -13,11 +13,12 @@ from openinvest.core.evidence_eligibility import digest
 
 import logging
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from openinvest.core.committee.agent_io import worker_output_status
 from openinvest.core.committee.cio_parse import forced_hold, rewrite_tags
-from openinvest.core.memory_store import MemoryStore
+from openinvest.core.memory_store import MemoryStore, _file_lock, _atomic_write_text
 from openinvest.utils.base_currency import base_currency
 
 if TYPE_CHECKING:
@@ -114,38 +115,43 @@ def build_input_health(report: "CommitteeReport", verdict: Dict[str, Any],
     return health
 
 
-def _archive_previous_run(path: Any) -> Optional[Any]:
-    """同日已有 transcript → 挪到 <date>/runs/<sym>_<HHMMSS>.md（按旧文件 mtime 命名）。
-
-    事件触发的同日重跑过去直接覆盖 10:00 的日报裁决，verdict_review 只看得到最后一次。
-    归档目录不在任何读方的 glob("*.md") 范围内（它们都只扫 <date>/ 一层），
-    <sym>.md 仍是"当日最新"的唯一可信源，读方零改。
-    """
+def _archive_previous_run(path: Path) -> Optional[Path]:
+    """Copy the previous daily transcript while its writer holds the day file lock."""
     if not path.exists():
         return None
     stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime("%H%M%S")
     runs_dir = path.parent / RUNS_SUBDIR
-    runs_dir.mkdir(parents=True, exist_ok=True)
     target = runs_dir / f"{path.stem}_{stamp}.md"
     n = 1
-    while target.exists():  # 同秒重跑：加序号，绝不覆盖
+    while target.exists():
         n += 1
         target = runs_dir / f"{path.stem}_{stamp}_{n}.md"
-    try:
-        path.replace(target)
-    except FileNotFoundError:
-        # 同标的并发跑（web 触发撞上 cron）：另一个进程已经把它挪走了。旧行为是直接覆盖，
-        # 这里也不能比旧行为更糟——当没有旧件，照常写新文件（CR #431 建议 2）。
-        return None
+    _atomic_write_text(target, path.read_text(encoding="utf-8"))
     return target
+
+
+def save_decision_transcript(root: Path, decision_id: str, path: Path, text: str, *, archive: bool) -> Path:
+    """Seal this decision before publishing its daily transcript."""
+    from openinvest.core.decision_evidence import _write_once
+
+    immutable = root / ".evidence/transcripts" / f"{decision_id}.md"
+    immutable.parent.mkdir(parents=True, exist_ok=True)
+    with immutable.open("x", encoding="utf-8", newline="\n") as output:
+        output.write(text)
+    _write_once(immutable.with_suffix(".json"), {"text": text})
+    with _file_lock(path):
+        if archive:
+            _archive_previous_run(path)
+        _atomic_write_text(path, text)
+    return immutable
 
 
 def _persist(report: "CommitteeReport", verdict: Dict[str, Any],
              *, output_dir: Optional[Any] = None,
              date_override: Optional[str] = None,
              debate_meta: Optional[Dict[str, Any]] = None,
-             input_health: Optional[Dict[str, Any]] = None) -> None:
-    """落盘 committee markdown
+             input_health: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """落盘 committee markdown 并返回本次封存的 Input Health。
 
     output_dir: 默认 memory/.committee/<date>/；backtest 时覆盖到 memory/.backtest/
     date_override: backtest 穿越历史某天用
@@ -191,6 +197,7 @@ def _persist(report: "CommitteeReport", verdict: Dict[str, Any],
     report.cio_memo=("[AUDIT_ONLY] 历史研究原文；不授予当前建议、交易或学习资格。\n\n"+original_model_memo
                      if output_dir is not None else decision_display_memo(verdict,original_model_memo,verdict['scenario_validation']))
     from openinvest.core.decision_evidence import record_decision
+    verdict["decision_date"] = today
     evidence = record_decision(store.root, report.asset.get("symbol", ""),
                                {"cio_memo": report.cio_memo,"cio_raw_response":getattr(report,"cio_raw_response",""),
                                 "cio_attempts":getattr(report,"cio_attempts",[]),"original_model_memo":original_model_memo,"fields": verdict.get("_raw_proposal"),
@@ -278,20 +285,7 @@ def _persist(report: "CommitteeReport", verdict: Dict[str, Any],
             lines.append(f"\n### Round {round_no} — Quant\n{quant_hist[i]}")
             lines.append(f"\n### Round {round_no} — Risk\n{risk_hist[i]}")
 
-    # 归档放在一切都拼好之后、写盘前一行：中间任何一步（macro 快照拉行情、拼块）抛异常时，
-    # 当天的 <sym>.md 必须原样还在——mcp_server / committee_cmds 靠它判断"今天跑过没"
-    # （CR #431 建议 1）。backtest（output_dir 指定）反复重写是有意的，不归档。
-    if output_dir is None:
-        archived = _archive_previous_run(path)
-        if archived is not None:
-            log.info("persist: 同日重跑，旧 transcript 归档到 %s", archived)
-    path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
-    from openinvest.core.decision_evidence import _write_once
-    immutable = store.root / ".evidence/transcripts" / f"{evidence['decision_id']}.md"
-    immutable.parent.mkdir(parents=True, exist_ok=True)
-    with immutable.open("x", encoding="utf-8", newline="\n") as output:
-        output.write("\n".join(lines))
-    _write_once(immutable.with_suffix(".json"), {"text": "\n".join(lines)})
+    save_decision_transcript(store.root, evidence["decision_id"], path, "\n".join(lines), archive=output_dir is None)
     if output_dir is None and health.get("context_id"):
         from openinvest.services.agent_queue import acknowledge_context_decision
         review=verdict.get("reasoning_review") or {}
@@ -311,6 +305,7 @@ def _persist(report: "CommitteeReport", verdict: Dict[str, Any],
         "debate_converged": debate_meta["converged"] if debate_meta else None,
         "input_health": health,
     })
+    return health
 
 
 __all__ = [

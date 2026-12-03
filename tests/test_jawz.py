@@ -1,0 +1,171 @@
+"""Anonymous Jawz MCP reads used by the Coordinator's optional macro context."""
+
+import json
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from urllib.error import HTTPError
+
+import pytest
+
+from openinvest.services import jawz
+
+
+AS_OF = "2026-11-20"
+HEALTH_DATE = "2026-12-02"
+CALL_START = datetime(2026, 12, 2, 19, 38, tzinfo=UTC)
+
+
+@pytest.fixture
+def mcp(monkeypatch):
+    dashboard = {
+        "as_of": AS_OF, "as_of_requested": AS_OF, "generated_at": "2026-11-22T22:23:04.666Z",
+        "algorithm_version": "2026-11-01", "compute_version": "read-v11-d4",
+        "rules_note": "That day Jawz published regime RED (daily snapshot, taken 06:29 UTC).",
+        "pending_blocks": [],
+        "blocks": [
+            {
+                "key": "regime",
+                "badge": {"value": "RED", "held_since": AS_OF, "held_since_is_floor": False},
+                "rows": [
+                    {"key": "money", "point_in_time": True,
+                     "data": {"cadence": "weekly", "status": "ok"}},
+                ],
+            },
+            {
+                "key": "investment",
+                "badge": {"value": "BOOMING", "held_since": "2026-08-05", "held_since_is_floor": True},
+                "rows": [
+                    {"key": "capex", "point_in_time": True,
+                     "data": {"cadence": "quarterly", "status": "ok"}},
+                    {"key": "chips", "point_in_time": False,
+                     "data": {"cadence": "monthly", "status": "ok"}},
+                ],
+            },
+        ],
+    }
+    health = {
+        "as_of": HEALTH_DATE,
+        "collector": {"status": "healthy", "last_refresh": "2026-12-02T06:29:26.210Z"},
+        "sources": [{"source_id": "FRED: WALCL", "last_updated": HEALTH_DATE,
+                     "latest_observation": "2026-11-25", "expected_cadence": "weekly"}],
+        "curated_sources": [{"source_id": "PBoC", "last_updated": "2026-11-13T09:58:55.703+00:00",
+                             "latest_observation": "2026-10-01", "expected_cadence": "monthly"}],
+        "any_stale": False, "any_unavailable": False,
+        "scope_note": "Current publisher freshness for ingested sources.",
+    }
+    responses = {
+        name: {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": data}}
+        for name, data in (("get_dashboard", dashboard), ("get_data_health", health))
+    }
+    requests = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (CALL_START + timedelta(seconds=len(requests))).astimezone(tz)
+
+    def open_request(request, timeout):
+        assert request.full_url == "https://jawz.ai/api/mcp"
+        assert request.get_method() == "POST"
+        assert not request.has_header("Authorization")
+        packet = json.loads(request.data)
+        assert set(packet) == {"jsonrpc", "id", "method", "params"}
+        assert packet["jsonrpc"] == "2.0" and packet["method"] == "tools/call"
+        requests.append(packet["params"])
+        response = responses[packet["params"]["name"]]
+        if isinstance(response, HTTPError):
+            raise response
+        return BytesIO(json.dumps(response).encode())
+
+    monkeypatch.setattr(jawz, "datetime", Clock)
+    monkeypatch.setattr(jawz, "urlopen", open_request)
+    return dashboard, health, responses, requests
+
+
+def test_dated_macro_and_current_source_health_have_separate_clocks(mcp):
+    dashboard, health, _, requests = mcp
+    result = jawz.read_macro_context(AS_OF)
+    assert requests == [
+        {"name": "get_dashboard", "arguments": {"as_of": AS_OF}},
+        {"name": "get_data_health", "arguments": {}},
+    ]
+    macro = result["dashboard"]
+    assert macro["as_of"] == AS_OF and macro["cadence"] == "daily"
+    for key in ("algorithm_version", "compute_version", "rules_note", "generated_at"):
+        assert macro[key] == dashboard[key]
+    assert datetime.fromisoformat(macro["retrieved_at_utc"]) == CALL_START + timedelta(seconds=1)
+    assert macro["excluded_non_pit_cards"] == ["investment"]
+    assert macro["cards"] == [{
+        "key": "regime", "value": "RED", "held_since": AS_OF, "held_since_is_floor": False,
+        "inputs": [{"key": "money", "status": "ok", "cadence": "weekly"}],
+    }]
+    current = result["data_health"]
+    assert current["as_of"] == HEALTH_DATE
+    assert datetime.fromisoformat(current["retrieved_at_utc"]) == CALL_START + timedelta(seconds=2)
+    for key in ("collector", "sources", "curated_sources"):
+        assert current[key] == health[key]
+        assert key not in macro
+
+
+def test_today_accepts_live_dashboard_without_dated_read_fields(mcp):
+    dashboard, _, _, _ = mcp
+    dashboard["as_of"] = HEALTH_DATE
+    dashboard["compute_version"] = "read-v11"
+    del dashboard["as_of_requested"], dashboard["rules_note"]
+    for block in dashboard["blocks"]:
+        for row in block["rows"]:
+            del row["point_in_time"]
+
+    macro = jawz.read_macro_context(HEALTH_DATE)["dashboard"]
+    assert macro["compute_version"] == "read-v11" and "rules_note" not in macro
+    assert macro["excluded_non_pit_cards"] == []
+    investment = next(card for card in macro["cards"] if card["key"] == "investment")
+    assert investment["held_since"] == "2026-08-05" and investment["held_since_is_floor"] is True
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("as_of", "2026-11-19"), ("pending_blocks", ["money"]), ("blocks", []),
+])
+def test_mismatched_or_incomplete_dashboard_raises(mcp, key, value):
+    dashboard, _, _, _ = mcp
+    dashboard[key] = value
+    with pytest.raises(ValueError):
+        jawz.read_macro_context(AS_OF)
+
+
+def test_reject_held_since_after_dashboard_date(mcp):
+    dashboard, _, _, _ = mcp
+    dashboard["blocks"][0]["badge"]["held_since"] = "2026-11-21"
+    with pytest.raises(ValueError, match="held_since"):
+        jawz.read_macro_context(AS_OF)
+
+
+@pytest.mark.parametrize("key", ["algorithm_version", "compute_version", "rules_note"])
+def test_missing_dated_metadata_raises(mcp, key):
+    dashboard, _, _, _ = mcp
+    del dashboard[key]
+    with pytest.raises((ValueError, KeyError)):
+        jawz.read_macro_context(AS_OF)
+
+
+@pytest.mark.parametrize("tool", ["get_dashboard", "get_data_health"])
+@pytest.mark.parametrize("error", ["jsonrpc", "tool", "missing_structured", "http"])
+def test_remote_read_failure_raises_without_returning_a_partial_brief(mcp, tool, error):
+    _, _, responses, _ = mcp
+    if error == "http":
+        responses[tool] = HTTPError(jawz.ENDPOINT, 429, "Too Many Requests", {}, None)
+        expected = HTTPError
+    elif error == "jsonrpc":
+        responses[tool] = {"jsonrpc": "2.0", "id": 1,
+                           "error": {"code": -32602, "message": "Invalid parameters"}}
+        expected = ValueError
+    elif error == "tool":
+        responses[tool]["result"] = {
+            "isError": True, "content": [{"type": "text", "text": "Source unavailable"}],
+        }
+        expected = ValueError
+    else:
+        responses[tool]["result"] = {"content": [{"type": "text", "text": "No structured data"}]}
+        expected = (ValueError, KeyError)
+    with pytest.raises(expected):
+        jawz.read_macro_context(AS_OF)

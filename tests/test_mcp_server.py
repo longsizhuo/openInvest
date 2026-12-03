@@ -10,7 +10,7 @@ EXPECTED_TOOLS = {
     # 健康自检：纯 MCP agent（无 Bash 权限）的第一步，与 CLI `doctor` 同源（#444）
     "doctor", "quality_status",
     "status", "strategy", "history", "live_prices", "what_if", "discipline",
-    "decisions", "explain_decision", "record_execution", "ingest_event",
+    "decisions", "explain_decision", "record_feedback", "record_execution", "ingest_event",
     "buy", "sell", "deposit", "withdraw", "run_committee",
     # Agent 自己编排委员会（Coordinator）：出题 / 收卷，后端不调模型（2026-10-18 插件不持 key）
     "prepare_committee", "submit_committee",
@@ -140,7 +140,8 @@ def test_error_paths_return_dict_not_raise():
         explain_decision, record_execution, sell, withdraw,
     )
     assert "error" in explain_decision("no-slash")
-    assert "error" in record_execution("no-slash", True)
+    with pytest.raises(ValueError):
+        record_execution("no-slash", True)
     assert sell("GC=F", units=-1, price=1)["status"] == "error"
     assert withdraw("CNY", amount=0)["status"] == "error"
 
@@ -209,6 +210,7 @@ def test_advisory_mode_blocks_non_whitelisted_tools(monkeypatch):
         "prepare_committee": {"symbol": "GC=F"},
         "submit_committee": {"symbol": "GC=F", "transcript": "=== CIO ===\nVERDICT: HOLD"},
         "pending_news": {}, "pending_committees": {}, "source_snapshot": {"snapshot_id":"synthetic"}, "committee_review": {"context_id":"a"*32}, "daily_report": {}, "quality_status": {}, "collect_news":{}, "event_history":{},
+        "record_feedback": {"decision_id": "2026-01-01/GC=F", "feedback_status": "declined"},
         "record_execution": {"decision_id": "2026-01-01/GC=F", "executed": True},
         "ingest_event": {"title": "t", "url": "https://x.co/a"},
     }
@@ -289,10 +291,16 @@ def test_run_committee_reports_progress_over_real_mcp_session(monkeypatch):
 
     from openinvest.connectors.mcp_server import mcp
 
-    def fake_session(*, symbols, max_debate_rounds, progress_callback):
+    reference = {"universe_id": "public-us", "version": "v1", "sha256": "a" * 64}
+
+    receipt = {"context_id": "original-context", "research_view": {"bundle_ref": reference, "parameters": {}}}
+
+    def fake_session(*, symbols, max_debate_rounds, progress_callback, research_bundle_ref):
+        assert research_bundle_ref == reference
         for phase in ("round_1_start", "round_1_done", "cio_start", "cio_done"):
             progress_callback({"phase": phase})
-        return {"asset_committees": {symbols[0]: {"verdict": {"verdict": "HOLD", "confidence": 0.5}}}}
+        verdict = {"verdict": "HOLD", "confidence": 0.5, "decision_id": "a" * 32, "context_id": "b" * 32}
+        return {"asset_committees": {symbols[0]: {"input_health": receipt, "verdict": verdict}}}
 
     monkeypatch.setattr("openinvest.core.committee_runner.run_committee_session", fake_session)
     monkeypatch.setattr("openinvest.jobs.verdict_review.load_confidence_lookup", lambda: {})
@@ -305,11 +313,12 @@ def test_run_committee_reports_progress_over_real_mcp_session(monkeypatch):
     async def go():
         async with create_connected_server_and_client_session(mcp) as client:
             return await client.call_tool(
-                "run_committee", {"symbol": "AAPL", "force": True},
+                "run_committee", {"symbol": "AAPL", "force": True, "research_bundle_ref": reference},
                 progress_callback=on_progress)
 
     res = asyncio.run(go())
     assert not res.isError
+    assert {key: res.structuredContent["result"][key] for key in receipt} == receipt
     assert got == [(1, "round_1_start"), (2, "round_1_done"), (3, "cio_start"), (4, "cio_done")]
 
 
@@ -320,7 +329,8 @@ def test_decisions_view_filters_and_caps(monkeypatch):
 
     def d(i, sym, verdict, executed):
         return {"decision_id": f"2026-10-{i:02d}/{sym}", "symbol": sym, "verdict": verdict,
-                "executed": executed, "intervention": None, "execution": None}
+                "executed": executed, "intervention": None, "execution": None,
+                "feedback_status": "no_response", "execution_evidence": "unknown"}
 
     rows = [d(9, "GC=F", "ACCUMULATE", True), d(8, "AAPL", "HOLD", None),
             d(7, "GC=F", "ACCUMULATE", False), d(6, "GC=F", "HOLD", None)]
@@ -332,3 +342,31 @@ def test_decisions_view_filters_and_caps(monkeypatch):
     assert out["summary"]["executed"] == 1 and out["summary"]["not_executed"] == 1
 
     assert dl.decisions_view(limit=0)["returned"] == 4  # 0 = 全部
+
+
+def test_local_cli_records_feedback_and_legacy_execution_independently(capfd):
+    import json
+    from datetime import date
+
+    from openinvest.cli import build_parser
+    from openinvest.core.memory_store import MemoryStore
+
+    day = date.today().isoformat()
+    directory = MemoryStore().root / ".committee" / day
+    directory.mkdir(parents=True)
+    (directory / "AAPL.md").write_text("**Symbol**: AAPL\n**Verdict**: BUY (confidence 0.70)\n")
+    legacy = f"{day}/AAPL"
+    parser = build_parser()
+
+    def run(*argv):
+        args = parser.parse_args(argv)
+        args.func(args)
+        return json.loads(capfd.readouterr().out)
+
+    receipt = run("record_feedback", legacy, "deferred", "--reason", "timing",
+                  "--display-confirmed", "--idempotency-key", "later")
+    assert receipt["feedback_status"] == "deferred" and receipt["display_confirmed"] is True
+    run("record_execution", legacy, "--rejected", "--reason", "still waiting")
+    row, = run("decisions")["decisions"]
+    assert row["feedback_status"] == "deferred" and row["executed"] is False
+    assert row["execution_evidence"] == "self_reported"

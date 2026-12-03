@@ -42,7 +42,7 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, get_args
 
 from openinvest.paths import INVEST_ROOT  # noqa: E402
 
@@ -102,13 +102,16 @@ def main() -> None:
     # _print_json 用 sys.__stdout__ 写真正的 JSON。
     sys.stdout = sys.stderr
 
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
 
     # 远端模式（hub-and-spoke）：INVEST_API_BASE 设置时子命令转发给远端 hub。
     # 必须在 args.func（任何 MemoryStore()/PortfolioManager() 实例化）之前分发——
     # MemoryStore.__init__ 会 mkdir memory/，客户端机器不应产生这个目录。
     import os
     if os.getenv("INVEST_API_BASE", "").strip():
+        if args.cmd == "prepare_committee" and args.jawz_as_of is not None:
+            parser.error("--jawz-as-of requires local prepare_committee; the remote hub API does not accept it")
         from openinvest.remote_dispatch import maybe_dispatch_remote
         if maybe_dispatch_remote(args):
             return
@@ -133,6 +136,8 @@ def _add_idempotency_key(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     """全部子命令的 argparse 定义（tests/test_mcp_server.py 的 CLI↔MCP 对等测试也读它）。"""
+    from openinvest.core.decision_calc import FeedbackReason, FeedbackStatus, FillStatus
+
     parser = _JsonArgumentParser(prog="skill")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -158,16 +163,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("explain_decision",
         help="单条决议完整回放：4 角色辩论全文 + CIO memo + path snapshot（等价 MCP explain_decision）")
-    p.add_argument("decision_id", help='形如 "2026-07-03/GC=F"（decisions 输出里的 decision_id）')
+    p.add_argument("decision_id", help='decisions 返回的 UUID，也接受能唯一定位的旧日期/标的键')
     p.set_defaults(func=cmd_explain_decision)
 
     p = sub.add_parser("record_execution",
-        help="记录你对某条决议的执行/拒绝 + 原因（等价 POST /api/decisions/execution）")
-    p.add_argument("decision_id", help='形如 "2026-07-03/GC=F"（decisions 输出里的 decision_id）')
+        help="记录某条决议的实际执行声明和原因（等价 POST /api/decisions/execution）")
+    p.add_argument("decision_id", help='decisions 返回的 UUID，也接受能唯一定位的旧日期/标的键')
     p.add_argument("--rejected", action="store_true", help="标记为未执行（默认=已执行）")
     p.add_argument("--reason", help="原因（估值过高/资金不足/不同意委员会/...），宿主 Agent 采集")
-    p.add_argument("--trade-ids", dest="trade_ids", help="关联 trades.db id，逗号分隔（可选）")
+    p.add_argument("--trade-ids", help="逗号分隔的 trades.db 整数 ID 或 history:<序号>")
+    p.add_argument("--fill-status", choices=get_args(FillStatus))
+    p.add_argument("--context-id")
+    p.add_argument("--idempotency-key")
     p.set_defaults(func=cmd_record_execution)
+    p = sub.add_parser("record_feedback", help="记录用户对建议的反馈")
+    p.add_argument("decision_id", help="decisions 返回的决议 ID")
+    p.add_argument("feedback_status", choices=get_args(FeedbackStatus))
+    p.add_argument("--reason", choices=get_args(FeedbackReason))
+    p.add_argument("--display-confirmed", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--context-id")
+    p.add_argument("--idempotency-key")
+    p.set_defaults(func=cmd_record_feedback)
     sub.add_parser("doctor").set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("init")
@@ -207,10 +223,30 @@ def build_parser() -> argparse.ArgumentParser:
                    help="可选：调 DeepSeek 给一句话中文总结（需要 DEEPSEEK_API_KEY）")
     p.set_defaults(func=cmd_correlate)
 
+    p = sub.add_parser("research_bundle", help="获取公共研究整包，在本地验签、查看或预览账户方案")
+    bundle = p.add_subparsers(dest="operation", required=True)
+    fetch = bundle.add_parser("get", help="下载指定投资范围和版本的整包，输出不可变引用")
+    fetch.add_argument("universe_id")
+    fetch.add_argument("version")
+    resolve = bundle.add_parser("resolve", help="按用途解析已缓存的签名包")
+    resolve.add_argument("bundle_ref", type=Path, help="get 输出的 JSON 引用文件")
+    resolve.add_argument("--use", choices=["audit", "evaluate", "advice"], required=True)
+    preview = bundle.add_parser("preview", help="使用 advice 视图、本地账户快照和用户约束生成只读方案")
+    preview.add_argument("bundle_ref", type=Path)
+    preview.add_argument("account_snapshot", type=Path)
+    preview.add_argument("user_policy", type=Path)
+    for operation in (fetch, resolve, preview):
+        operation.add_argument("--as-of", required=True, type=datetime.fromisoformat,
+                               help="含时区的 ISO 8601 研究时点")
+        operation.set_defaults(func=cmd_research_bundle)
+
     p = sub.add_parser("prepare_committee")
     p.add_argument("symbol")
     p.add_argument("--provider", default="agent")
     p.add_argument("--model", default="")
+    p.add_argument("--research-bundle-ref", type=Path, help="本机 research_bundle get 输出的 JSON 引用文件")
+    p.add_argument("--jawz-as-of", metavar="YYYY-MM-DD",
+                   help="本地准备委员会时附上指定日期的 Jawz 宏观状态。委员会行情仍取当前原生数据源")
     p.set_defaults(func=cmd_prepare_committee)
 
     p = sub.add_parser("save_committee")
@@ -235,6 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
              "不依赖 Claude Code 的 Agent 工具）。需要 DEEPSEEK_API_KEY。",
     )
     p.add_argument("symbol")
+    p.add_argument("--research-bundle-ref", type=Path, help="本机 research_bundle get 输出的 JSON 引用文件")
     p.add_argument(
         "--force", action="store_true",
         help="即使今天已经跑过也重新跑（默认会读 cache 不重复消耗 token）",
@@ -464,6 +501,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "sell_to_rebalance 超配一律卖回目标")
     p.add_argument("--band-pct", dest="band_pct", type=float, default=5.0,
                    help="漂移带（百分点，默认 5）：偏离目标不超过它就不动")
+    p.add_argument("--target-vol", type=float, default=argparse.SUPPRESS,
+                   help="按当前组合缩放至目标年化波动率（如 0.10），需传 --fee-bps")
+    p.add_argument("--fee-bps", type=float, default=argparse.SUPPRESS,
+                   help="每笔买卖的估计费率（基点，10 表示 0.1%%），已知免佣可填 0")
+    p.add_argument("--frequency", choices=["daily", "weekly"], default=argparse.SUPPRESS,
+                   help="组合风险收益区间，默认日频")
+    p.add_argument("--shrinkage", type=float, default=argparse.SUPPRESS,
+                   help="协方差向对角线收缩的比例，默认 0（样本协方差）")
     p.set_defaults(func=cmd_rebalance_plan)
 
     p = sub.add_parser(

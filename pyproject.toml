@@ -25,6 +25,8 @@ dependencies = [
     "pandas-stubs~=2.3.3",
     "markdown>=3.11,<4",  # 3.11 起兼容 CPython 3.13.16+ 的 html.parser
     "requests>=2.32.5,<3",
+    "cryptography>=46,<51",  # Ed25519 public research releases
+    "pydantic>=2,<3",  # strict research distribution schemas
     "urllib3>=2.2,<3",  # rss_feed 用 HTTPResponse.read1(decode_content=) 读 feed（2.2 起才有）
     "beautifulsoup4>=4.14.3,<5",
     "lxml>=6.0.2,<7",

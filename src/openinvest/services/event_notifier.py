@@ -274,7 +274,8 @@ def render_committee_notice(
         # api_base_url 链接指向的是原始 JSON（不是渲染页面），且没配置
         # INVEST_API_BASE_URL 时会退化成本机 localhost，读邮件/DM 的设备打不开。
         # 让任何 agent（Hermes/Claude/...）调 explain_decision 才是零配置能打开的路。
-        lines.append(f"  详情：让你的 agent 调 `explain_decision(\"{today}/{sym}\")`")
+        decision_id = v.get("decision_id") or f"{today}/{sym}"
+        lines.append(f'  详情：让你的 agent 调 `explain_decision("{decision_id}")`')
     # api_base_url 链接是次要的技术备选（需要 INVEST_API_BASE_URL 配置成公网可达地址，
     # 否则默认 localhost 在邮件/DM 里打不开——见上方每个资产的 explain_decision）。
     lines.append(f"\n详情 / transcript: {api_base_url.rstrip('/')}/api/committee/{task_id}/view")

@@ -297,13 +297,20 @@ def test_save_committee_empty_stdin_no_http(recorder, monkeypatch, capfd):
     assert _out_json(capfd) == {"error": "empty stdin"}
 
 
-def test_run_committee_full_flow(recorder, monkeypatch, capfd):
+@pytest.mark.parametrize("cached_health", [
+    None, '{"context_id":"bound","research_view":{"status":"unavailable","reason":"expired"}}', '{"research_view":',
+])
+def test_run_committee_full_flow(recorder, monkeypatch, capfd, cached_health):
     """触发 → 轮询(running→done) → 输出 verdict/cio_memo；日期取 hub 时间戳"""
     monkeypatch.setattr(rd.time, "sleep", lambda s: None)
     r = recorder["routes"]
     r[f"GET {BASE}/api/health"] = FakeResponse(
         200, {"ok": True, "timestamp": "2026-06-12T10:00:00+08:00"})
-    r[f"GET {BASE}/api/committee_sessions/2026-06-12/NDQ_AX"] = FakeResponse(404, {})
+    cached = FakeResponse(404, {})
+    if cached_health is not None:
+        cached = FakeResponse(200, {"content": "**Verdict**: HOLD (confidence 0.55)\n## Input Health\n"
+                                              f"```json\n{cached_health}\n```\n"})
+    r[f"GET {BASE}/api/committee_sessions/2026-06-12/NDQ_AX"] = cached
     r[f"POST {BASE}/api/committee/run"] = FakeResponse(
         200, {"task_id": "tsk123", "status": "queued", "started_at": "x",
               "poll_url": "/api/committee/tsk123"})

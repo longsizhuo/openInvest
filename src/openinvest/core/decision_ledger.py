@@ -1,42 +1,28 @@
-"""Decision Accounting（issue #133 Decision 9）— 决议 ↔ 执行 ↔ 结果的读时 join。
-
-三份既有数据从未关联：committee md（决议）、trades.db（执行）、
-verdict_review.jsonl / interventions.jsonl（结果/干预）。本模块补上 join，
-不物化新视图文件——唯一新增持久化是 executions.jsonl（用户执行/拒绝记录）。
-
-decision_id 口径 = "<date>/<symbol>"（如 "2026-07-03/GC=F"），即
-memory/.committee/<date>/<sym>.md 的天然主键；trades.db 现有 verdict_id
-列填同一格式即完成硬关联，无 schema 变更。
-
-executions.jsonl 是追加账本（ADR-016）：重放/重试跳过完全相同的最新记录；
-内容不同则 append 新行，读方取每 decision_id 最后一条（允许改口）。
-"""
+"""Join local committee decisions, user feedback, execution evidence and market outcomes."""
 from __future__ import annotations
 
 # 聚合纯核已迁 decision_calc（ADR-026）——导回保持历史导出面
 from openinvest.core.decision_calc import (  # noqa: F401
-    MATCH_WINDOW_DAYS,
+    FeedbackReason, FeedbackStatus, FillStatus,
     _VERDICT_DIRECTION,
     _REAL_EXECUTION_DOMAINS,
-    _match_trades,
-    _safe_stem,
+    decision_trade_evidence,
     _vid_matches,
+    execution_evidence, trade_identity,
     history_as_trades,
     execution_domain as _execution_domain,
     summarize_decisions,
 )
 from openinvest.calc.ledger_replay import execution_basis, unobserved_execution
 
+import hashlib
 import json
-import logging
+from collections import Counter, defaultdict
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, get_args
 from openinvest.utils.symbols import safe_symbol
-
-log = logging.getLogger(__name__)
-
 
 
 _DATE_DIR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -76,6 +62,25 @@ def is_unclear(parsed: Optional[Dict[str, Any]]) -> bool:
                              or bool((parsed.get("input_health") or {}).get("cio_unclear")))
 
 
+def parse_input_health(text: str) -> dict:
+    """Read the deterministic metadata section, including transcripts without a verdict."""
+    match = re.search(r"## Input Health.*?```json\n(.*?)\n```", text, re.DOTALL)
+    if not match:
+        return {}
+    try:
+        health = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return {}
+    return health if isinstance(health, dict) else {}
+
+
+def research_receipt(health: dict) -> dict:
+    """The single-asset view displayed in the decision and its bound context."""
+    if health.get("research_view") is None:
+        return {}
+    return {"context_id": health["context_id"], "research_view": health["research_view"]}
+
+
 def parse_committee_text(text: str) -> Optional[Dict[str, Any]]:
     """parse_committee_file 的文本版——远端模式拿到的是 hub 回传的 md 正文。"""
     verdict_m = re.search(r"\*\*Verdict\*\*:\s*(\w+)\s*\(confidence\s+([\d.]+)\)", text)
@@ -84,21 +89,15 @@ def parse_committee_text(text: str) -> Optional[Dict[str, Any]]:
     macro_m = re.search(r"## Macro Context Snapshot.*?```json\n(.*?)\n```", text, re.DOTALL)
     macro = {}
     if macro_m:
-        try:
-            macro = json.loads(macro_m.group(1))
-        except json.JSONDecodeError:
-            pass
+        macro = json.loads(macro_m.group(1))
     # Input Health 块（2026-10 计分板诚实化）：哪些输入为空 / 行情最后一根 / 规则改写 / 强制 HOLD。
     # 老存档没有这块 → {}（读方按"未知"处理，不猜）。
     health: Dict[str, Any] = {}
     health_m = re.search(r"## Input Health.*?```json\n(.*?)\n```", text, re.DOTALL)
     if health_m:
-        try:
-            parsed_health = json.loads(health_m.group(1))
-            if isinstance(parsed_health, dict):
-                health = parsed_health
-        except json.JSONDecodeError:
-            pass
+        health = json.loads(health_m.group(1))
+        if not isinstance(health, dict):
+            raise ValueError("committee input_health must be an object")
     run_m = re.search(r"\*\*Run at\*\*:\s*(\S+)", text)
     # Coordinator 落盘的 Provider 行形如 "**Provider**: claude (skill mode)"（Direct 路径没有这行）。
     # 老存档没有 Input Health 块时，复盘靠它认出"Claude/Hermes 扮演角色"的 Coordinator 行，别按日期算成 DeepSeek。
@@ -114,10 +113,7 @@ def parse_committee_text(text: str) -> Optional[Dict[str, Any]]:
     alloc_m = re.search(r"\*\*Suggested allocation ([A-Z]{3})\*\*:\s*(-?[\d,.]+)", text)
     alloc = None
     if alloc_m:
-        try:
-            alloc = float(alloc_m.group(2).replace(",", ""))
-        except ValueError:
-            pass
+        alloc = float(alloc_m.group(2).replace(",", ""))
     return {
         "verdict": verdict_m.group(1).upper(),
         "confidence": float(verdict_m.group(2)),
@@ -125,58 +121,213 @@ def parse_committee_text(text: str) -> Optional[Dict[str, Any]]:
         "symbol": sym_m.group(1) if sym_m else None,
         "alloc_cny": alloc,
         "alloc_currency": alloc_m.group(1) if alloc_m else None,
-        "input_health": health,
+        "input_health": parse_input_health(text),
         "provider": prov_m.group(1).lower() if prov_m else None,
         "run_at": run_m.group(1) if run_m else None,
         "cio_memo": memo_m.group(1).strip() if memo_m else None,
     }
 
 
+_UUID = re.compile(r"[a-f0-9]{32}")
+
+
 def parse_decision_id(decision_id: str) -> tuple[str, str]:
-    """"<date>/<symbol>" → (date, symbol)，不合法抛 ValueError。
-    date 段必须是日期字面量——否则 "../.." 之类会拼进路径逃出 .committee/。"""
-    if "/" not in decision_id:
-        raise ValueError(f'decision_id must be "<date>/<symbol>", got {decision_id!r}')
-    date, symbol = decision_id.split("/", 1)
-    if not _DATE_DIR.fullmatch(date):
-        raise ValueError(f"invalid date segment in decision_id: {date!r}")
+    """Parse a legacy day/symbol reference used by older clients."""
+    date, sep, symbol = decision_id.partition("/")
+    if not sep or not _DATE_DIR.fullmatch(date) or not symbol or symbol != symbol.strip():
+        raise ValueError(f"invalid decision_id: {decision_id!r}")
+    datetime.fromisoformat(date)
     return date, symbol
 
 
-def explain_decision(decision_id: str) -> Dict[str, Any]:
-    """单条决议完整回放：辩论全文 + CIO memo + 决策时点 path snapshot。
+def _sealed_record(path: Path) -> dict:
+    from openinvest.core.evidence_eligibility import digest
 
-    MCP `explain_decision` / CLI `explain_decision` 共用（同 record_execution 模式）。
-    错误返回 {"status": "error", "error": ...}，不抛。
-    """
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if digest(record["payload"]) != record["sha256"]:
+        raise ValueError(f"decision evidence integrity check failed: {path.name}")
+    return record
+
+
+def _transcript_day(path: Path) -> str:
+    """Read just the date header so day-specific lookups do not deserialize the archive."""
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if line.startswith("**Date**:"):
+                day = line.removeprefix("**Date**:").strip()
+                if _DATE_DIR.fullmatch(day):
+                    return day
+                break
+    raise ValueError(f"missing date in sealed transcript: {path.name}")
+
+
+def _all_trades(root: Path) -> list[dict]:
+    from openinvest.db.trades_db import TradesDB
+
+    with TradesDB() as db:
+        trades = db.list_trades(limit=-1)
+    return trades + history_as_trades(_load_jsonl(root / "portfolio_history.jsonl"))
+
+
+def _legacy_symbols(root: Path) -> set:
+    refs = _load_jsonl(root / ".dreams/interventions.jsonl")
+    refs.extend(r for r in _load_jsonl(root / ".dreams/verdict_review.jsonl") if r.get("source") == "live")
+    trades = _all_trades(root)
+    return {ref.get("asset") for ref in refs} | {t.get("symbol") for t in trades}
+
+
+def _sealed_row(evidence: Path, path: Path, md: Path, date: str) -> dict | None:
+    ident = path.stem
+    if not _UUID.fullmatch(ident):
+        raise ValueError(f"invalid sealed decision UUID: {ident}")
+    decision = _sealed_record(evidence / "decisions" / path.name)
+    payload = decision["payload"]
+    if payload["origin"] == "retrospective" or payload.get("historical"):
+        return None
+    text = _sealed_record(path)["payload"]["text"]
+    parsed = parse_committee_text(text)
+    health = parsed["input_health"] if parsed else {}
+    if (payload["decision_id"] != ident or health.get("decision_id") != ident
+            or health.get("context_id") != payload["context_id"]
+            or health.get("evidence_sha256") != decision["sha256"]
+            or parsed["symbol"] != payload["symbol"]):
+        raise ValueError(f"decision/transcript identity mismatch: {ident}")
+    if md.read_text(encoding="utf-8") != text:
+        raise ValueError(f"decision transcript integrity check failed: {ident}")
+    return {"date": date, "symbol": payload["symbol"], "decision_id": ident,
+            "context_id": payload["context_id"], "recorded_at": payload["recorded_at"], "parsed": parsed, "md": md}
+
+
+def decision_transcripts(root: Path, *, cutoff: str = "", day: str | None = None,
+                         known_symbols=None) -> list[dict]:
+    """Each finalized live recommendation, including earlier runs on the same day."""
+    rows = []
+    sealed = {}
+    current = set()
+    ambiguous_stems = set()
+    evidence = root / ".evidence"
+    for path in (evidence / "transcripts").glob("*.json"):
+        md = path.with_suffix(".md")
+        date = _transcript_day(md)
+        if date < cutoff or day is not None and date != day:
+            continue
+        row = _sealed_row(evidence, path, md, date)
+        if row is not None:
+            sealed[row["decision_id"]] = row
+            rows.append(row)
+
+    symbols_by_stem = defaultdict(set)
+    sealed_symbols = defaultdict(set)
+    for row in rows:
+        sealed_symbols[row["date"], safe_symbol(row["symbol"])].add(row["symbol"])
+    for sym in known_symbols or ():
+        if sym:
+            symbols_by_stem[safe_symbol(sym)].add(sym)
+    committee = root / ".committee"
+    for folder in (committee.glob(day) if day else committee.glob("*")):
+        if not _DATE_DIR.fullmatch(folder.name) or folder.name < cutoff or not folder.is_dir():
+            continue
+        for md in (*folder.glob("*.md"), *(folder / "runs").glob("*.md")):
+            text = md.read_text(encoding="utf-8")
+            parsed = parse_committee_text(text)
+            if not parsed:
+                continue
+            ident = parsed["input_health"].get("decision_id")
+            if ident:
+                if ident not in sealed:
+                    # A concurrent publisher can finish a seal after the directory scan.
+                    if not _UUID.fullmatch(ident):
+                        raise ValueError(f"invalid committee decision UUID: {ident}")
+                    record = evidence / "transcripts" / f"{ident}.json"
+                    row = _sealed_row(evidence, record, record.with_suffix(".md"),
+                                      _transcript_day(record.with_suffix(".md")))
+                    if row is None:
+                        raise ValueError(f"live committee references historical decision: {ident}")
+                    sealed[ident] = row
+                    sealed_symbols[row["date"], safe_symbol(row["symbol"])].add(row["symbol"])
+                    rows.append(row)
+                if (sealed[ident]["date"], sealed[ident]["symbol"]) != (folder.name, parsed["symbol"]):
+                    raise ValueError(f"committee transcript references a mismatched decision: {ident}")
+                if md.parent == folder and sealed[ident]["md"].read_text(encoding="utf-8") == text:
+                    current.add(sealed[ident]["md"])
+                continue
+            stem = md.stem
+            if md.parent.name == "runs":
+                stem = re.sub(r"_\d{6}(?:_\d+)?$", "", stem)
+            symbol = parsed["symbol"]
+            if not symbol:
+                if known_symbols is None:
+                    known_symbols = _legacy_symbols(root)
+                    for sym in known_symbols:
+                        if sym:
+                            symbols_by_stem[safe_symbol(sym)].add(sym)
+                candidates = symbols_by_stem[stem] | sealed_symbols[folder.name, stem]
+                if len(candidates) > 1:
+                    ambiguous_stems.add((folder.name, stem))
+                symbol = next(iter(candidates)) if len(candidates) == 1 else stem
+            if md.parent == folder:
+                current.add(md)
+            rows.append({"date": folder.name, "symbol": symbol, "decision_id": None,
+                         "context_id": None, "legacy_transcript_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                         "parsed": parsed, "md": md})
+
+    counts = Counter((row["date"], row["symbol"]) for row in rows)
+    for row in rows:
+        row["allow_legacy"] = (counts[row["date"], row["symbol"]] == 1
+                               and (row["date"], safe_symbol(row["symbol"])) not in ambiguous_stems)
+        if row["allow_legacy"] and row["decision_id"] is None:
+            row["decision_id"] = f"{row['date']}/{row['symbol']}"
+        row["is_current_for_day"] = row["md"] in current and row["decision_id"] is not None
+    return sorted(rows, key=lambda row: (row["date"], row["parsed"].get("run_at") or "",
+                                          row["is_current_for_day"], row["md"].parent.name != "runs",
+                                          row.get("recorded_at", ""), row["md"].name), reverse=True)
+
+
+def resolve_decision(memory_root: Path, decision_id: str) -> dict:
+    """Resolve a UUID or an unambiguous legacy alias to one recorded recommendation."""
+    if _UUID.fullmatch(decision_id):
+        transcript = memory_root / ".evidence/transcripts" / f"{decision_id}.md"
+        if not transcript.exists():
+            raise ValueError(f"decision not found: {decision_id}")
+        day = _transcript_day(transcript)
+        matches = [r for r in decision_transcripts(memory_root, day=day) if r["decision_id"] == decision_id]
+    else:
+        day, symbol = parse_decision_id(decision_id)
+        matches = [r for r in decision_transcripts(memory_root, day=day) if r["symbol"] == symbol]
+    if not matches:
+        raise ValueError(f"decision not found: {decision_id}")
+    if len(matches) > 1 or ("/" in decision_id and not matches[0]["allow_legacy"]):
+        raise ValueError(f"ambiguous decision_id {decision_id}: supply the decision UUID")
+    row = matches[0]
+    return {**row, "verdict": row["parsed"]["verdict"]}
+
+
+def explain_decision(decision_id: str) -> Dict[str, Any]:
+    """Replay the exact transcript and sealed pre/post-rule proposals for this decision."""
     from openinvest.core.memory_store import MemoryStore
     from openinvest.jobs.review_calc import confidence_display
     from openinvest.jobs.verdict_review import load_confidence_lookup
 
+    root = MemoryStore().root
     try:
-        date, symbol = parse_decision_id(decision_id)
+        row = resolve_decision(root, decision_id)
     except ValueError as e:
         return {"status": "error", "error": str(e)}
-    safe = safe_symbol(symbol)
-    base = MemoryStore().root / ".committee" / date
-    md = base / f"{safe}.md"
-    parsed = parse_committee_file(md)
-    if not parsed:
-        return {"status": "error",
-                "error": f"decision {decision_id} not found ({md} missing or has no verdict)"}
-    path_json = base / f"{safe}_path.json"
-    path_snapshot = None
-    if path_json.exists():
-        try:
-            path_snapshot = json.loads(path_json.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            pass
+    parsed = row["parsed"]
+    ident = row["decision_id"]
+    evidence = (_sealed_record(root / ".evidence/decisions" / f"{ident}.json")["payload"]
+                if _UUID.fullmatch(ident) else {})
+    path_json = root / ".committee" / row["date"] / f"{safe_symbol(row['symbol'])}_path.json"
+    snapshot = None
+    if row["allow_legacy"] and path_json.exists():
+        snapshot = json.loads(path_json.read_text(encoding="utf-8"))
     return {
-        "decision_id": decision_id,
+        "decision_id": ident, "context_id": row["context_id"],
         **{k: parsed[k] for k in ("verdict", "confidence", "alloc_cny", "alloc_currency")},
+        "raw_proposal": evidence.get("raw_proposal"),
+        "validated_proposal": evidence.get("validated_proposal"),
         "confidence_lookup": confidence_display(parsed, load_confidence_lookup(), with_raw=False),
-        "transcript_markdown": md.read_text(encoding="utf-8"),
-        "path_snapshot": path_snapshot,
+        "transcript_markdown": row["md"].read_text(encoding="utf-8"), "path_snapshot": snapshot,
     }
 
 
@@ -188,234 +339,323 @@ def _executions_path() -> Path:
 def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
     if not path.exists():
         return []
-    out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return out
+    with path.open(encoding="utf-8") as stream:
+        return [json.loads(line) for line in stream if line.strip()]
 
 
-def record_execution(
-    decision_id: str,
-    executed: bool,
-    reason: Optional[str] = None,
-    trade_ids: Optional[List[int]] = None,
-    path: Optional[Path] = None,
-    *,
-    execution_domain: str = "client_reported",
-    evidence_basis: Optional[str] = None,
-    source_reference: Optional[str] = None,
-) -> Dict[str, Any]:
-    """记录用户对某决议的执行/拒绝（宿主 Agent 通过 CLI/API/MCP 回写）。
-
-    非真实域的 executed 只表示域内执行，落盘顶层 executed=False；模拟结果另存。
-    幂等（ADR-016）：与该 decision_id + execution_domain 最新记录内容相同 → 跳过 append。
-    check-then-append 全程持排他锁——HTTP 重试 / agent 重发 / CLI 与 MCP
-    并发同写时不会双记（ADR-016 的原子幂等闸要求）。锁用 memory_store 的 sidecar flock
-    （与其它 jsonl 追加同一纪律），不再直接 flock 数据文件。
-    """
+def _append_revision(path, decision, event, context_id, idempotency_key):
+    """Serialize revision numbers, trade ownership and retry receipts in one journal."""
     from openinvest.core.memory_store import _file_lock
     from openinvest.utils import oslock
 
-    if "/" not in decision_id:
-        raise ValueError(f"decision_id 应为 '<date>/<symbol>'，收到: {decision_id!r}")
-    domain = _execution_domain({"execution_domain": execution_domain, "reason": reason,
-                                "evidence_basis": evidence_basis})
-    real = domain in _REAL_EXECUTION_DOMAINS
-    rec = {
-        "schema": 2,
-        "decision_id": decision_id,
-        # Keep older consumers from reading a simulated fill as user adoption.
-        "executed": bool(executed) if real else False,
-        "execution_domain": domain,
-        "evidence_basis": evidence_basis or (
-            "paper_simulated_fill" if domain == "paper_simulation"
-            else "client_reported_not_independently_verified"),
-        "source_reference": source_reference,
-        "domain_execution_state": "executed" if executed else "not_executed",
-        "reason": reason or None,
-        "trade_ids": trade_ids or None,
-        "recorded_at": datetime.now().isoformat(timespec="seconds"),
-    }
-    if domain == "paper_simulation":
-        rec["simulated_execution"] = bool(executed)
-    p = path or _executions_path()
-    with _file_lock(p), p.open("a+", encoding="utf-8", newline="\n") as f:
-        # 过渡一版（下个版本可删）：旧版本进程只 flock 数据文件本身、不认 sidecar，长寿命进程
-        # （invest-mcp / invest-web / agent 拉起的 stdio openinvest-mcp）可能在新版本上线后还活很久。
-        # 两把锁都拿：新进程之间由 sidecar 串行（顺序固定 sidecar→数据文件，不会死锁），
-        # 与旧进程之间由数据文件锁互斥——ADR-016 的原子幂等闸在混跑期不破。
-        oslock.flock(f, oslock.LOCK_EX)
-        f.seek(0)
+    if context_id is not None and context_id != decision["context_id"]:
+        raise ValueError("context_id does not belong to this decision")
+    if idempotency_key is not None and not idempotency_key.strip():
+        raise ValueError("idempotency_key must not be blank")
+    record = {"schema": 3, "decision_id": decision["decision_id"],
+              "context_id": decision["context_id"], "idempotency_key": idempotency_key, **event}
+    if "/" in decision["decision_id"]:
+        record["legacy_transcript_sha256"] = decision["legacy_transcript_sha256"]
+    aliases = {decision["decision_id"]}
+    if decision["allow_legacy"]:
+        aliases.add(f"{decision['date']}/{decision['symbol']}")
+    trade_ids = set(event.get("trade_ids") or [])
+    identities = set(event.get("trade_identities", {}).values())
+    with _file_lock(path), path.open("a+", encoding="utf-8", newline="\n") as stream:
+        # Existing processes may still lock the data file directly.
+        oslock.flock(stream, oslock.LOCK_EX)
+        stream.seek(0)
         latest = None
-        for line in f.read().splitlines():
-            line = line.strip()
-            if not line:
+        revision = 0
+        line = ""
+        for line in stream:
+            if not line.strip():
                 continue
-            try:
-                r = json.loads(line)
-            except json.JSONDecodeError:
+            previous = json.loads(line)
+            old_transcript = previous.get("legacy_transcript_sha256")
+            if (previous["decision_id"] not in aliases
+                    or old_transcript is not None and old_transcript != record.get("legacy_transcript_sha256")):
+                if (trade_ids.intersection(previous.get("trade_ids") or [])
+                        or identities.intersection(previous.get("trade_identities", {}).values())):
+                    raise ValueError("trade is already linked to another decision")
                 continue
-            if r.get("decision_id") == decision_id and _execution_domain(r) == domain:
-                latest = r
-        if latest is not None and all(
-            latest.get(k) == rec[k] for k in ("executed", "reason", "trade_ids")
-        ) and all(latest.get(k) == rec[k] for k in (
-            "execution_domain", "evidence_basis", "source_reference", "domain_execution_state"
-        )):
-            return latest  # 重放/重试，幂等跳过（锁随 with 释放）
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    return rec
+            if previous.get("kind", "execution") != event["kind"]:
+                continue
+            if idempotency_key is not None and previous.get("idempotency_key") == idempotency_key:
+                if any(previous.get(k) != v for k, v in record.items()):
+                    raise ValueError("idempotency_key already used for a different report")
+                return previous
+            if event["kind"] == "execution" and _execution_domain(previous) != event["execution_domain"]:
+                continue
+            latest = previous
+            revision += 1
+        if latest is not None and all(latest.get(k) == v for k, v in record.items()):
+            return latest
+        record.update(revision=revision + 1, recorded_at=datetime.now().astimezone().isoformat())
+        if line and not line.endswith("\n"):
+            stream.write("\n")
+        stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return record
 
 
+def record_feedback(
+    decision_id: str, feedback_status: FeedbackStatus, *, reason: FeedbackReason | None = None,
+    context_id: str | None = None, display_confirmed: bool | None = None,
+    idempotency_key: str | None = None, path: Path | None = None,
+) -> Dict[str, Any]:
+    """Append an explicit feedback revision, independently of execution."""
+    from openinvest.core.memory_store import MemoryStore
+
+    if feedback_status not in get_args(FeedbackStatus):
+        raise ValueError(f"invalid feedback_status: {feedback_status!r}")
+    if reason is not None and reason not in get_args(FeedbackReason):
+        raise ValueError(f"invalid feedback reason: {reason!r}")
+    if display_confirmed is not None and type(display_confirmed) is not bool:
+        raise ValueError("display_confirmed must be a boolean")
+    decision = resolve_decision(MemoryStore().root, decision_id)
+    return _append_revision(path or _executions_path(), decision, {
+        "kind": "feedback", "feedback_status": feedback_status, "reason": reason,
+        "display_confirmed": display_confirmed,
+    }, context_id, idempotency_key)
 
 
+def _linked_fill_evidence(memory_root, decision, trade_ids, evidence_basis):
+    """Validate cited SQLite IDs / portfolio history rows against the exact decision."""
+    from openinvest.db.trades_db import TradesDB
+
+    if len(set(trade_ids)) != len(trade_ids):
+        raise ValueError("duplicate trade_ids")
+    trades = {}
+    sqlite_ids = [ref for ref in trade_ids if type(ref) is int and ref > 0]
+    history_ids = [ref for ref in trade_ids if isinstance(ref, str)
+                   and re.fullmatch(r"history:(?:0|[1-9][0-9]*)", ref)]
+    if len(sqlite_ids) + len(history_ids) != len(trade_ids):
+        raise ValueError("invalid trade_id: expected a positive integer or history:<index>")
+    if sqlite_ids:
+        with TradesDB() as db:
+            trades.update((ref, db.get_trade(ref)) for ref in sqlite_ids)
+    if history_ids:
+        trades.update((t["id"], t) for t in history_as_trades(_load_jsonl(memory_root / "portfolio_history.jsonl")))
+    grades = set()
+    identities = {}
+    for ref in trade_ids:
+        trade = trades.get(ref)
+        if trade is None:
+            raise ValueError(f"trade_id {ref!r} not found")
+        if (trade["symbol"] != decision["symbol"]
+                or trade["direction"] != _VERDICT_DIRECTION.get(decision["verdict"])):
+            raise ValueError(f"trade_id {ref!r} does not match the recommendation")
+        bound = trade.get("verdict_id")
+        if bound and not _vid_matches(bound, decision["decision_id"], decision["date"], decision["symbol"],
+                                      allow_legacy=decision["allow_legacy"]):
+            raise ValueError(f"trade_id {ref!r} already belongs to another decision")
+        grade = execution_evidence(trade)
+        if grade == "unknown":
+            raise ValueError(f"trade_id {ref!r} has no observed execution")
+        if evidence_basis is not None and evidence_basis != execution_basis(trade):
+            raise ValueError(f"evidence_basis conflicts with trade_id {ref!r}")
+        identities[str(ref)] = trade_identity(trade)
+        grades.add((grade, _execution_domain(trade)))
+    if len(set(identities.values())) != len(identities):
+        raise ValueError("trade_ids refer to a duplicate fill")
+    if grades == {("broker_confirmed", "broker_live"), ("self_reported", "client_reported")}:
+        return "broker_confirmed", "broker_live", identities
+    if len(grades) != 1:
+        raise ValueError("trade_ids refer to incompatible execution domains")
+    grade, domain = grades.pop()
+    return grade, domain, identities
 
 
+def record_execution(
+    decision_id: str, executed: bool, reason: Optional[str] = None,
+    trade_ids: Optional[List[int | str]] = None, path: Optional[Path] = None, *,
+    execution_domain: str = "client_reported", evidence_basis: Optional[str] = None,
+    source_reference: Optional[str] = None, context_id: str | None = None,
+    fill_status: FillStatus | None = None, idempotency_key: str | None = None,
+) -> Dict[str, Any]:
+    """Record a report of execution. Only an explicitly linked live broker fill verifies it."""
+    from openinvest.core.ledger_provenance import DOMAINS
+    from openinvest.core.memory_store import MemoryStore
+
+    if type(executed) is not bool:
+        raise ValueError("executed must be a boolean")
+    if execution_domain not in DOMAINS:
+        raise ValueError(f"invalid execution_domain: {execution_domain!r}")
+    if fill_status is not None and (not executed or fill_status not in get_args(FillStatus)):
+        raise ValueError("fill_status requires a positive execution report and a valid fill status")
+    if trade_ids and not executed:
+        raise ValueError("trade_ids require a positive execution report")
+    root = MemoryStore().root
+    decision = resolve_decision(root, decision_id)
+    domain = execution_domain
+    identities = {}
+    if trade_ids:
+        grade, linked_domain, identities = _linked_fill_evidence(root, decision, trade_ids, evidence_basis)
+        if domain not in {"client_reported", linked_domain}:
+            raise ValueError("execution_domain conflicts with linked fills")
+        domain = linked_domain
+    elif domain == "broker_live" or evidence_basis == "broker_observed_fill":
+        raise ValueError("broker confirmation requires a linked broker fill")
+    elif domain in {"paper_simulation", "broker_paper"}:
+        grade = "paper"
+    elif domain == "projection":
+        grade = "unknown"
+    elif domain in {"broker_unknown", "unknown"}:
+        grade = "ambiguous"
+    else:
+        grade = "self_reported"
+    if not trade_ids and evidence_basis is not None and (
+        evidence_basis == "paper_simulated_fill" and grade != "paper"
+        or grade == "self_reported" and evidence_basis != "client_reported_not_independently_verified"
+    ):
+        raise ValueError("evidence_basis conflicts with execution evidence")
+    record = {
+        "kind": "execution", "execution_domain": domain, "execution_evidence": grade,
+        "executed": executed if grade in {"self_reported", "broker_confirmed"} else None,
+        "domain_execution_state": "executed" if executed else "not_executed",
+        "fill_status": fill_status, "evidence_basis": evidence_basis, "source_reference": source_reference,
+        "reason": reason, "trade_ids": trade_ids,
+    }
+    if identities:
+        record["trade_identities"] = identities
+    if grade == "paper":
+        record["simulated_execution"] = executed
+    return _append_revision(path or _executions_path(), decision, record, context_id, idempotency_key)
+
+
+def _related(rows: list[dict], decisions: dict) -> dict:
+    """Group journal or review rows by a proven UUID or unique legacy alias."""
+    grouped = defaultdict(list)
+    for row in rows:
+        health = row.get("input_health") or {}
+        key = row.get("decision_id") or health.get("decision_id") or f"{row.get('date')}/{row.get('asset')}"
+        fingerprint = row.get("legacy_transcript_sha256")
+        decision = decisions.get((key, fingerprint) if fingerprint else key)
+        if decision is None:
+            continue
+        if (any(context is not None and context != decision["context_id"]
+                for context in (row.get("context_id"), health.get("context_id")))
+                or health.get("decision_id") not in (None, decision["decision_id"])
+                or row.get("asset", decision["symbol"]) != decision["symbol"]
+                or row.get("date", decision["date"]) != decision["date"]):
+            raise ValueError(f"decision reference conflicts with journal metadata: {key}")
+        grouped[decision["md"]].append(row)
+    return grouped
+
+
+def _execution_view(row: dict, records: list[dict], trades: list[dict], disputed: set) -> dict:
+    declarations = {}
+    feedback = display = claim = simulation = None
+    for rec in records:
+        if rec.get("kind") == "feedback":
+            feedback = rec
+            if rec.get("display_confirmed") is not None:
+                display = rec["display_confirmed"]
+            continue
+        if rec.get("kind", "execution") != "execution":
+            raise ValueError(f"unknown decision journal event: {rec['kind']}")
+        domain = rec.get("execution_domain") or _execution_domain(rec)
+        declaration = {**rec, "execution_domain": domain}
+        if domain in {"paper_simulation", "broker_paper"}:
+            declaration["simulated_execution"] = rec.get("simulated_execution", rec.get("executed"))
+            declaration["executed"] = None
+            simulation = declaration
+        elif domain in _REAL_EXECUTION_DOMAINS and (
+            rec.get("execution_evidence") in {"self_reported", "broker_confirmed"}
+            or not unobserved_execution(rec)
+        ):
+            claim = declaration
+        declarations[domain] = declaration
+
+    citations = {ref: r.get("trade_identities", {}).get(str(ref))
+                 for r in declarations.values() for ref in r.get("trade_ids") or ()}
+    fills = decision_trade_evidence(trades, row["decision_id"], row["date"], row["symbol"],
+                                   row["parsed"]["verdict"], allow_legacy=row["allow_legacy"],
+                                   citations=citations, disputed=disputed)
+    level = fills["execution_evidence"]
+    executed = claim["executed"] if claim is not None else None
+    simulated = simulation["simulated_execution"] if simulation is not None else None
+    if fills["simulated_matched_trades"]:
+        simulated = True
+    if (executed is False and fills["matched_trades"]
+            or claim and claim.get("execution_evidence") == "broker_confirmed" and level != "broker_confirmed"):
+        level = "ambiguous"
+    if level == "ambiguous":
+        executed = None
+    elif fills["matched_trades"]:
+        executed = True
+    elif type(executed) is bool:
+        level = "self_reported"
+    elif any(d in {"unknown", "broker_unknown"} for d in declarations):
+        level = "ambiguous"
+    elif simulation is not None:
+        level = "paper"
+    return {
+        **fills, "feedback": feedback,
+        "feedback_status": feedback["feedback_status"] if feedback else "no_response",
+        "display_confirmed": display, "execution_evidence": level, "executed": executed,
+        "execution": claim, "simulated_execution": simulation, "simulated_executed": simulated,
+        "domain_executions": declarations,
+    }
 
 
 def list_decisions(days: int = 90) -> List[Dict[str, Any]]:
-    """统一决策视图：每条委员会决议 join 干预 / 执行 / 事后结果。最新在前。
-
-    全部读时 join——数据源是四份既有账本，不新增物化文件：
-      memory/.committee/<date>/<sym>.md   决议（含被规则改写后的最终 verdict）
-      .dreams/interventions.jsonl         规则干预（原始 verdict → 最终 verdict）
-      trades.db                           实际成交（显式 verdict_id 或窗口匹配）
-      memory/portfolio_history.jsonl      MCP/CLI buy|sell 记的成交（只在这里，不写 trades.db）
-      .dreams/verdict_review.jsonl        事后 returns/hits（verdict_review cron 回填）
-      .dreams/executions.jsonl            用户执行/拒绝声明（本模块写入）
-    """
+    """Join explicit recommendation links, independent feedback and market outcomes."""
     from openinvest.core.memory_store import MemoryStore
-    from openinvest.db.trades_db import TradesDB
 
-    root = MemoryStore().root / ".committee"
+    root = MemoryStore().root
+    dreams = root / ".dreams"
+    interventions = _load_jsonl(dreams / "interventions.jsonl")
+    reviews = [r for r in _load_jsonl(dreams / "verdict_review.jsonl") if r.get("source") == "live"]
+    trades = _all_trades(root)
+    trades = [{**t, "execution_domain": _execution_domain(t), "evidence_basis": execution_basis(t)}
+              for t in trades]
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    rows = decision_transcripts(root, cutoff=cutoff, known_symbols=(
+        {r.get("asset") for r in interventions + reviews} | {t.get("symbol") for t in trades}))
 
-    interventions = _load_jsonl(MemoryStore().root / ".dreams" / "interventions.jsonl")
-    reviews = _load_jsonl(MemoryStore().root / ".dreams" / "verdict_review.jsonl")
-    executions: Dict[str, Dict[str, Dict[str, Any]]] = {}
-    real_executions: Dict[str, Dict[str, Any]] = {}
-    for r in _load_jsonl(_executions_path()):
-        if r.get("decision_id"):
-            domain = _execution_domain(r)
-            normalized = {**r, "execution_domain": domain}
-            if domain == "paper_simulation":
-                # Historical paper_autopilot rows used executed=True without a
-                # domain. Preserve that simulation result without real adoption.
-                normalized["simulated_execution"] = r.get("simulated_execution", bool(r.get("executed")))
-                normalized["executed"] = False
-            executions.setdefault(r["decision_id"], {})[domain] = normalized
-            if domain in _REAL_EXECUTION_DOMAINS and not unobserved_execution(r):
-                real_executions[r["decision_id"]] = normalized
-
-    try:
-        trades = TradesDB().list_trades(limit=10000)
-    except Exception as e:  # noqa: BLE001  账本读失败不挡视图
-        log.warning(f"decision_ledger 读 trades.db 失败 graceful：{e}")
-        trades = []
-    # agent 路径（MCP/CLI → PortfolioManager.buy|sell）只写 portfolio_history.jsonl；
-    # 不并进来，wiki 承诺的"7 天同标的同向自动匹配"对 agent 记的成交永远不成立
-    trades = trades + history_as_trades(_load_jsonl(MemoryStore().root / "portfolio_history.jsonl"))
-
-    # sanitized stem → 真实 symbol 回退映射（Coordinator/旧版 md 无 **Symbol**: 行时用；
-    # 否则 decision_id 退化成 "GC_F" 与 interventions/trades 的 "GC=F" 永远 join 不上）
-    known_symbols = ({i.get("asset") for i in interventions}
-                     | {r.get("asset") for r in reviews}
-                     | {t.get("symbol") for t in trades})
-    stem_to_symbol = {_safe_stem(s): s for s in known_symbols if s}
-
-    window_open_after = (datetime.now() - timedelta(days=MATCH_WINDOW_DAYS)).strftime("%Y-%m-%d")
-
-    decisions: List[Dict[str, Any]] = []
-    if not root.exists():
-        return decisions
-    for day_dir in sorted(root.iterdir(), reverse=True):
-        if not day_dir.is_dir() or not _DATE_DIR.match(day_dir.name):
-            continue  # 跳过 <task_id>/status.json 等非日期目录
-        if day_dir.name < cutoff:
-            continue
-        for md in sorted(day_dir.glob("*.md")):
-            parsed = parse_committee_file(md)
-            if not parsed:
-                continue
-            date = day_dir.name
-            symbol = parsed["symbol"] or stem_to_symbol.get(md.stem, md.stem)
-            decision_id = f"{date}/{symbol}"
-
-            iv = next((i for i in interventions
-                       if i.get("date") == date and i.get("asset") == symbol), None)
-            rv = next((r for r in reviews
-                       if r.get("date") == date and r.get("asset") == symbol
-                       and r.get("source") == "live"), None)
-            matched = _match_trades(trades, decision_id, date, symbol, parsed["verdict"],
-                                    run_at=parsed.get("run_at"))
-            linked = [t for t in trades if t.get("verdict_id")
-                      and _vid_matches(t["verdict_id"], decision_id, date, symbol)]
-            declarations = executions.get(decision_id, {})
-            decl = real_executions.get(decision_id)
-            simulation = declarations.get("paper_simulation")
-            simulated_matches = _match_trades(
-                trades, decision_id, date, symbol, parsed["verdict"],
-                run_at=parsed.get("run_at"), execution_domain="paper_simulation")
-            simulated_executed = (bool(simulation.get("simulated_execution"))
-                                  if simulation is not None else True if simulated_matches else None)
-
-            executed: Optional[bool] = None  # None = 未知（无声明也无匹配依据）
-            if decl is not None:
-                executed = bool(decl["executed"])
-            elif matched:
-                executed = True
-            elif parsed["verdict"] in _VERDICT_DIRECTION and date < window_open_after:
-                # 7 天匹配窗已关、无成交无声明 → 判未执行。
-                # 窗还开着（date ≥ 今天-7d）时保持 None——用户可能明天才下单，
-                # 过早判 False 会把新决议全算进 not_executed 拉低采纳率
-                executed = False
-
-            decisions.append({
-                "decision_id": decision_id,
-                "date": date,
-                "symbol": symbol,
-                "verdict": parsed["verdict"],
-                "confidence": parsed["confidence"],
-                "alloc_cny": parsed["alloc_cny"],
-                "alloc_currency": parsed["alloc_currency"],
-                "intervention": None if iv is None else {
-                    "rule": iv.get("rule"),
-                    "rule_family": iv.get("rule_family"),
-                    "original_verdict": iv.get("original_verdict"),
-                    "original_alloc": iv.get("original_alloc"),
-                },
-                "executed": executed,
-                "execution": decl,
-                "simulated_executed": simulated_executed,
-                "simulated_execution": simulation,
-                "domain_executions": declarations,
-                # A verdict link also has research value for planned/projected
-                # or paper rows, without asserting any real-world execution.
-                "linked_trades": [{**t, "execution_domain": _execution_domain(t),
-                                   "evidence_basis": execution_basis(t)} for t in linked],
-                "matched_trades": [
-                    {**{k: t.get(k) for k in ("id", "ts", "direction", "units", "price", "status",
-                                          "source", "evidence_basis", "execution_domain", "fee_status",
-                                          "source_reference")},
-                     "execution_domain": _execution_domain(t), "evidence_basis": execution_basis(t)}
-                    for t in matched
-                ],
-                "simulated_matched_trades": [dict(t) for t in simulated_matches],
-                "outcome": None if rv is None else {
-                    "actual_returns": rv.get("actual_returns"),
-                    "hits": rv.get("hits"),
-                    "macro_shock": (rv.get("macro_shock") or {}).get("detected"),
-                },
-            })
+    aliases = {r["decision_id"]: r for r in rows if r["decision_id"]}
+    aliases.update({f"{r['date']}/{r['symbol']}": r for r in rows if r["allow_legacy"]})
+    # Older transcripts have no sealed UUID. A report written while the old day
+    # key was unique remains attributable to the exact version after a rerun.
+    versions = defaultdict(list)
+    for row in rows:
+        if "legacy_transcript_sha256" in row:
+            versions[(f"{row['date']}/{row['symbol']}", row["legacy_transcript_sha256"])].append(row)
+    aliases.update({key: matches[0] for key, matches in versions.items() if len(matches) == 1})
+    journal = _load_jsonl(_executions_path())
+    records = _related(journal, aliases)
+    owners = defaultdict(set)
+    for event in journal:
+        key = event["decision_id"]
+        if event.get("legacy_transcript_sha256"):
+            key = (key, event["legacy_transcript_sha256"])
+        owner = aliases[key]["md"] if key in aliases else key
+        for ref in event.get("trade_ids") or ():
+            owners[ref].add(owner)
+    disputed = {ref for ref, claimants in owners.items() if len(claimants) > 1}
+    trades = [t for t in trades if t.get("verdict_id") or t["id"] in owners]
+    ivs = _related(interventions, aliases)
+    outcomes = _related(reviews, aliases)
+    decisions = []
+    for row in rows:
+        md = row["md"]
+        parsed = row["parsed"]
+        iv = next(iter(ivs[md]), None)
+        rv = next(iter(outcomes[md]), None)
+        decisions.append({
+            **{k: row[k] for k in ("decision_id", "context_id", "date", "symbol", "is_current_for_day")},
+            **{k: parsed[k] for k in ("verdict", "confidence", "alloc_cny", "alloc_currency")},
+            **_execution_view(row, records[md], trades, disputed),
+            "intervention": None if iv is None else {
+                k: iv.get(k) for k in ("rule", "rule_family", "original_verdict", "original_alloc")
+            },
+            "outcome": None if rv is None else {
+                "actual_returns": rv.get("actual_returns"), "hits": rv.get("hits"),
+                "macro_shock": (rv.get("macro_shock") or {}).get("detected"),
+            },
+        })
     return decisions
-
-
 
 
 def decisions_view(days: int = 90, symbol: Optional[str] = None,
@@ -442,5 +682,6 @@ __all__ = [
     "list_decisions",
     "decisions_view",
     "summarize_decisions",
-    "MATCH_WINDOW_DAYS",
+    "record_feedback",
+    "resolve_decision",
 ]

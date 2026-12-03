@@ -62,3 +62,4 @@ experiments/dspy_trainset_v5.jsonl
 
 # Private provenance approvals, exclusions, recovery evidence and quarantine
 /integrity/
+/research_bundles/

@@ -129,6 +129,7 @@ jobs:
         # v2 重构（2026-05）：_render_portfolio_body → _render_portfolio_body_v2 (cash dict + holdings list)
         # Sprint 1+2 (2026-05) 新增：trades_db / state_bus / insights_db / daily_report_builder
         run: |
+          uv run python -c "from openinvest.services.research_bundle import get_research_bundle, resolve_research_view; from openinvest.calc.research_plan import preview_constrained_plan"
           uv run python -c "import openinvest.core.decision_evidence, openinvest.core.evidence_eligibility, openinvest.core.evaluation_protocol, openinvest.core.learning_control, openinvest.core.rule_audit; import openinvest.services.review_plans, openinvest.services.decision_quality, openinvest.services.restore_guard, openinvest.services.integrity_status, openinvest.services.event_replication, openinvest.services.news_identity, openinvest.services.operational_recovery; import openinvest.jobs.learning_review"
           uv run python -c "from openinvest.core.committee import parse_cio_memo, AGENT_UNAVAILABLE_MARKER"
           uv run python -c "from openinvest.core.committee.evidence import cio_source_context"
@@ -139,6 +140,7 @@ jobs:
           uv run python -c "from openinvest.core.portfolio_manager import PortfolioManager, _render_portfolio_body_v2"
           uv run python -c "from openinvest.jobs.pnl_snapshot import _is_trading_window, _redact_token_in, _outperform_events"
           uv run python -c "from openinvest.services.financial_publication import historical_performance_publication_block"
+          uv run python -c "from openinvest.services.jawz import read_macro_context"
           uv run python -c "from openinvest.jobs.daily_report_builder import assemble_full_report, classify_asset_freshness, format_staleness_warning, portfolio_summary_text"
           uv run python -c "from openinvest.jobs.dca_daily import run, _holding_for_quote"
           uv run python -c "from openinvest.jobs.paper_autopilot import run"
@@ -150,6 +152,7 @@ jobs:
           uv run python -c "from openinvest.calc.account_metrics import account_metrics, xirr, twr_windows"
           uv run python -c "from openinvest.services.account_performance import build_account_performance, render_performance_md"
           uv run python -c "from openinvest.calc.rebalance import plan_rebalance, infer_lot_size, MODES"
+          uv run python -c "from openinvest.calc.portfolio_risk import estimate_covariance, risk_contributions; from openinvest.calc.risk_budget import solve_risk_budget, scale_to_target_vol; from openinvest.services.portfolio_risk import load_return_panel, build_target_vol_plan"
           uv run python -c "from openinvest.calc.attribution import attribute"
           uv run python -c "from openinvest.services.holdings_digest import build_holdings_digest, render_digest_md"
           uv run python -c "from openinvest.services.rebalance_plan import build_rebalance_plan"

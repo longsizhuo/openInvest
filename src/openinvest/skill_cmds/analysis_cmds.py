@@ -47,6 +47,7 @@ __all__ = [
     "cmd_decisions",
     "cmd_explain_decision",
     "cmd_record_execution",
+    "cmd_record_feedback",
 ]
 
 
@@ -331,16 +332,29 @@ def cmd_record_execution(args: argparse.Namespace) -> None:
     等价 POST /api/decisions/execution。"""
     from openinvest.core.decision_ledger import record_execution
     try:
-        trade_ids = ([int(t) for t in args.trade_ids.split(",")]
-                     if args.trade_ids else None)
+        trade_ids = ([ref if ref.startswith("history:") else int(ref)
+                      for ref in map(str.strip, args.trade_ids.split(","))] if args.trade_ids else None)
         rec = record_execution(
             decision_id=args.decision_id,
             executed=not args.rejected,
             reason=args.reason,
-            trade_ids=trade_ids,
+            trade_ids=trade_ids, context_id=args.context_id, fill_status=args.fill_status,
+            idempotency_key=args.idempotency_key,
         )
     except ValueError as e:
         # 与其它子命令同契约：错误也走 stdout 结构化 JSON，不吐 traceback
+        _print_json({"status": "error", "error": str(e)})
+        sys.exit(1)
+    _print_json(rec)
+
+
+def cmd_record_feedback(args: argparse.Namespace) -> None:
+    from openinvest.core.decision_ledger import record_feedback
+    try:
+        rec = record_feedback(args.decision_id, args.feedback_status, reason=args.reason,
+                              display_confirmed=args.display_confirmed, context_id=args.context_id,
+                              idempotency_key=args.idempotency_key)
+    except ValueError as e:
         _print_json({"status": "error", "error": str(e)})
         sys.exit(1)
     _print_json(rec)

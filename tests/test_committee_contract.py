@@ -1412,7 +1412,8 @@ def test_run_committee_session_passes_input_health_to_run_committee(monkeypatch,
 
     def fake_run_committee(*args, **kwargs):
         captured.append(kwargs)
-        return {"verdict": {"verdict": "HOLD", "confidence": 0.5, "alloc_cny": 0,
+        return {"input_health": {**kwargs["input_health"], "worker_unavailable": ["risk"]},
+                "verdict": {"verdict": "HOLD", "confidence": 0.5, "alloc_cny": 0,
                             "dominant_view": "macro", "raw": "VERDICT: HOLD"}, "report": None}
 
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
@@ -1426,7 +1427,7 @@ def test_run_committee_session_passes_input_health_to_run_committee(monkeypatch,
     assert h["price_fetch_failed"] is True and h["price_last_bar"] == "2024-05-14", h
     assert "sentiment_brief" in h["empty_inputs"] and "event_brief" in h["empty_inputs"], h
     assert h["event_brief_source"] == "disabled"
-    assert result["asset_committees"]["TEST.AX"]["input_health"] == h
+    assert result["asset_committees"]["TEST.AX"]["input_health"] == {**h, "worker_unavailable": ["risk"]}
 
 
 def test_nonadvisory_missing_target_returns_format_hint(monkeypatch, tmp_path):
