@@ -6,15 +6,17 @@ import pandas as pd
 import pytest
 
 from openinvest.calc.cashflow import Posting
+from openinvest.calc.regret_utility import HorizonPair, HorizonSession
+from openinvest.calc.user_alpha import HorizonInputs
 from scripts.research.regret_chronology import asof_evidence
-from scripts.research.regret_scoring import score_window
-from scripts.research.regret_window import CalibrationCase, ResearchWindow, classify_evidence
+from scripts.research.regret_window import CalibrationCase, ResearchWindow, classify_evidence, score_window
 from scripts.research.rl_optimize_regret import (
     compile_rules, dspy_dataset, evidence_at_cutoff, regret_metric, split_archive, summarize,
 )
 
 
 D = Decimal
+FIXED = (HorizonPair(5, 20), HorizonPair(5, 60))
 
 
 def bundle(day):
@@ -41,15 +43,33 @@ def test_cutoff_inputs_distinct_from_scoring_and_boundary_purged_per_horizon():
     boundary = date(2026, 8, 6)
     before = trace(boundary - timedelta(days=61), True)  # D60 closes ON the boundary
     after = trace(boundary, False)
-    fit, holdout, counts = split_archive([before, after, (before[0] | {"arm": "after"}, before[1])])
-    assert [c.horizon for c in fit] == [20]
-    assert [c.horizon for c in holdout] == [20, 60] and counts["purged_D60"] == 1
+    fit, holdout, counts = split_archive([before, after, (before[0] | {"arm": "after"}, before[1])], policies=FIXED)
+    assert [c.horizons for c in fit] == list(FIXED[:1])
+    assert [c.horizons for c in holdout] == list(FIXED) and counts["purged_D5/D60"] == 1
     assert fit[0].evidence == holdout[0].evidence
-    assert fit[0].scores["ADD"].excess_xd > 0 > holdout[0].scores["ADD"].excess_xd
+    assert fit[0].scores["ADD"].excess_long > 0 > holdout[0].scores["ADD"].excess_long
     b = bundle(boundary)
     b["provenance"]["input_as_of"] = str(boundary + timedelta(days=1))
     with pytest.raises(ValueError, match="cutoff"):
         evidence_at_cutoff(b, D(".001"))
+
+
+def test_endogenous_fit_label_purged_using_its_selected_endpoint():
+    boundary = date(2026, 8, 6)
+    states = ["range"] + (["up"] * 7 + ["range"]) * 4 + ["up"]
+
+    def example(day):
+        data, w = trace(day, True)
+        history = [HorizonSession(day - timedelta(days=len(states) - i - 1), D(100 + i % 2), regime)
+                   for i, regime in enumerate(states)]
+        cutoff_quote = Posting("SYM", "session_close", day, D(100), D(100))
+        return data, ResearchWindow(w.origin, w.future, D(1), D(1), "modeled_cost", modeled_side_rate=D(".001"),
+                                    horizon_inputs=HorizonInputs(day, cutoff_quote, history))
+
+    fit, holdout, counts = split_archive([example(boundary - timedelta(days=n)) for n in (9, 8, 0)])
+    assert [c.horizons for c in fit] == [HorizonPair(1, 7)]
+    assert [c.horizons for c in holdout] == [HorizonPair(1, 7)]
+    assert counts["purged_endogenous"] == 1
 
 
 def test_asof_distribution_excludes_analog_whose_label_has_not_matured():
@@ -78,11 +98,11 @@ def test_weak_evidence_and_defense_cannot_be_classified_as_supported_pullback():
 def test_metric_and_false_rally_counts_use_real_per_action_regret():
     info = evidence_at_cutoff(bundle(date(2026, 1, 1)), D(".001"))
     cases = []
-    for x in (20, 60):
+    for pair in FIXED:
         for recovery in (True, False):
             _, window = trace(date(2026, 3, 1), recovery)
-            scores, _ = score_window(window, x, D(1), D(1))
-            case = CalibrationCase(str(recovery), info, x, "HOLD", scores)
+            scores = score_window(window, pair).scores
+            case = CalibrationCase(str(recovery), info, str(pair), pair, "HOLD", scores)
             assert regret_metric(case, SimpleNamespace(verdict="HOLD")) == float(scores["HOLD"].utility)
             for verdict, action in (("BUY", "ADD"), ("ACCUMULATE", "ADD"), ("SELL", "TRIM")):
                 assert regret_metric(case, SimpleNamespace(verdict=verdict)) == float(scores[action].utility)
@@ -99,8 +119,7 @@ def test_real_dspy_compiler_only_receives_asof_inputs(monkeypatch):
     pytest.importorskip("dspy")
     data, window = trace(date(2026, 1, 1), True)
     info = evidence_at_cutoff(data["sealed_input"], D(".001"))
-    fit = [CalibrationCase("case", info, x, "HOLD", score_window(window, x, D(1), D(1))[0])
-           for x in (20, 60)]
+    fit = [CalibrationCase("case", info, str(pair), pair, "HOLD", score_window(window, pair).scores) for pair in FIXED]
     assert all(set(example.inputs().keys()) == {"evidence"} for example in dspy_dataset(fit))
     rules, scores = compile_rules(fit)
     assert rules == {"supported_pullback": "ADD", "downside": "HOLD", "unconfirmed": "HOLD"}

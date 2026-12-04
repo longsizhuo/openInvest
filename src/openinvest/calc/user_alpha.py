@@ -2,15 +2,88 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 import hashlib
 import json
 
 from openinvest.calc.cashflow import CashflowComparison, CashflowLeg, Posting
-from openinvest.calc.regret_utility import regret_precision, tranche_pct
+from openinvest.calc.regret_utility import (
+    ACTIONS, Action, FrictionHorizon, HorizonPair, HorizonSession, HorizonUnavailable, RegretScore,
+    SessionTime, StrategicHorizon, derive_friction_horizon, derive_strategic_horizon, regret_precision,
+    score_regret, tranche_pct,
+)
 
 EVIDENCE = ("broker_confirmed", "self_reported", "paper", "unknown", "ambiguous")
+
+
+@dataclass(frozen=True)
+class HorizonInputs:
+    as_of: SessionTime
+    quote: Posting | None
+    history: Sequence[HorizonSession]
+
+
+@dataclass(frozen=True)
+class TrajectoryRegret:
+    horizons: HorizonPair
+    friction: FrictionHorizon | None
+    strategic: StrategicHorizon | None
+    scores: dict[Action, RegretScore]
+    missing: str = ""
+
+
+@regret_precision()
+def score_trajectory(
+    origin: Posting | None,
+    future: Sequence[Posting | None],
+    *,
+    opening_quantity: Decimal,
+    tranche_quantity: Decimal,
+    buy_fee_rate: Decimal,
+    sell_fee_rate: Decimal,
+    horizons: HorizonPair | None = None,
+    horizon_inputs: HorizonInputs | None = None,
+    feasible_actions: Sequence[Action] = ACTIONS,
+    lambda_loss: Decimal = Decimal(1),
+    lambda_miss: Decimal = Decimal(1),
+) -> TrajectoryRegret:
+    """Price a counterfactual tranche on an indexed native session path.
+
+    Freeze the endogenous offsets using decision-time inputs before examining
+    the entry or future marks. Use an explicit pair for a fixed-window control.
+    Keep missing observations at their original offsets. The entire short
+    path and the exact strategic endpoint must mature before scoring.
+    """
+    friction = strategic = None
+    if horizons is None:
+        if horizon_inputs is None or horizon_inputs.quote is None:
+            raise HorizonUnavailable("decision cutoff quote unavailable")
+        friction = derive_friction_horizon(
+            horizon_inputs.history, as_of=horizon_inputs.as_of, quote=horizon_inputs.quote,
+            buy_fee_rate=buy_fee_rate, sell_fee_rate=sell_fee_rate,
+        )
+        strategic = derive_strategic_horizon(horizon_inputs.history, as_of=horizon_inputs.as_of,
+                                             h_short=friction.h_short)
+        horizons = HorizonPair(friction.h_short, strategic.h_long)
+
+    short = future[:horizons.h_short]
+    if origin is None:
+        return TrajectoryRegret(horizons, friction, strategic, {}, "missing_origin")
+    if len(short) < horizons.h_short or None in short:
+        return TrajectoryRegret(horizons, friction, strategic, {}, f"missing_D1_to_D{horizons.h_short}")
+    if len(future) < horizons.h_long or future[horizons.h_long - 1] is None:
+        return TrajectoryRegret(horizons, friction, strategic, {}, f"missing_D{horizons.h_long}")
+    terminal = future[horizons.h_long - 1]
+    scores = score_regret(
+        origin, short, terminal, opening_quantity=opening_quantity, tranche_quantity=tranche_quantity,
+        buy_fee_per_unit=origin.ask * buy_fee_rate, sell_fee_per_unit=origin.bid * sell_fee_rate,
+        short_exit_fees=[mark.bid * sell_fee_rate for mark in short], terminal_fee_per_unit=terminal.bid * sell_fee_rate,
+        feasible_actions=feasible_actions, lambda_loss=lambda_loss, lambda_miss=lambda_miss,
+    )
+    return TrajectoryRegret(horizons, friction, strategic, scores)
 
 
 def make_plan_receipt(*, decision_id, context_id, symbol, action, opening_units, units, price,

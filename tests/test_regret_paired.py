@@ -26,7 +26,8 @@ def archive(tmp_path):
                        for day, close, volume in days], "NDQ.AX": []}
     cases = [{"id": cid, "symbol": symbol, "session_date": "2026-11-02"}]
     seal = {name: save(study / name, data) for name, data in [
-        ("cases.json", cases), ("frozen-price-history-full.json", prices)
+        ("cases.json", cases), ("frozen-price-history-full.json", prices),
+        ("frozen-config.json", {"tunable": {"regime": {}}}),
     ]}
     save(study / "study-seal.json", {"files": seal})
     costs = tmp_path / "costs.json"
@@ -38,7 +39,9 @@ def archive(tmp_path):
     for arm, folder in RUNS.items():
         attempt = Path(folder, "runs", cid, "attempt-original")
         recorded = Path("/original/archive/root") / attempt
-        bundle = save(root / folder / "input-bundles" / f"{cid}.json", {"case": cid})
+        bundle = save(root / folder / "input-bundles" / f"{cid}.json", {
+            "case": cases[0] | {"information_cutoff": "2026-11-03T00:00:00+00:00"},
+        })
         action = "HOLD" if arm == "before" else "TRIM"
         alternatives = {"BUY": {"support": "rally"}} if arm == "before" else [{"kind": "ADD", "support": "rally"}]
         if arm == "before":
@@ -70,6 +73,8 @@ def test_original_arms_share_clock_cost_and_missing_calendar_positions(archive):
     root, costs = archive
     (before, window), (after, second) = paired_windows(root, costs)
     assert window == second and window.origin.at == date(2026, 11, 3)
+    assert window.horizon_inputs.as_of == date(2026, 11, 2)
+    assert window.horizon_inputs.quote.at == window.horizon_inputs.as_of
     assert window.future[0] is None and window.future[1].at == date(2026, 11, 5)
     assert len(window.future) == 2  # Nov 6 was captured before the session close.
     assert window.modeled_side_rate == Decimal("0.0038")
@@ -84,6 +89,7 @@ def test_original_arms_share_clock_cost_and_missing_calendar_positions(archive):
 @pytest.mark.parametrize("file", [
     f"{AUDIT}/case-comparison.json", f"{AUDIT}/response-lineage.json",
     f"{RUNS['before']}/frozen-price-history-full.json",
+    f"{RUNS['before']}/frozen-config.json",
     f"{RUNS['after']}/input-bundles/GC_F_2026-11-02.json",
     f"{RUNS['after']}/runs/GC_F_2026-11-02/attempt-original/result.json",
     f"{RUNS['before']}/runs/GC_F_2026-11-02/attempt-original/calls/original/response.json",

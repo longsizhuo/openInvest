@@ -7,14 +7,15 @@ import json
 
 import pytest
 
-from scripts.research.regret_bank import BATCH, COVERAGE_SEAL, DENOMINATOR, PRIMARY, bank_windows
+from scripts.research.regret_bank import BASELINE, BATCH, COVERAGE_SEAL, DENOMINATOR, OFFICIAL, PRIMARY, bank_windows
+from scripts.research.regret_paired import RUNS
 
 
 @pytest.fixture
 def bank_archive(tmp_path):
     def store(path, value):
         path.parent.mkdir(parents=True, exist_ok=True)
-        data = json.dumps(value).encode()
+        data = value.encode() if isinstance(value, str) else json.dumps(value).encode()
         path.write_bytes(data)
         return {"sha256": sha256(data).hexdigest()}
 
@@ -31,8 +32,23 @@ def bank_archive(tmp_path):
     packet_path = f"asof-packets/{case}.json"
     packet = store(batch / packet_path, {"input": {
         "instrument": {"symbol": "BOT-CNY-GOLD"}, "account": {"quantity": 100, "cash": 20000},
+        "as_of": "2026-06-01T16:49:01+08:00",
+        "intraday": [{"symbol": "BOT-CNY-GOLD", "currency": "CNY", "unit": "g",
+                      "observed_at": "2026-06-01T16:48:00+08:00", "received_at": "2026-06-01T16:49:00+08:00",
+                      "bid": "104", "ask": "106"}],
     }})
-    original = store(batch / "registration.json", {"control_only_cases": [{
+    header = "date,bid,ask,market,currency,unit\n"
+    old = "data/bot-cny-afterhours-archived.csv"
+    baseline = store(tmp_path / BASELINE / old, header)
+    store(tmp_path / BASELINE / "audit.json", {"archived_input_files_sha256": {old: baseline["sha256"]}})
+    secondary = store(tmp_path / OFFICIAL / "bot-cny-secondary-gap.csv", header)
+    store(tmp_path / OFFICIAL / "provenance.json", {"secondary_gap": secondary})
+    daily = store(tmp_path / OFFICIAL / "bot-cny-official-afterhours.csv",
+                  header + "2026-05-29,104,105,BOT_CNY_GOLD_PASSBOOK_AFTER,CNY,g\n")
+    study = tmp_path / RUNS["before"]
+    config = store(study / "frozen-config.json", {"tunable": {"regime": {}}})
+    store(study / "study-seal.json", {"files": {"frozen-config.json": config["sha256"]}})
+    original = store(batch / "registration.json", {"daily": daily, "control_only_cases": [{
         "primary_first_three_postings": case, "session": "2026-06-01",
         "windows": [{"case": case, "packet_path": packet_path, "packet_file_sha256": packet["sha256"]}],
     }]})
@@ -86,6 +102,10 @@ def test_original_review_rejection_and_native_clock_preserved(bank_archive):
     assert window.future[4].at == datetime.fromisoformat("2026-06-08T20:00:00+08:00")
     assert window.origin.clock_basis != window.future[4].clock_basis
     assert (window.opening_quantity, window.tranche_quantity, window.cost_basis) == (100, 20, "quoted_spread_only")
+    assert window.horizon_inputs.quote.bid == Decimal("104")
+    assert window.horizon_inputs.quote.at < window.horizon_inputs.as_of < window.origin.at
+    visible_sessions = [s for s in window.horizon_inputs.history if s.available_at <= window.horizon_inputs.as_of]
+    assert [s.midpoint for s in visible_sessions] == [Decimal("104.5")]
 
 
 def test_rejected_posting_retains_case_and_missing_origin(bank_archive):
