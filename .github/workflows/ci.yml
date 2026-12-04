@@ -81,11 +81,12 @@ jobs:
         # docstring/注释里提到这些词不误伤，且连 pd.Timestamp.now() 也抓。
         # 名单与 pyproject [tool.importlinter] 纯度契约保持一致。SciPy/sklearn/statsmodels
         # 只用于有限数组的计算 API（无数据集下载、模型文件或进程池），仍经过同一守卫。
+        # 可选推理依赖只能由 services 载入。
         run: |
           uv run python - <<'PYEOF'
           import ast, glob, sys
 
-          BANNED_IMPORTS = {"yfinance", "requests", "urllib", "sqlite3"}
+          BANNED_IMPORTS = {"yfinance", "requests", "urllib", "sqlite3", "chronos", "torch", "lightgbm", "qlib", "huggingface_hub"}
           FILES = sorted(
               glob.glob("src/openinvest/calc/*.py") + [
                   "src/openinvest/jobs/daily_report_builder.py",
@@ -130,6 +131,7 @@ jobs:
           uv run python -c "import openinvest.calc.user_alpha, openinvest.services.action_plan, openinvest.services.user_alpha"
           uv run python -c "from openinvest.services.research_bundle import get_research_bundle, resolve_research_view; from openinvest.services.research_publisher import publish_research_bundle; from openinvest.calc.research_distribution import compute_research_fields; from openinvest.calc.research_plan import preview_constrained_plan"
           uv run python -c "import openinvest.calc.research_allocation, openinvest.calc.research_evaluation, openinvest.calc.signal_statistics, openinvest.calc.technical_signals"
+          uv run python -c "import openinvest.calc.alpha158, openinvest.services.research_price_models"
           uv run python -c "import openinvest.core.decision_evidence, openinvest.core.evidence_eligibility, openinvest.core.evaluation_protocol, openinvest.core.learning_control, openinvest.core.rule_audit; import openinvest.services.review_plans, openinvest.services.decision_quality, openinvest.services.restore_guard, openinvest.services.integrity_status, openinvest.services.event_replication, openinvest.services.news_identity, openinvest.services.operational_recovery; import openinvest.jobs.learning_review"
           uv run python -c "from openinvest.core.committee import parse_cio_memo, AGENT_UNAVAILABLE_MARKER"
           uv run python -c "import openinvest.services.bank_cost_opportunity, openinvest.services.jd_gold_quote, openinvest.services.native_bank_calendar"

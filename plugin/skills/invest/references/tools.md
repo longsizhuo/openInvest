@@ -116,9 +116,13 @@ Use timezone-aware ISO instants. The v3 payload records the requested cutoff as 
 
 Configure the client's `$INVEST_HOME/integrity/research_authority.json` before `get`. Set `origin` to the mirror's absolute path, `public_key` to the raw public key in hex, `universes` to a map such as `{"public-us":"us-v1"}`, and `feature_version` to `regime-risk-v2`. The required `revoked_sha256` array and `approvals` object can start empty for fetch and audit.
 
-The signed `research_audit` includes unconditional, raw Regime, calibrated Regime, technical and blended forecasts for 5, 20 and 60 calendar days. The Regime model uses effective-sample shrinkage and wider quantile bands, and reports historical in-window dips, peaks and path shapes. The technical model uses trailing returns, ATR and four exposure rules (trend, mean reversion, volatility target and breakout) to fit scikit-learn quantile and downside probability models. The released distribution averages the calibrated Regime and technical forecasts. Returns are fractions and each forecast's training `n` includes overlapping label windows.
+The signed v3 `research_audit` includes unconditional, raw Regime, calibrated Regime, technical and blended forecasts for 5, 20 and 60 calendar days. The Regime model uses effective-sample shrinkage and wider quantile bands, and reports historical in-window dips, peaks and path shapes. The technical model uses trailing returns, ATR and four exposure rules (trend, mean reversion, volatility target and breakout) to fit scikit-learn quantile and downside probability models. The released distribution averages the calibrated Regime and technical forecasts. Returns are fractions and each forecast's training `n` includes overlapping label windows.
 
-The risk audit compares diagonal shrinkage, Ledoit–Wolf shrinkage and their equal-weight covariance blend. All three use aligned 24-hour close-to-close returns shared by the universe and the archive's `periods_per_year`. Published weights target equal Euler risk under the blended covariance. Assets with different closing times can lack the common observations required to publish.
+Select a v4 comparison by repeating `--model` with `internal_calibrated_regime`, `sklearn_quantile`, `chronos_bolt` or `alpha158_lgbm`. The first model supplies `return_distribution`. The signed audit keeps the parallel distributions, statistics and eligibility for every selected model. Install the CPU research dependencies from the checkout with `uv sync --locked --extra research-models` for Chronos or LightGBM. Chronos loads the pinned official checkpoint and measures only origins on or after July 1, 2025 in the comparison.
+
+For v4, provide `execution` keyed by symbol with `basis`, `buy_fee_rate`, `sell_fee_rate` and a fee schedule `source`. Use `close_fee_schedule` for close marks, or `quoted_fee_schedule` when every vintage has a paired `bid` and `ask`. `quoted_spread_only` uses the recorded spread and zero additional charges as an evaluation scenario. Include observed `open`, `high`, `low`, `vwap` and `volume` when available for Alpha158, all prices in the declared price basis. For Chronos `n` counts context bars.
+
+The risk audit compares diagonal shrinkage, Ledoit–Wolf shrinkage and their equal-weight covariance blend. All three use aligned 24-hour close-to-close returns shared by the universe and the archive's `periods_per_year`. Published weights target equal Euler risk under the blended covariance. A v4 release can publish separate asset forecasts when the markets lack common observations for allocation.
 
 The OOS audit reports the paired nonoverlapping sample, Brier and pinball loss, interval coverage, Newey–West HAC rank-IC tests and cost-adjusted Deflated Sharpe across the declared trials. Risk weights carry their own prediction errors and OOS statistics against an equal-weight portfolio. Trade-return simulations enter at a later close and include round-trip costs. Each forecast uses the actual first close at or after its calendar horizon, with realized price vintages fixed when all required legs first become available.
 
@@ -130,16 +134,19 @@ import json
 from pathlib import Path
 from openinvest.core.evidence_eligibility import digest
 from openinvest.services.research_publisher import build_research_snapshot, research_protocol
+from openinvest.services.research_price_models import PriceModels
 
 audit = json.loads(Path("audit.json").read_text())
 snapshot = build_research_snapshot(Path("archive.json"), as_of=audit["input_as_of"])
 source_hash = digest(snapshot)
 assert audit["parent_hashes"][f"public_closes:{source_hash}"] == source_hash
-assert audit["protocol_sha256"] == digest(research_protocol(periods_per_year=snapshot["periods_per_year"]))
+selected = audit["research_audit"].get("selected_models")
+models = PriceModels(selected) if selected else None
+assert audit["protocol_sha256"] == digest(research_protocol(periods_per_year=snapshot["periods_per_year"], models=models))
 PY
 ```
 
-Advice requires qualified parent evidence and independent field approvals bound to the payload hash. The resolver verifies the statistical stage from the signed audit. Both predictive fields require at least 30 paired OOS observations, 80% sample completeness, positive rank IC with a Newey–West t-statistic above 2, and DSR above 0.95. Return distributions additionally require effective conditional training `n` of 10, 75–85% interval coverage and at least 2% Brier skill against the as-of unconditional baseline in all three horizons. Fields graded `shadow_only` are visible in `evaluate` and `audit`. Predictions from the older `regime-risk-v1` publisher have evaluation use.
+Advice requires qualified parent evidence and independent field approvals bound to the payload hash. The resolver verifies the statistical stage from the signed audit. Both predictive fields require at least 30 paired OOS observations, 80% sample completeness, positive rank IC with a Newey–West t-statistic above 2, and DSR above 0.95. Return distributions additionally require 75–85% interval coverage and at least 2% Brier skill against the as-of unconditional baseline in all three horizons. Regime-conditioned distributions also require an effective conditional training `n` of 10. Fields graded `shadow_only` are visible in `evaluate` and `audit`. Predictions from the older `regime-risk-v1` publisher have evaluation use.
 
 Both `prepare_committee` and `run_committee` accept `--research-bundle-ref ref.json` on the instance with the verified cache. The preview sizes qualified weights against available cash, the cash floor, loss budget, fees, tradable units and lot sizes. It returns a plan without placing orders.
 

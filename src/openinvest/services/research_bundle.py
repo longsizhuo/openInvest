@@ -21,9 +21,11 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 import requests
 
+from openinvest.calc.alpha158 import BAR_FIELDS
 from openinvest.calc.regime import RegimeType
 from openinvest.calc.research_evaluation import (
-    FORECAST_MODELS, RISK_MODELS, SIGNAL_FAMILIES, fields_from_audit,
+    CHRONOS_CUTOFF_BOUND, CHRONOS_REPO, CHRONOS_REVISION, FORECAST_MODELS, PRICE_OOS_START, PRICE_TRIAL_BUDGET,
+    RISK_MODELS, SIGNAL_FAMILIES, field_stage, fields_from_audit, fields_from_price_audit, price_model_qualified,
 )
 from openinvest.core import decision_evidence
 from openinvest.core.evidence_eligibility import Eligibility
@@ -38,6 +40,7 @@ FEATURE_VERSION = 'regime-risk-v2'
 Horizon = Literal['5d', '20d', '60d']
 FieldStage = Literal['shadow_only', 'advice_candidate']
 Probability = Annotated[float, Field(ge=0, le=1)]
+PriceModel = Literal['internal_calibrated_regime', 'sklearn_quantile', 'chronos_bolt', 'alpha158_lgbm']
 
 # Units and numerical domains belong to the consumer's schema, not the publisher.
 METRICS = {
@@ -135,8 +138,8 @@ class _Statistics(_Record):
     nw_lags: Annotated[int, Field(ge=0)]
     trials: dict[str, _Trial]
 
-    def check_models(self, names):
-        if self.n_trials != len(names) or self.trials.keys() != set(names):
+    def check_models(self, names, *, budget=None):
+        if self.n_trials != (len(names) if budget is None else budget) or self.trials.keys() != set(names):
             raise ValueError('incomplete OOS trial family')
 
 
@@ -200,8 +203,87 @@ class _ResearchAudit(_Record):
     allocation: _AllocationResearch
 
 
+class ExecutionCosts(_Record):
+    basis: Literal['close_fee_schedule', 'quoted_fee_schedule', 'quoted_spread_only']
+    buy_fee_rate: Annotated[float, Field(ge=0, lt=1)]
+    sell_fee_rate: Annotated[float, Field(ge=0, lt=1)]
+    source: Annotated[str, Field(min_length=1)]
+
+    @model_validator(mode='after')
+    def spread_scenario(self):
+        if self.basis == 'quoted_spread_only' and (self.buy_fee_rate or self.sell_fee_rate):
+            raise ValueError('a spread-only scenario excludes any off-quote fee')
+        return self
+
+
+class _PriceForecast(_Quantiles):
+    effective_n: Annotated[int, Field(gt=0)] | None
+    p_below: Probability
+    rank_score: float
+    session_step: Annotated[int, Field(gt=0, le=64)] | None = None
+
+
+class _PriceModelResult(_Record):
+    forecast: _PriceForecast | None
+    calibration: _Calibration | None
+    mean_active_return: float | None
+    stage: FieldStage
+
+
+class _PriceWindow(_Record):
+    models: dict[str, _PriceModelResult]
+    sample: _Sample
+    statistics: _Statistics
+
+    def check_models(self, selected, execution):
+        names = ('unconditional', *selected)
+        self.statistics.check_models((*names, *SIGNAL_FAMILIES), budget=PRICE_TRIAL_BUDGET)
+        if self.models.keys() != set(names):
+            raise ValueError('incomplete price model comparison')
+        if any((item.calibration is not None) != bool(self.sample.n)
+               or (item.mean_active_return is not None) != bool(self.sample.n) for item in self.models.values()):
+            raise ValueError('price model metrics must cover the paired sample')
+        window = self.model_dump()
+        for name, result in self.models.items():
+            forecast = result.forecast
+            if forecast is not None and ((forecast.session_step is not None) != (name == 'chronos_bolt')
+                                         or (forecast.effective_n is None) != (name == 'chronos_bolt')):
+                raise ValueError('invalid price model forecast support')
+            passed = name != 'unconditional' and price_model_qualified(
+                window, name, costs_known=execution.basis != 'quoted_spread_only',
+            )
+            if result.stage != field_stage(passed):
+                raise ValueError('price model stage does not match its OOS audit')
+
+
+class _PriceAssetResearch(_Record):
+    regime: RegimeType
+    bar_fields: list[Literal['open', 'high', 'low', 'vwap', 'volume']]
+    execution: ExecutionCosts
+    windows: Annotated[dict[Horizon, _PriceWindow], Field(min_length=3)]
+
+
+class _PriceResearchAudit(_Record):
+    use: Literal['evaluate']
+    selected_models: Annotated[list[PriceModel], Field(min_length=1)]
+    model_provenance: dict[PriceModel, dict]
+    assets: Annotated[dict[Symbol, _PriceAssetResearch], Field(min_length=1)]
+    allocation: _AllocationResearch | None
+
+    def check_provenance(self, cutoff):
+        names = set(self.selected_models)
+        if len(names) != len(self.selected_models) or self.model_provenance.keys() != names:
+            raise ValueError('price model provenance must cover the distinct requested models')
+        if 'chronos_bolt' in names:
+            card = self.model_provenance['chronos_bolt']
+            if ((card.get('weights'), card.get('revision'), card.get('pretraining_cutoff_upper_bound'))
+                    != (CHRONOS_REPO, CHRONOS_REVISION, CHRONOS_CUTOFF_BOUND)
+                    or cutoff <= utc_instant(CHRONOS_CUTOFF_BOUND)):
+                raise ValueError('invalid Chronos-Bolt checkpoint or pretraining cutoff')
+
+
 class ResearchPayload(_Selector):
-    schema_version: Annotated[int, Field(ge=1, le=3)]
+    schema_version: Annotated[int, Field(ge=1, le=4)]
     author: Id
     feature_version: Id
     universe_version: Id
@@ -217,7 +299,7 @@ class ResearchPayload(_Selector):
     protocol_sha256: Hash
     parent_hashes: Annotated[dict[Annotated[str, Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$')], Hash], Field(min_length=1)]
     fields: Annotated[dict[Metric, _Field | _DistributionField], Field(min_length=1)]
-    research_audit: _ResearchAudit | None = None
+    research_audit: _ResearchAudit | _PriceResearchAudit | None = None
 
     @model_validator(mode='after')
     def check_semantics(self):
@@ -243,9 +325,10 @@ class ResearchPayload(_Selector):
                 raise ValueError(f'invalid kind, unit or value for {metric}')
             if metric == 'target_weight' and math.fsum(field.values.values()) > 1 + 1e-12:
                 raise ValueError('total target_weight exceeds one')
-        if self.schema_version == 3:
-            if self.feature_version != FEATURE_VERSION or self.research_audit is None:
-                raise ValueError('research schema v3 requires the unified feature version and an OOS audit')
+        if self.schema_version >= 3:
+            audit_type = _ResearchAudit if self.schema_version == 3 else _PriceResearchAudit
+            if self.feature_version != FEATURE_VERSION or not isinstance(self.research_audit, audit_type):
+                raise ValueError('unified research requires the matching schema and OOS audit')
             self._check_oos_audit()
         elif (self.feature_version == FEATURE_VERSION or self.research_audit is not None
               or any(field.eligibility is not None for field in self.fields.values())):
@@ -256,19 +339,34 @@ class ResearchPayload(_Selector):
         audit = self.research_audit
         cutoff = utc_instant(self.input_as_of)
         allocation = audit.allocation
-        if allocation.symbols != sorted(audit.assets) or allocation.models.keys() != set(RISK_MODELS):
-            raise ValueError('incomplete unified research comparison')
-        allocation.sample.check_cutoff(cutoff)
-        allocation.statistics.check_models(RISK_MODELS)
+        if allocation is not None:
+            if allocation.symbols != sorted(audit.assets) or allocation.models.keys() != set(RISK_MODELS):
+                raise ValueError('incomplete unified research comparison')
+            allocation.sample.check_cutoff(cutoff)
+            allocation.statistics.check_models(RISK_MODELS)
+            if any(model.weights.keys() != audit.assets.keys() or model.annualized_volatility.keys() != audit.assets.keys()
+                   for model in allocation.models.values()):
+                raise ValueError('allocation audit does not cover the declared universe')
 
-        if any(model.weights.keys() != audit.assets.keys() or model.annualized_volatility.keys() != audit.assets.keys()
-               for model in allocation.models.values()):
-            raise ValueError('allocation audit does not cover the declared universe')
-        for asset in audit.assets.values():
-            for window in asset.windows.values():
-                window.sample.check_cutoff(cutoff)
-                window.check_models()
-        if self.model_dump(include={'fields'}, exclude_unset=True)['fields'] != fields_from_audit(audit.model_dump()):
+        if isinstance(audit, _PriceResearchAudit):
+            audit.check_provenance(cutoff)
+            for asset in audit.assets.values():
+                if asset.bar_fields != [name for name in BAR_FIELDS if name in asset.bar_fields]:
+                    raise ValueError('invalid Alpha158 input fields')
+                for window in asset.windows.values():
+                    sample = window.sample
+                    sample.check_cutoff(cutoff)
+                    if sample.n and utc_instant(sample.first_origin) < utc_instant(PRICE_OOS_START):
+                        raise ValueError('price evaluation predates the clean OOS window')
+                    window.check_models(audit.selected_models, asset.execution)
+            expected = fields_from_price_audit(audit.model_dump())
+        else:
+            for asset in audit.assets.values():
+                for window in asset.windows.values():
+                    window.sample.check_cutoff(cutoff)
+                    window.check_models()
+            expected = fields_from_audit(audit.model_dump())
+        if self.model_dump(include={'fields'}, exclude_unset=True)['fields'] != expected:
             raise ValueError('research fields do not match their OOS audit')
 
 

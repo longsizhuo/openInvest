@@ -156,11 +156,18 @@ def cmd_research_bundle(args: argparse.Namespace) -> None:
 
     if args.operation == "publish":
         from openinvest.services.research_publisher import publish_research_bundle
+        from openinvest.services.research_price_models import ResearchModelsUnavailable
 
-        _print_json(publish_research_bundle(
-            args.archive, as_of=args.as_of.isoformat(), version=args.version, author=args.author,
-            expires_at=args.expires_at, signing_key=args.signing_key, output_dir=args.output_dir,
-        ))
+        try:
+            result = publish_research_bundle(
+                args.archive, as_of=args.as_of.isoformat(), version=args.version, author=args.author,
+                expires_at=args.expires_at, signing_key=args.signing_key, output_dir=args.output_dir,
+                models=args.model,
+            )
+        except ResearchModelsUnavailable as exc:
+            _print_json({"status": "error", "error": str(exc)})
+            raise SystemExit(1) from None
+        _print_json(result)
         return
     if args.operation == "get":
         _print_json(get_research_bundle(args.universe_id, args.as_of, args.version))

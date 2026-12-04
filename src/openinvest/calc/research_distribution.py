@@ -10,7 +10,7 @@ from openinvest.calc.market_metrics import compute_metrics
 from openinvest.calc.regime_probability import calibrate_profile, compute_regime_return_frame, summarize_path_shape
 from openinvest.calc.research_allocation import research_allocation
 from openinvest.calc.research_evaluation import (
-    COST_PER_SIDE, FORECAST_MODELS, HORIZONS, QUANTILES, SIGNAL_FAMILIES, closes_as_of, fields_from_audit,
+    COST_PER_SIDE, FORECAST_MODELS, HORIZONS, QUANTILES, SIGNAL_FAMILIES, closes_as_of, fields_from_audit, forecast_calibration,
     oos_sample, score_trials,
 )
 from openinvest.calc.technical_signals import sig_breakout, sig_meanrev, sig_trend, sig_voltarget
@@ -94,17 +94,17 @@ def _technical_quantiles(features, labels, horizon):
             "p10": p10, "p50": p50, "p90": p90, "p_below": probability}
 
 
-def _fit(symbol, close, thresholds, periods_per_year):
+def _fit(symbol, close, thresholds, periods_per_year, *, horizons=HORIZONS, fit_technical=True):
     close = close.tail(TRAINING_BARS).copy()
     close.index = close.index.normalize()
-    frame = compute_regime_return_frame(close.to_frame("Close"), symbol, windows=HORIZONS,
+    frame = compute_regime_return_frame(close.to_frame("Close"), symbol, windows=horizons,
                                         regime_thresholds=thresholds)
     regime = frame["regime"].iat[-1]
     known = frame["regime"] != "unknown"
     conditional = frame[known & (frame["regime"] == regime)]
     features, timeframes, positions = _technical_features(close, frame["atr_pct"], periods_per_year)
     forecasts = {}
-    for horizon in HORIZONS:
+    for horizon in horizons:
         labels = frame[f"fwd_{horizon}"]
         all_returns = labels[known].dropna()
         matched = conditional[labels.name].dropna()
@@ -119,17 +119,15 @@ def _fit(symbol, close, thresholds, periods_per_year):
                 )
                 raw = _fractional(raw_stats)
                 calibrated = _fractional(profile["windows"][horizon])
-        technical = _technical_quantiles(features, labels, horizon)
+        technical = _technical_quantiles(features, labels, horizon) if fit_technical else None
         if calibrated is not None and technical is not None:
             blend = {key: (calibrated[key] + technical[key]) / 2 for key in ("p10", "p50", "p90", "p_below")}
             blend.update(n=calibrated["n"], effective_n=calibrated["effective_n"])
         forecasts[horizon] = dict(zip(FORECAST_MODELS, (unconditional, raw, calibrated, technical, blend)))
-    return regime, forecasts, conditional, timeframes.iloc[-1], positions.iloc[-1]
+    return regime, forecasts, conditional, timeframes.iloc[-1], positions.iloc[-1], frame
 
 
 def _forecast_audit(rows, predictions, eligible):
-    from sklearn.metrics import mean_pinball_loss
-
     names = (*FORECAST_MODELS, *SIGNAL_FAMILIES)
     positions = pd.DataFrame([row.positions for row in rows], columns=names)
     executed_return = pd.Series([row.executed_return for row in rows], dtype=float)
@@ -141,17 +139,7 @@ def _forecast_audit(rows, predictions, eligible):
     for name, forecast in predictions.items():
         calibration = None
         if rows:
-            p10, p50, p90, p_below = np.array([
-                [row.forecasts[name][key] for key in ("p10", "p50", "p90", "p_below")] for row in rows
-            ]).T
-            calibration = {
-                "coverage": float(((p10 <= realized) & (realized <= p90)).mean()),
-                "brier": float(np.mean((p_below - (realized < 0)) ** 2)),
-                "pinball_loss": float(np.mean([
-                    mean_pinball_loss(realized, quantiles, alpha=q)
-                    for q, quantiles in zip(QUANTILES, (p10, p50, p90))
-                ])),
-            }
+            calibration = forecast_calibration(realized, (row.forecasts[name] for row in rows))
         models[name] = {"forecast": forecast, "calibration": calibration}
     return {"sample": oos_sample(eligible, rows), "statistics": score_trials(active, positions, outcomes),
             "models": models}
@@ -183,7 +171,7 @@ def _forecast_history(symbol, tape, origins, final_close, thresholds, periods_pe
         if not windows:
             continue
 
-        _, forecasts, _, _, positions = _fit(symbol, close, thresholds, periods_per_year)
+        _, forecasts, _, _, positions, _ = _fit(symbol, close, thresholds, periods_per_year)
         if positions.isna().any():
             continue
         for horizon, exit_ in windows.items():
@@ -200,7 +188,7 @@ def _forecast_history(symbol, tape, origins, final_close, thresholds, periods_pe
                 price / realized.at[first_prints.index[entry]] - 1, sizes, models,
             ))
 
-    regime, forecasts, conditional, timeframes, positions = _fit(symbol, final_close, thresholds, periods_per_year)
+    regime, forecasts, conditional, timeframes, positions, _ = _fit(symbol, final_close, thresholds, periods_per_year)
     metrics = compute_metrics(final_close.tail(TRAINING_BARS).to_frame("Close"))
     technical = {"metrics": metrics,
                  "timeframe_returns": {name: float(value) if pd.notna(value) else None
