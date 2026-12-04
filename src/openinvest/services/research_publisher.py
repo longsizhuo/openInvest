@@ -14,24 +14,35 @@ import pandas as pd
 from pydantic import Field, TypeAdapter
 
 from openinvest.calc import (
-    market_metrics, portfolio_risk, regime, regime_probability, research_allocation, research_distribution,
+    alpha158, market_metrics, portfolio_risk, regime, regime_probability, research_allocation, research_distribution,
     research_evaluation, risk_budget, signal_statistics, technical_signals, timeframe_analysis,
 )
 from openinvest.core import decision_evidence
 from openinvest.core.config import RegimeConfig
 from openinvest.core.evidence_eligibility import digest
 from openinvest.core.memory_store import _atomic_write_text, _file_lock
-from openinvest.services import research_bundle
+from openinvest.services import research_bundle, research_price_models
 from openinvest.services.research_bundle import (
-    FEATURE_VERSION, Id, ResearchEnvelope, ResearchPayload, Symbol, _Record, _unique_keys, canonical_payload_bytes, utc_instant,
+    FEATURE_VERSION, ExecutionCosts, Id, ResearchEnvelope, ResearchPayload, Symbol, _Record, _unique_keys,
+    canonical_payload_bytes, utc_instant,
 )
+
+
+PositivePrice = Annotated[float, Field(gt=0)]
 
 
 class _Close(_Record):
     symbol: Symbol
     closed_at: str
     available_at: str
-    close: Annotated[float, Field(gt=0)]
+    close: PositivePrice
+    open: PositivePrice | None = None
+    high: PositivePrice | None = None
+    low: PositivePrice | None = None
+    vwap: PositivePrice | None = None
+    volume: Annotated[float, Field(ge=0)] | None = None
+    bid: PositivePrice | None = None
+    ask: PositivePrice | None = None
 
 
 class _Archive(_Record):
@@ -43,14 +54,15 @@ class _Archive(_Record):
     price_basis: Literal['raw_close', 'adjusted_close']
     periods_per_year: Annotated[int, Field(gt=0)]
     observations: list[dict]
+    execution: dict[Symbol, ExecutionCosts] | None = None
 
 
-def research_protocol(*, periods_per_year: int) -> dict:
+def research_protocol(*, periods_per_year: int, models: research_price_models.PriceModels | None = None) -> dict:
     """The public methodology bound to the release and independently eligible for review."""
     distribution, evaluation, allocation = research_distribution, research_evaluation, research_allocation
     modules = (distribution, evaluation, allocation, regime_probability, regime, market_metrics, timeframe_analysis,
                technical_signals, signal_statistics, portfolio_risk, risk_budget, research_bundle)
-    return {
+    protocol = {
         'feature_version': FEATURE_VERSION,
         'calendar_horizons': list(evaluation.HORIZONS),
         'return_quantiles': list(evaluation.QUANTILES),
@@ -88,6 +100,23 @@ def research_protocol(*, periods_per_year: int) -> dict:
                             __name__: sha256(Path(__file__).read_bytes()).hexdigest()},
         'packages': {p: package_version(p) for p in ('numpy', 'pandas', 'scipy', 'scikit-learn', 'statsmodels')},
     }
+    if models is not None:
+        protocol['price_model_comparison'] = {
+            'selected_models': list(models.selected), 'provenance': models.provenance,
+            'first_oos_origin': evaluation.PRICE_OOS_START, 'trials_budget': evaluation.PRICE_TRIAL_BUDGET,
+            'refit': 'each_scored_first_print', 'entry': 'next_close_strictly_after_origin',
+            'outcome': 'first_session_on_or_after_calendar_target', 'sample': 'paired_nonoverlapping',
+            'terminal_return_base': 'last_origin_close_in_outcome_vintage',
+            'trade': 'next_ask_plus_buy_fee_to_exit_bid_less_sell_fee; close_if_fee_schedule',
+            'exposure': 'one_minus_downside_probability', 'DSR_baseline': 'matched_mean_exposure_same_net_round_trip',
+            'IC_signal': 'lambdarank_for_alpha158; exposure_for_other_price_models',
+            'Brier_baseline': 'walk_forward_unconditional_on_same_observations',
+        }
+        protocol['implementations'].update({
+            module.__name__: sha256(Path(module.__file__).read_bytes()).hexdigest()
+            for module in (alpha158, research_price_models)
+        })
+    return protocol
 
 
 def build_research_snapshot(archive: Path, *, as_of: str) -> dict:
@@ -101,7 +130,7 @@ def build_research_snapshot(archive: Path, *, as_of: str) -> dict:
     if len(members) != len(source.symbols):
         raise ValueError('duplicate public universe member')
     # The revision's availability controls selection even when it corrects an old close.
-    eligible = []
+    eligible = {}
     for observation in source.observations:
         available = utc_instant(observation['available_at'])
         if available > at:
@@ -112,35 +141,61 @@ def build_research_snapshot(archive: Path, *, as_of: str) -> dict:
             raise ValueError('close available_at precedes closed_at')
         if row.symbol not in members:
             raise ValueError(f'{row.symbol} outside declared public universe')
-        eligible.append((row.symbol, closed, available, row.close))
+        if ((row.bid is None) != (row.ask is None)) or (row.bid is not None and row.bid > row.ask):
+            raise ValueError('bid and ask must be supplied together and noncrossed')
+        if row.high is not None and row.low is not None and row.high < row.low:
+            raise ValueError('high precedes low in a price bar')
+        key = (row.symbol, closed, available)
+        if key in eligible:
+            raise ValueError(f'duplicate observation vintage for {row.symbol} at {closed.isoformat()}')
+        eligible[key] = {**row.model_dump(exclude_none=True), 'closed_at': closed.isoformat(),
+                         'available_at': available.isoformat()}
 
-    vintages = set()
-    for symbol, closed, available, _ in eligible:
-        key = (symbol, closed, available)
-        if key in vintages:
-            raise ValueError(f'duplicate observation vintage for {symbol} at {closed.isoformat()}')
-        vintages.add(key)
-    missing = members.difference(symbol for symbol, _, _ in vintages)
+    missing = members.difference(symbol for symbol, _, _ in eligible)
     if missing:
         raise ValueError(f'no closes available at as_of for {sorted(missing)}')
     return {
-        **source.model_dump(exclude={'observations'}),
+        **source.model_dump(exclude={'observations'}, exclude_none=True),
         'as_of': at.isoformat(), 'universe_available_at': universe_at.isoformat(), 'symbols': sorted(members),
-        'observations': [
-            {'symbol': symbol, 'closed_at': closed.isoformat(), 'available_at': available.isoformat(), 'close': price}
-            for symbol, closed, available, price in sorted(eligible)
-        ],
+        'observations': [eligible[key] for key in sorted(eligible)],
     }
+
+
+def _price_research(bars, *, as_of, universe_at, models, parameters, execution):
+    if execution is None or execution.keys() != set(bars['symbol']):
+        raise ValueError('price model archives require an explicit execution cost scenario for each symbol')
+    assets, tapes = {}, {}
+    for symbol, frame in bars.groupby('symbol', sort=True):
+        comparison = research_price_models.compare_price_models(
+            models, symbol, frame, as_of=as_of, start_at=universe_at,
+            thresholds=parameters['regime_thresholds'], periods_per_year=parameters['periods_per_year'],
+            execution=execution[symbol],
+        )
+        assets[symbol] = comparison.audit()
+        tapes[symbol] = frame.sort_values(['closed_at', 'available_at']).set_index('closed_at')
+    closes = {symbol: research_evaluation.closes_as_of(tape, as_of) for symbol, tape in tapes.items()}
+    start = max(universe_at.ceil('D'), min(close.index[0] for close in closes.values()).normalize()
+                + pd.Timedelta(days=research_distribution.OOS_WARMUP_DAYS))
+    origins = pd.date_range(start, as_of, freq=f'{research_distribution.REFIT_DAYS}D', inclusive='left')
+    allocation = research_allocation.research_allocation(
+        tapes, closes, origins, shrinkage=parameters['shrinkage'], periods_per_year=parameters['periods_per_year'],
+        allow_unaligned=True,
+    )
+    audit = {'use': 'evaluate', 'selected_models': list(models.selected), 'model_provenance': models.provenance,
+             'assets': assets, 'allocation': allocation}
+    return {'fields': research_evaluation.fields_from_price_audit(audit), 'research_audit': audit}
 
 
 def publish_research_bundle(
     archive: Path, *, as_of: str, version: str, author: str, expires_at: str, signing_key: Path, output_dir: Path,
+    models: list[str] | tuple[str, ...] | None = None,
 ) -> dict:
     """Sign a versioned static object. A retry must reproduce the original signed release."""
     at = utc_instant(as_of)
     if at > decision_evidence.utc_now():
         raise ValueError('publisher as_of is in the future')
     version = TypeAdapter(Id).validate_python(version)
+    selected = research_price_models.PriceModels(models) if models is not None else None
     snapshot = build_research_snapshot(archive, as_of=as_of)
     bars = pd.DataFrame(snapshot['observations'])
     for column in ('closed_at', 'available_at'):
@@ -148,10 +203,14 @@ def publish_research_bundle(
     universe_available_at = utc_instant(snapshot['universe_available_at'])
     data_available = max(universe_available_at, bars['available_at'].max())
     source_hash = digest(snapshot)
-    protocol = research_protocol(periods_per_year=snapshot['periods_per_year'])
-    research = research_distribution.compute_research_fields(
-        bars, as_of=at, universe_available_at=universe_available_at, **protocol['parameters'],
-    )
+    protocol = research_protocol(periods_per_year=snapshot['periods_per_year'], models=selected)
+    if selected is None:
+        research = research_distribution.compute_research_fields(
+            bars, as_of=at, universe_available_at=universe_available_at, **protocol['parameters'],
+        )
+    else:
+        research = _price_research(bars, as_of=at, universe_at=universe_available_at, models=selected,
+                                   parameters=protocol['parameters'], execution=snapshot.get('execution'))
     key = load_pem_private_key(signing_key.read_bytes(), password=None)
     if not isinstance(key, Ed25519PrivateKey):
         raise ValueError('an Ed25519 signing key is required')
@@ -164,7 +223,7 @@ def publish_research_bundle(
         # content below checks both that instant and all inputs against the old signature.
         first = existing.payload['first_available_at'] if existing else decision_evidence.utc_now().isoformat()
         payload = ResearchPayload(
-            schema_version=3, universe_id=universe_id, version=version, author=author,
+            schema_version=3 if selected is None else 4, universe_id=universe_id, version=version, author=author,
             universe_version=snapshot['universe_version'], currency=snapshot['currency'], price_basis=snapshot['price_basis'],
             feature_version=FEATURE_VERSION, training_cutoff=bars['closed_at'].max().isoformat(),
             data_available_at=data_available.isoformat(), input_as_of=snapshot['as_of'],

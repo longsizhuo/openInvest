@@ -141,6 +141,7 @@ def _trade_ids(value: str) -> list[int | str]:
 
 def build_parser() -> argparse.ArgumentParser:
     """全部子命令的 argparse 定义（tests/test_mcp_server.py 的 CLI↔MCP 对等测试也读它）。"""
+    from openinvest.calc.research_evaluation import PRICE_MODELS
     from openinvest.core.decision_calc import FeedbackReason, FeedbackStatus, FillStatus
 
     parser = _JsonArgumentParser(prog="skill")
@@ -254,6 +255,8 @@ def build_parser() -> argparse.ArgumentParser:
     publish.add_argument("--expires-at", required=True, help="含时区的 ISO 8601 失效时刻")
     publish.add_argument("--signing-key", type=Path, required=True, help="本地未加密的 Ed25519 PKCS#8 PEM 私钥文件")
     publish.add_argument("--output-dir", type=Path, required=True, help="静态发布目录，写入 <资产池>/<版本>.json")
+    publish.add_argument("--model", action="append", choices=PRICE_MODELS,
+                         help="可重复指定价格模型，第一个模型提供签名包的 return_distribution 字段")
     fetch = bundle.add_parser("get", help="下载指定投资范围和版本的整包，输出不可变引用")
     fetch.add_argument("universe_id")
     fetch.add_argument("version")

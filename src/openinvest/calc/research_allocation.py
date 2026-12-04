@@ -47,8 +47,10 @@ def _fit_allocations(returns, shrinkage, periods_per_year):
     return models, float(analytic.shrinkage_)
 
 
-def research_allocation(tapes, latest, origins, *, shrinkage, periods_per_year) -> dict:
+def research_allocation(tapes, latest, origins, *, shrinkage, periods_per_year, allow_unaligned=False) -> dict | None:
     returns = _common_returns(latest).tail(TRAINING_INTERVALS)
+    if allow_unaligned and len(returns) < 2:
+        return None
     models, analytic_shrinkage = _fit_allocations(returns, shrinkage, periods_per_year)
 
     first_prints = {symbol: tape[~tape.index.duplicated(keep="first")] for symbol, tape in tapes.items()}
