@@ -311,11 +311,13 @@ def add_news_reaction(market, symbol, frame, event_brief, research, as_of):
     import json
     from zoneinfo import ZoneInfo
     from openinvest.calc.news_reaction import compare_news_reaction
+    from openinvest.services.symbol_map import news_symbols_for
     from openinvest.utils.exchange_fee import macro_daily_source
     from openinvest.utils.market_observation import utc_time
 
     reports = getattr(event_brief, "release_reports", ())
-    if not reports or len(frame) < 2:
+    sentiments = getattr(event_brief, "finbert_reports", ())
+    if (not reports and not sentiments) or len(frame) < 2:
         return market, None
     qualified = macro_daily_source(frame, symbol, max_age=4, now=as_of)
     if not qualified:
@@ -341,7 +343,11 @@ def add_news_reaction(market, symbol, frame, event_brief, research, as_of):
            "previous_close_by": previous_by.isoformat(), "session": source["session_date"],
            "closed_at": closed.isoformat(), "close": close, "received_at": source["received_at"],
            "currency": source["currency"], "price_basis": source["price_basis"]}
-    reaction = compare_news_reaction(symbol, reports, bar, research, as_of)
+    if sentiments:
+        aliases = news_symbols_for(symbol)
+        sentiments = [record for record in sentiments if aliases.intersection(record["affected_symbols"])]
+    reaction = compare_news_reaction(symbol, reports, bar, research, as_of,
+                                     sentiments=sentiments, closes=frame["Close"].iloc[-120:].to_numpy())
     if reaction is None:
         return market, None
     # Only the observed close pair belongs in the market citation catalog.
