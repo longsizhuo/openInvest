@@ -1,9 +1,13 @@
 """Compare source-reported surprises, a completed close-to-close move and a C4 distribution."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from math import isfinite
 import re
+from statistics import fmean
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -22,6 +26,63 @@ _AMOUNT = re.compile(
 )
 _MAGNITUDE = re.compile(_NUMBER)
 PANIC_RETURN = -0.03  # Descriptive one-session screen, not a calibrated probability.
+STRONG_NEGATIVE = 0.80
+
+
+@dataclass(frozen=True)
+class SentimentProbabilities:
+    positive: float
+    negative: float
+    neutral: float
+
+    def __post_init__(self):
+        values = (self.positive, self.negative, self.neutral)
+        if not all(0 <= value <= 1 for value in values) or abs(sum(values) - 1) > 1e-5:
+            raise ValueError("sentiment probabilities must be finite and sum to one")
+
+    @property
+    def polarity(self) -> float:
+        return self.positive - self.negative
+
+    @property
+    def confidence(self) -> float:
+        return max(self.positive, self.negative, self.neutral)
+
+    @property
+    def directional_score(self) -> float:
+        return 0.0 if self.neutral == self.confidence else self.polarity
+
+
+def compare_sentiment_reaction(
+    sentiment: SentimentProbabilities, closes: Sequence[float], *, guidance_cut: bool = False,
+) -> dict | None:
+    """Reconcile news tone with closes completed by the decision cutoff.
+
+    `closes` ends at the reaction close. A qualified issuer guidance cut
+    overrides the technical reversal screen. Tone is about the text's subject.
+    """
+    recent = closes[-120:]
+    if len(recent) < 120 or any(not isfinite(close) or close <= 0 for close in recent):
+        return None
+    previous, close = recent[-2:]
+    ma20, ma120 = fmean(recent[-20:]), fmean(recent)
+    reaction = close / previous - 1
+    score = sentiment.directional_score
+    classification = "directional_positive" if score > 0 else "neutral_tone"
+    if score < 0:
+        if guidance_cut:
+            classification = "guidance_cut"
+        elif reaction < 0 and close < ma120 and (previous >= ma120 or ma20 < ma120):
+            classification = "bearish_breakdown"
+        elif (sentiment.negative >= STRONG_NEGATIVE and close >= ma120 and ma20 >= ma120
+              and (reaction >= 0 or (reaction <= PANIC_RETURN and close < ma20))):
+            classification = "contrarian_candidate"
+            score = -score
+        else:
+            classification = "unconfirmed_bearish"
+            score = 0.0
+    return {"classification": classification, "score": score, "reaction_return": reaction,
+            "ma20": ma20, "ma120": ma120}
 
 
 class ReportedPair(BaseModel):
@@ -108,7 +169,7 @@ class ReleaseComparison(BaseModel):
         return self
 
 
-def compare_news_reaction(symbol, reports, bar, research, as_of: datetime):
+def compare_news_reaction(symbol, reports, bar, research, as_of: datetime, *, sentiments=(), closes=()):
     """Associate releases with a completed return window, without attributing causality.
 
     The headline is versus pre-release consensus. Guidance compares the same
@@ -146,7 +207,11 @@ def compare_news_reaction(symbol, reports, bar, research, as_of: datetime):
         visible.append({**report, "actual_minus_consensus": float(headline),
                         "guidance_minus_previous": float(guidance) if guidance is not None else None,
                         "issuer_fundamentals": issuer})
-    if not any("actual_minus_consensus" in r for r in visible):
+    sentiment_window = [record for record in sentiments
+                        if before < datetime.fromisoformat(record["published_at"]) <= end
+                        and datetime.fromisoformat(record["available_at"]) <= as_of]
+    quantified = any("actual_minus_consensus" in r for r in visible)
+    if not quantified and not sentiment_window:
         return None
     distribution = None
     if (research and research["status"] == "available" and research["use"] == "advice"
@@ -179,10 +244,19 @@ def compare_news_reaction(symbol, reports, bar, research, as_of: datetime):
         classification = "contrarian_tranche_review"
     else:
         classification = "inconclusive"
+    finbert = []
+    for record in sentiment_window:
+        assessment = compare_sentiment_reaction(
+            SentimentProbabilities(**record["probabilities"]), closes, guidance_cut=bool(cuts),
+        )
+        if assessment is not None:
+            finbert.append({**record, **assessment})
+    if not quantified and not finbert:
+        return None
     return {"classification": classification, "symbol": symbol, "as_of": as_of.isoformat(),
             "fundamental_evidence": ("issuer_guidance_cut" if cuts else "issuer_guidance_maintained_or_raised"
                                      if intact else "issuer_impact_unknown"),
             "macro_in_line_with_consensus": as_expected,
             "reports": visible, "price_reaction": {**bar, "return_fraction": float(change),
                                                    "panic_threshold_fraction": PANIC_RETURN},
-            "research_distribution": distribution}
+            "research_distribution": distribution, **({"finbert": finbert} if finbert else {})}

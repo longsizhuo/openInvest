@@ -91,6 +91,9 @@ def news_reaction_context(reaction: dict | None) -> str:
         "fundamental_deterioration": "发行人下调指引，构成基本面反证；不能仅因价格下跌而认定错杀。",
         "inconclusive": "现有证据不足以认定情绪错杀。",
     }[reaction["classification"]]
+    if reaction.get("finbert"):
+        reading += (" FinBERT 评估报道对象的文本极性。极端利空遇到抗跌或趋势完好的急跌时，"
+                    "可复核反向机会。均线破位及发行人下调指引是独立的风险证据。")
     return ("\n\n=== 二阶预期差 / NEWS REACTION ASSESSMENT ===\n" + reading
             + " 收盘区间包含其他市场变化；已如期的宏观读数本身不能证明发行人基本面改善。"
               "研究分位数以发布时的 regime 为条件，须保留 p10 下行风险。\n"

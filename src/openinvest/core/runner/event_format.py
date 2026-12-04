@@ -101,11 +101,12 @@ def collapse_corroboration(
 
 class EventBrief(str):
     """Text plus server-produced revision identities; never inferred from news prose."""
-    def __new__(cls, text, event_versions=None,source_quality=None, release_reports=()):
+    def __new__(cls, text, event_versions=None,source_quality=None, release_reports=(), finbert_reports=()):
         value = str.__new__(cls,text)
         value.event_versions = dict(event_versions or {})
         value.source_quality=dict(source_quality or {})
         value.release_reports = tuple(release_reports)
+        value.finbert_reports = tuple(finbert_reports)
         return value
 
 
@@ -156,6 +157,7 @@ def _release_reports(event):
 
 def format_event_brief(
     events: List[Dict[str, Any]], *, max_corroboration: Optional[int] = None,
+    finbert_by_event: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> str:
     """事件列表 → Macro prompt 注入用的结构化文本（人类可读 + 时效冲突显式）
 
@@ -187,6 +189,7 @@ def format_event_brief(
     lines: List[str] = []
     versions = {}
     release_reports = []
+    finbert_reports = []
     required=[e for e in events if e.get("_trigger_required")]
     required_ids={e["event_id"] for e in required}
     rendered=[(e,0) for e in required]+collapse_corroboration([e for e in events if e.get("event_id") not in required_ids],int(max_corroboration))
@@ -230,12 +233,16 @@ def format_event_brief(
         for report in reports:
             if report["comparison"] is not None:
                 lines.append("来源报道的实际值与预期对照（归一化提取）: " + json.dumps(report, ensure_ascii=False))
+        sentiment = finbert_by_event.get(e.get("event_id")) if finbert_by_event else None
+        if sentiment:
+            finbert_reports.append(sentiment)
+            lines.append("金融新闻文本情绪（FinBERT，面向报道对象）: " + json.dumps(sentiment, ensure_ascii=False, allow_nan=False))
         if e.get("supersedes"):
             lines.append(f" ↳ supersedes event {e['supersedes']}")
         if e.get("revision_observed_at"):
             lines.append(f"观察/修订获取时间: {e['revision_observed_at']}；上方为来源报告时间，实际发生时点需另行核对")
         lines.append("")
-    return EventBrief("\n".join(lines).strip(), versions, release_reports=release_reports)
+    return EventBrief("\n".join(lines).strip(), versions, release_reports=release_reports, finbert_reports=finbert_reports)
 
 
 

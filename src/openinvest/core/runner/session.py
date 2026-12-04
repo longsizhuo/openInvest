@@ -28,7 +28,7 @@ from openinvest.utils.market_transport import MARKET_TRANSPORT_ERRORS
 
 log = logging.getLogger(__name__)
 
-from openinvest.core.runner.event_brief import _get_event_store, _resolve_event_brief, format_event_brief, resolve_event_brief_multi
+from openinvest.core.runner.event_brief import _get_event_store, _resolve_event_brief, build_event_brief, resolve_event_brief_multi
 from openinvest.core.runner.loaders import (
     _build_default_portfolio_summary, add_bank_entry_brief, add_bank_plan_trigger_evidence, add_gold_reference_history,
     add_jd_gold_market_quote, add_named_gold_close, add_private_bank_cost_review, append_event_stance_line,
@@ -643,12 +643,14 @@ def run_committee_session(
                     raise EvidenceIntegrityError("DATA_UNTRUSTED: requested event no longer qualified or unavailable")
                 fetched.append(event)
                 explicit_ids.add(eid)
-            event_brief = _with_source_quality(format_event_brief(fetched), store=store)
+            event_brief = _with_source_quality(build_event_brief(fetched, as_of=event_as_of), store=store)
             for sym in symbols:
                 try:
                     pending = _pending_trigger_events(sym, store, already_read=explicit_ids, strict=True)
                     if pending:
-                        scoped_event_briefs[sym] = _with_source_quality(format_event_brief(fetched + pending), store=store)
+                        scoped_event_briefs[sym] = _with_source_quality(
+                            build_event_brief(fetched + pending, as_of=event_as_of), store=store,
+                        )
                 except EvidenceIntegrityError as exc:
                     scoped_event_errors[sym] = exc
             if len(symbols) == 1:

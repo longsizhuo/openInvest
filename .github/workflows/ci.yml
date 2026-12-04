@@ -86,7 +86,7 @@ jobs:
           uv run python - <<'PYEOF'
           import ast, glob, sys
 
-          BANNED_IMPORTS = {"yfinance", "requests", "urllib", "sqlite3", "chronos", "torch", "lightgbm", "qlib", "huggingface_hub"}
+          BANNED_IMPORTS = {"yfinance", "requests", "urllib", "sqlite3", "chronos", "torch", "lightgbm", "qlib", "transformers", "huggingface_hub"}
           FILES = sorted(
               glob.glob("src/openinvest/calc/*.py") + [
                   "src/openinvest/jobs/daily_report_builder.py",
@@ -128,6 +128,7 @@ jobs:
         # v2 重构（2026-05）：_render_portfolio_body → _render_portfolio_body_v2 (cash dict + holdings list)
         # Sprint 1+2 (2026-05) 新增：trades_db / state_bus / insights_db / daily_report_builder
         run: |
+          uv run python -c "from openinvest.services.finbert_sentiment import score_news"
           uv run python -c "import openinvest.calc.user_alpha, openinvest.services.action_plan, openinvest.services.user_alpha"
           uv run python -c "from openinvest.services.research_bundle import get_research_bundle, resolve_research_view; from openinvest.services.research_publisher import publish_research_bundle; from openinvest.calc.research_distribution import compute_research_fields; from openinvest.calc.research_plan import preview_constrained_plan"
           uv run python -c "import openinvest.calc.research_allocation, openinvest.calc.research_evaluation, openinvest.calc.signal_statistics, openinvest.calc.technical_signals"

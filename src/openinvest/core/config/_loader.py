@@ -101,6 +101,7 @@ def _read_env_overrides() -> dict[str, Any]:
         "INVEST_EVENT_RAG_WINDOW_DAYS": "event.rag_window_days",
         "INVEST_EVENT_RAG_MIN_SEVERITY": "event.rag_min_severity",
         "INVEST_EVENT_RAG_TOP_K": "event.rag_top_k",
+        "INVEST_EVENT_FINBERT_ENABLED": "event.finbert_enabled",
         "INVEST_EVENT_MAX_PER_SOURCE": "event.max_per_source",
         "INVEST_EVENT_MIN_SEVERITY": "event.min_severity",
         "INVEST_EVENT_MAX_ROUNDS": "event.max_rounds",

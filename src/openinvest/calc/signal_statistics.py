@@ -53,6 +53,44 @@ def nw_tstat(x: Sequence[float], lag: Optional[int] = None) -> float:
     return float(res.tvalues[0])
 
 
+def event_rank_ic_hac(
+    signal: Sequence[float], forward: Sequence[float], day: Sequence[int], *, lag: int,
+) -> tuple[float, float]:
+    """Pooled Spearman IC with a HAC t-stat on same-date rank contributions.
+
+    `day` contains calendar ordinals. Missing event days retain their spacing,
+    and events on the same day share one HAC observation. The t-stat tests
+    zero rank covariance; the pooled IC gives each event equal weight.
+    """
+    from scipy.stats import rankdata
+
+    if len(signal) < 3:
+        return float("nan"), float("nan")
+    ranks = rankdata([signal, forward], axis=1)
+    scale = ranks.std(axis=1)
+    if np.any(scale == 0):
+        return float("nan"), float("nan")
+    x, y = (ranks - ranks.mean(axis=1, keepdims=True)) / scale[:, None]
+    cross = x * y
+    ic = float(cross.mean())
+    dates = np.asarray(day, dtype=int)
+    offsets = dates - dates.min()
+    clusters = np.bincount(offsets, weights=cross - ic)
+    # Center each event before clustering so a busy day affects variance in
+    # proportion to its influence on the pooled mean, rather than its count.
+    contributions = ic + clusters * (len(clusters) / len(cross))
+    t = nw_tstat(contributions, lag=min(lag, len(clusters) - 1)) if len(set(day)) >= 3 else float("nan")
+    return ic, t
+
+
+def trailing_excess(closes: Sequence[float], entry: float, exit: float, horizon: int, *, lookback: int = 252) -> float:
+    """Event return less the same asset's mean of fully completed horizon returns."""
+    known = np.asarray(closes[-(lookback + horizon):], dtype=float)
+    if len(known) < lookback + horizon:
+        raise ValueError("trailing excess requires a mature reference window")
+    return float(exit / entry - np.mean(known[horizon:] / known[:-horizon]))
+
+
 def psr(sr: float, T: int, *, sr_benchmark: float = 0.0,
         skew: float = 0.0, kurt: float = 3.0) -> float:
     """Probabilistic Sharpe Ratio(Bailey-LdP 2012)。sr / sr_benchmark 同周期(非年化);

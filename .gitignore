@@ -55,6 +55,7 @@ experiments/reference/*
 !experiments/reference/oss-models-benchmark/
 experiments/reference/oss-models-benchmark/*
 !experiments/reference/oss-models-benchmark/PRICE_MODELS_REPORT.md
+!experiments/reference/oss-models-benchmark/FINBERT_NEWS_REPORT.md
 .grimp_cache/
 dist/
 docs/outperform_events.jsonl

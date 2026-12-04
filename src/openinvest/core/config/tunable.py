@@ -283,6 +283,7 @@ class EventConfig:
     rag_window_days: int = 7                    # 向量召回新闻事件的最长历史天数
     rag_min_severity: str = "mid"               # 向量召回新闻事件的最低严重度级别
     rag_top_k: int = 8                          # 每个标的召回的新闻事件最大数量
+    finbert_enabled: bool = False               # 本地已缓存的可选 FinBERT 权重
     # 同论点（转载/改写稿）在 brief 里最多出几条，超出的折叠，并在保留条 claim 行末标 "(×N 来源)"；
     # EVENT_STANCE 计数随 brief 同步。0 = 不归并。同论点 = 影响标的集合 / stance / severity / 来源身份
     # （agent vs 爬虫）都相同 + 整句 claim 相似度 >= 0.85 + 数字按顺序一致，详见 core/runner/event_format.py。
