@@ -11,6 +11,20 @@ from decimal import Decimal
 import numpy as np
 import pandas as pd
 
+from openinvest.calc.market_metrics import TRADING_DAYS_2Y
+
+
+# N close-to-close changes span N+1 closing observations.
+TIMEFRAME_SESSIONS = {"1-Week": 5, "1-Month": 21, "6-Months": 126, "1-Year": 252, "2-Years": TRADING_DAYS_2Y}
+
+
+def timeframe_returns(close: pd.Series) -> pd.DataFrame:
+    """Trailing simple returns on the analysis report's session horizons."""
+    return pd.DataFrame({
+        label: close.pct_change(periods=sessions, fill_method=None)
+        for label, sessions in TIMEFRAME_SESSIONS.items()
+    })
+
 
 def display_market_price(value):
     """The exact source display, preserving a positive sub-tick price."""
@@ -116,7 +130,7 @@ def analyze_multi_timeframe(hist: pd.DataFrame, title: str, *, include_source_ti
     本函数只负责：拿 metrics dict + 切窗口算阶段收益 + 拼成给 LLM 看的字符串。
     任何 MA / RSI / 分位 / ATR 改动 → 改 calc/market_metrics.py，不要在这里加。
     """
-    from openinvest.calc.market_metrics import TRADING_DAYS_2Y, compute_metrics
+    from openinvest.calc.market_metrics import compute_metrics
 
     if hist.empty:
         return f"数据缺失: {title}"
@@ -140,9 +154,6 @@ def analyze_multi_timeframe(hist: pd.DataFrame, title: str, *, include_source_ti
     pos = metrics["price_quantile_2y"]
     rvol = metrics.get("rvol")
 
-    # N close-to-close changes span N+1 closing observations.
-    horizons = {"1-Week": 5, "1-Month": 21, "6-Months": 126, "1-Year": 252, "2-Years": TRADING_DAYS_2Y}
-
     rsi_str = f"{rsi_14:.2f}" if rsi_14 is not None else "N/A"
     # CONTAMINATION CHANNEL (ADR-022): 绝对价位/宏观点位逐字进 prompt → 记忆过历史的 LLM 可反推年代;归一化能压低但杀纪律规则(VIX>20=fear 吃绝对值),不可消除。
     report_lines = [
@@ -163,7 +174,7 @@ def analyze_multi_timeframe(hist: pd.DataFrame, title: str, *, include_source_ti
         report_lines.append(f"RVOL(20): {rvol:.2f}x (当日量 / 前 20 日均量)")
 
     report_lines.append("**Timeframe Performance:**")
-    for label, sessions in horizons.items():
+    for label, sessions in TIMEFRAME_SESSIONS.items():
         window = hist.tail(sessions + 1)
         close = window["Close"]
         valid = np.isfinite(close) & (close > 0)

@@ -13,17 +13,18 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 import pandas as pd
 from pydantic import Field, TypeAdapter
 
-from openinvest.calc import market_metrics, portfolio_risk, regime, regime_probability, research_distribution, risk_budget
+from openinvest.calc import (
+    market_metrics, portfolio_risk, regime, regime_probability, research_allocation, research_distribution,
+    research_evaluation, risk_budget, signal_statistics, technical_signals, timeframe_analysis,
+)
 from openinvest.core import decision_evidence
 from openinvest.core.config import RegimeConfig
 from openinvest.core.evidence_eligibility import digest
 from openinvest.core.memory_store import _atomic_write_text, _file_lock
+from openinvest.services import research_bundle
 from openinvest.services.research_bundle import (
-    Id, ResearchEnvelope, ResearchPayload, Symbol, _Record, _unique_keys, canonical_payload_bytes, utc_instant,
+    FEATURE_VERSION, Id, ResearchEnvelope, ResearchPayload, Symbol, _Record, _unique_keys, canonical_payload_bytes, utc_instant,
 )
-
-
-FEATURE_VERSION = 'regime-risk-v1'
 
 
 class _Close(_Record):
@@ -46,22 +47,51 @@ class _Archive(_Record):
 
 def research_protocol(*, periods_per_year: int) -> dict:
     """The public methodology bound to the release and independently eligible for review."""
-    modules = (research_distribution, regime_probability, regime, market_metrics, portfolio_risk, risk_budget)
+    distribution, evaluation, allocation = research_distribution, research_evaluation, research_allocation
+    modules = (distribution, evaluation, allocation, regime_probability, regime, market_metrics, timeframe_analysis,
+               technical_signals, signal_statistics, portfolio_risk, risk_budget, research_bundle)
     return {
         'feature_version': FEATURE_VERSION,
-        'calendar_horizons': list(research_distribution.HORIZONS),
-        'return_quantiles': [0.1, 0.5, 0.9],
+        'calendar_horizons': list(evaluation.HORIZONS),
+        'return_quantiles': list(evaluation.QUANTILES),
         'condition': 'latest_close_regime',
+        'regime_calibration': {**distribution.CALIBRATION, 'effective_n': 'n_div_calendar_window_heuristic'},
+        'technical_signals': distribution.SIGNAL_PARAMETERS,
+        'technical_timeframes': list(distribution.TECHNICAL_TIMEFRAMES),
+        'external_forecast': {'quantiles': 'sklearn.QuantileRegressor(highs)', 'alpha': distribution.QUANTILE_ALPHA,
+                              'probability': 'sklearn.LogisticRegression(lbfgs)',
+                              'direction_min_per_class': distribution.DIRECTION_MIN_PER_CLASS,
+                              'feature_scaling': 'training_only_standard_scaler'},
+        'forecast_fusion': 'equal_weight_calibrated_regime_and_technical_quantiles_and_probabilities',
         'covariance_intervals': 'common_exact_24h',
+        'covariance_fusion': 'equal_weight_diagonal_shrinkage_and_sklearn_LedoitWolf',
         'risk_budget': 'equal_euler_variance_shares',
+        'walk_forward': {
+            'warmup_days': distribution.OOS_WARMUP_DAYS, 'refit_days': distribution.REFIT_DAYS,
+            'training_bars': distribution.TRAINING_BARS, 'min_training_labels': distribution.TRAINING_LABELS,
+            'training_intervals': allocation.TRAINING_INTERVALS, 'min_training_intervals': allocation.MIN_TRAINING_INTERVALS,
+            'training_vintage': 'latest_at_each_origin',
+            'outcome_vintage': 'latest_when_all_required_outcome_legs_first_available',
+            'sample': 'paired_nonoverlapping', 'entry': 'strictly_after_origin',
+            'forecast_benchmark': 'matched_mean_exposure_and_as_of_unconditional_brier',
+            'allocation_benchmark': 'equal_weight_exact_24h_return',
+            'cost_per_side': evaluation.COST_PER_SIDE,
+        },
+        'statistical_gates': {
+            'min_oos': evaluation.MIN_OOS, 'min_oos_completeness': evaluation.MIN_OOS_COMPLETENESS,
+            'min_conditional_effective_n': evaluation.MIN_CONDITIONAL_EFFECTIVE_N,
+            'coverage_range': list(evaluation.COVERAGE_RANGE), 'min_brier_skill': evaluation.MIN_BRIER_SKILL,
+            'dsr_gt': evaluation.MIN_DSR, 'nw_hac_t_gt': evaluation.MIN_HAC_T, 'rank_ic_gt': 0,
+        },
         'parameters': {'regime_thresholds': asdict(RegimeConfig()), 'periods_per_year': periods_per_year, 'shrinkage': 0.1},
-        'implementations': {m.__name__: sha256(Path(m.__file__).read_bytes()).hexdigest() for m in modules},
-        'packages': {p: package_version(p) for p in ('numpy', 'pandas')},
+        'implementations': {**{m.__name__: sha256(Path(m.__file__).read_bytes()).hexdigest() for m in modules},
+                            __name__: sha256(Path(__file__).read_bytes()).hexdigest()},
+        'packages': {p: package_version(p) for p in ('numpy', 'pandas', 'scipy', 'scikit-learn', 'statsmodels')},
     }
 
 
 def build_research_snapshot(archive: Path, *, as_of: str) -> dict:
-    """Return the exact JSON preimage of the signed public_closes parent digest."""
+    """Return the signed parent preimage, including all vintages visible at as_of."""
     source = _Archive.model_validate(json.loads(archive.read_bytes(), object_pairs_hook=_unique_keys))
     at = utc_instant(as_of)
     universe_at = utc_instant(source.universe_available_at)
@@ -84,13 +114,13 @@ def build_research_snapshot(archive: Path, *, as_of: str) -> dict:
             raise ValueError(f'{row.symbol} outside declared public universe')
         eligible.append((row.symbol, closed, available, row.close))
 
-    latest = {}
-    for symbol, closed, available, price in sorted(eligible):
-        key = (symbol, closed)
-        if key in latest and latest[key][0] == available:
+    vintages = set()
+    for symbol, closed, available, _ in eligible:
+        key = (symbol, closed, available)
+        if key in vintages:
             raise ValueError(f'duplicate observation vintage for {symbol} at {closed.isoformat()}')
-        latest[key] = (available, price)
-    missing = members.difference(symbol for symbol, _ in latest)
+        vintages.add(key)
+    missing = members.difference(symbol for symbol, _, _ in vintages)
     if missing:
         raise ValueError(f'no closes available at as_of for {sorted(missing)}')
     return {
@@ -98,7 +128,7 @@ def build_research_snapshot(archive: Path, *, as_of: str) -> dict:
         'as_of': at.isoformat(), 'universe_available_at': universe_at.isoformat(), 'symbols': sorted(members),
         'observations': [
             {'symbol': symbol, 'closed_at': closed.isoformat(), 'available_at': available.isoformat(), 'close': price}
-            for (symbol, closed), (available, price) in latest.items()
+            for symbol, closed, available, price in sorted(eligible)
         ],
     }
 
@@ -113,13 +143,15 @@ def publish_research_bundle(
     version = TypeAdapter(Id).validate_python(version)
     snapshot = build_research_snapshot(archive, as_of=as_of)
     bars = pd.DataFrame(snapshot['observations'])
-    bars.index = pd.to_datetime(bars['closed_at'], format='ISO8601', utc=True)
-    closes = {symbol: group['close'] for symbol, group in bars.groupby('symbol')}
-    # All snapshot timestamps have already been normalized to UTC.
-    data_available = max(snapshot['universe_available_at'], bars['available_at'].max())
+    for column in ('closed_at', 'available_at'):
+        bars[column] = pd.to_datetime(bars[column], format='ISO8601', utc=True)
+    universe_available_at = utc_instant(snapshot['universe_available_at'])
+    data_available = max(universe_available_at, bars['available_at'].max())
     source_hash = digest(snapshot)
     protocol = research_protocol(periods_per_year=snapshot['periods_per_year'])
-    fields = research_distribution.compute_research_fields(closes, **protocol['parameters'])
+    research = research_distribution.compute_research_fields(
+        bars, as_of=at, universe_available_at=universe_available_at, **protocol['parameters'],
+    )
     key = load_pem_private_key(signing_key.read_bytes(), password=None)
     if not isinstance(key, Ed25519PrivateKey):
         raise ValueError('an Ed25519 signing key is required')
@@ -132,14 +164,14 @@ def publish_research_bundle(
         # content below checks both that instant and all inputs against the old signature.
         first = existing.payload['first_available_at'] if existing else decision_evidence.utc_now().isoformat()
         payload = ResearchPayload(
-            schema_version=2, universe_id=universe_id, version=version, author=author,
+            schema_version=3, universe_id=universe_id, version=version, author=author,
             universe_version=snapshot['universe_version'], currency=snapshot['currency'], price_basis=snapshot['price_basis'],
-            feature_version=FEATURE_VERSION, training_cutoff=bars.index.max().isoformat(),
-            data_available_at=data_available, input_as_of=snapshot['as_of'],
+            feature_version=FEATURE_VERSION, training_cutoff=bars['closed_at'].max().isoformat(),
+            data_available_at=data_available.isoformat(), input_as_of=snapshot['as_of'],
             first_available_at=first, effective_at=first, expires_at=utc_instant(expires_at).isoformat(),
             rollback_version=None, protocol_sha256=digest(protocol),
-            parent_hashes={f'public_closes:{source_hash}': source_hash}, fields=fields,
-        ).model_dump()
+            parent_hashes={f'public_closes:{source_hash}': source_hash}, **research,
+        ).model_dump(exclude_unset=True)
         canonical = canonical_payload_bytes(payload)
         envelope = canonical_payload_bytes({'payload': payload, 'signature': key.sign(canonical).hex()})
         if existing is None:

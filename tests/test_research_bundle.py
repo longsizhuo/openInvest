@@ -4,7 +4,7 @@ import json
 import pytest
 
 from openinvest.core.evidence_eligibility import Eligibility
-from openinvest.services.research_bundle import get_research_bundle, resolve_research_view
+from openinvest.services.research_bundle import FEATURE_VERSION, get_research_bundle, resolve_research_view
 
 AS_OF = '2026-01-01T00:00:00Z'
 
@@ -145,6 +145,19 @@ def test_review_of_frozen_data_can_precede_public_release(tmp_path, research_pub
     assert resolve_research_view(ref, AS_OF, 'advice', root=tmp_path)['assets']['AAA']['target_weight'] == 0.6
 
 
+def test_legacy_c4_publisher_predictions_are_evaluation_only(tmp_path, research_publication):
+    ref = research_publication(tmp_path, feature_version='regime-risk-v1', schema_version=2,
+                               input_as_of='2025-01-02T12:00:00Z')
+    path, trust = authority(tmp_path)
+    trust['feature_version'] = 'regime-risk-v1'
+    path.write_text(json.dumps(trust))
+    assert resolve_research_view(ref, AS_OF, 'advice', root=tmp_path)['assets'] == {
+        'AAA': {'annualized_volatility': 0.3},
+        'BBB': {'annualized_volatility': 0.2},
+    }
+    assert resolve_research_view(ref, AS_OF, 'evaluate', root=tmp_path)['shadow']['AAA']['target_weight'] == 0.6
+
+
 @pytest.mark.parametrize('revocation', ['bundle', 'parent', 'protocol', 'ledger_parent'])
 def test_revocations_apply_even_to_rollbacks(tmp_path, research_publication, revocation):
     v1 = research_publication(tmp_path)
@@ -163,6 +176,8 @@ def test_revocations_apply_even_to_rollbacks(tmp_path, research_publication, rev
 
 
 @pytest.mark.parametrize('change', [
+    {'schema_version': 2, 'feature_version': FEATURE_VERSION, 'input_as_of': '2025-01-02T12:00:00Z'},
+    {'schema_version': 3, 'feature_version': FEATURE_VERSION, 'input_as_of': '2025-01-02T12:00:00Z'},
     {'schema_version': 2}, {'schema_version': 2, 'input_as_of': '2025-01-01T12:00:00Z'},
     {'input_as_of': '2025-01-02T12:00:00Z'}, {'schema_version': True}, {'schema_version': 1.0}, {'effective_at': '2020-01-01T00:00:00Z'},
     {'training_cutoff': '2025-01-05T00:00:00Z'},
