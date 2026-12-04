@@ -438,6 +438,42 @@ def compute_regime_return_frame(
 
 
 
+def summarize_path_shape(rows, window: str) -> Optional[Dict[str, Any]]:
+    """Summarize mature conditional paths using the origin ATR as the excursion threshold."""
+    cols = [f"fwd_{window}", f"min_{window}", f"tmin_{window}", f"max_{window}", f"tmax_{window}",
+            f"persist_{window}", f"wdays_{window}", "atr_pct"]
+    if all(c in rows.columns for c in cols):
+        s = rows.dropna(subset=cols)
+        if not s.empty:
+            end = s[f"fwd_{window}"] * 100
+            dip = s[f"min_{window}"] * 100
+            pop = s[f"max_{window}"] * 100
+            dipped = dip <= -s["atr_pct"]   # 回踩 ≥1×当日ATR = 给过显著低吸点
+            popped = pop >= s["atr_pct"]    # 冲高 ≥1×当日ATR = 给过显著高卖点
+            up = end > 0
+            n = len(s)
+            return {
+                "probability_event":"historical_joint_path_shape",
+                "window": window,
+                "n": n,
+                "effective_n": max(1, n // int(window.rstrip("d"))),
+                # 四类完备：up 支按 dipped 拆，¬up 支按 popped 拆
+                "pct_dip_then_up": round(float((dipped & up).mean()), 4),
+                "pct_up_no_dip": round(float((~dipped & up).mean()), 4),
+                "pct_pop_then_down": round(float((popped & ~up).mean()), 4),
+                "pct_down_no_pop": round(float((~popped & ~up).mean()), 4),
+                "dip_median_pct": round(float(dip.median()), 2),
+                "dip_p25_pct": round(float(dip.quantile(0.25)), 2),
+                "days_to_trough_median": int(s[f"tmin_{window}"].median()),
+                "pop_median_pct": round(float(pop.median()), 2),
+                "pop_p75_pct": round(float(pop.quantile(0.75)), 2),
+                "days_to_peak_median": int(s[f"tmax_{window}"].median()),
+                "regime_persist_median_days": int(s[f"persist_{window}"].median()),
+                "window_median_days": int(s[f"wdays_{window}"].median()),
+            }
+    return None
+
+
 __all__ = [
     "DEFAULT_THRESHOLD_PCT",
     "MIN_CONFIDENT_N",
@@ -455,4 +491,5 @@ __all__ = [
     "_CRYPTO_QUOTE_CCY",
     "forward_return",
     "compute_regime_return_frame",
+    "summarize_path_shape",
 ]

@@ -31,6 +31,9 @@ dependencies = [
     "beautifulsoup4>=4.14.3,<5",
     "lxml>=6.0.2,<7",
     "pandas>=2.3.3,<3",
+    "scipy>=1.15,<2",  # research statistics and HiGHS quantile fitting
+    "scikit-learn>=1.6,<2",  # public research quantiles, probabilities and Ledoit-Wolf covariance
+    "statsmodels>=0.14.5,<1",  # Newey-West HAC for research eligibility
     "python-frontmatter>=1.1.0,<2",
     "apscheduler>=3.11.2,<4",
     "fastapi>=0.115,<1",
@@ -123,6 +126,7 @@ ignore_imports = [
 [[tool.importlinter.contracts]]
 name = "计算层纯度：calc + 域绑定纯模块禁 import 内部 IO 模块（ADR-026；外部包 yfinance/requests + 时钟禁令走 CI AST 守卫）"
 type = "forbidden"
+# Research uses array-only SciPy, scikit-learn and statsmodels APIs under the same T0 rules.
 source_modules = [
     "openinvest.calc",
     "openinvest.jobs.daily_report_builder",

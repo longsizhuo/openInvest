@@ -22,6 +22,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 import requests
 
 from openinvest.calc.regime import RegimeType
+from openinvest.calc.research_evaluation import (
+    FORECAST_MODELS, RISK_MODELS, SIGNAL_FAMILIES, fields_from_audit,
+)
 from openinvest.core import decision_evidence
 from openinvest.core.evidence_eligibility import Eligibility
 from openinvest.core.memory_store import _atomic_write_text, _file_lock
@@ -31,6 +34,10 @@ Id = Annotated[str, Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')]
 Symbol = Annotated[str, Field(pattern=r'^[A-Z0-9^][A-Z0-9.:^=_/-]{0,63}$')]
 Hash = Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]
 Metric = Literal['annualized_volatility', 'factor_score', 'target_weight', 'return_distribution']
+FEATURE_VERSION = 'regime-risk-v2'
+Horizon = Literal['5d', '20d', '60d']
+FieldStage = Literal['shadow_only', 'advice_candidate']
+Probability = Annotated[float, Field(ge=0, le=1)]
 
 # Units and numerical domains belong to the consumer's schema, not the publisher.
 METRICS = {
@@ -57,6 +64,7 @@ class _Field(_Record):
     kind: Literal['descriptive_risk', 'predictive']
     unit: str
     values: Annotated[dict[Symbol, float], Field(min_length=1)]
+    eligibility: dict[Symbol, FieldStage] | None = None
 
 
 class _Quantiles(_Record):
@@ -74,7 +82,7 @@ class _Quantiles(_Record):
 
 class _Distribution(_Record):
     regime: RegimeType
-    windows: Annotated[dict[Literal['5d', '20d', '60d'], _Quantiles], Field(min_length=3)]
+    windows: Annotated[dict[Horizon, _Quantiles], Field(min_length=3)]
 
     @model_validator(mode='after')
     def known_condition(self):
@@ -87,10 +95,113 @@ class _DistributionField(_Record):
     kind: Literal['predictive']
     unit: Literal['simple_return_fraction']
     values: Annotated[dict[Symbol, _Distribution], Field(min_length=1)]
+    eligibility: dict[Symbol, FieldStage] | None = None
+
+
+class _Forecast(_Quantiles):
+    effective_n: Annotated[int, Field(gt=0)]
+    p_below: Probability
+
+
+class _Sample(_Record):
+    eligible_n: Annotated[int, Field(ge=0)]
+    n: Annotated[int, Field(ge=0)]
+    first_origin: str | None
+    last_origin: str | None
+    last_outcome_available_at: str | None
+
+    def check_cutoff(self, cutoff: pd.Timestamp):
+        times = (self.first_origin, self.last_origin, self.last_outcome_available_at)
+        if self.n > self.eligible_n or (self.n == 0 and any(time is not None for time in times)):
+            raise ValueError('invalid OOS sample')
+        if self.n and (None in times or not (
+            utc_instant(times[0]) <= utc_instant(times[1]) < utc_instant(times[2]) <= cutoff
+        )):
+            raise ValueError('invalid OOS chronology')
+
+
+class _Trial(_Record):
+    sharpe: float | None
+    skew: float | None
+    kurtosis: float | None
+    dsr: Probability | None
+    rank_ic: Annotated[float, Field(ge=-1, le=1)] | None
+    nw_hac_t: float | None
+
+
+class _Statistics(_Record):
+    n_trials: int
+    sharpe_std_trials: Annotated[float, Field(ge=0)] | None
+    nw_lags: Annotated[int, Field(ge=0)]
+    trials: dict[str, _Trial]
+
+    def check_models(self, names):
+        if self.n_trials != len(names) or self.trials.keys() != set(names):
+            raise ValueError('incomplete OOS trial family')
+
+
+class _Calibration(_Record):
+    coverage: Probability
+    brier: Probability
+    pinball_loss: Annotated[float, Field(ge=0)]
+
+
+class _ForecastModel(_Record):
+    forecast: _Forecast | None
+    calibration: _Calibration | None
+
+
+class _ForecastWindow(_Record):
+    models: dict[str, _ForecastModel]
+    sample: _Sample
+    statistics: _Statistics
+    regime_path: dict[str, str | float | int] | None
+
+    def check_models(self):
+        self.statistics.check_models((*FORECAST_MODELS, *SIGNAL_FAMILIES))
+        if (self.models.keys() != set(FORECAST_MODELS)
+                or any((item.calibration is not None) != bool(self.sample.n) for item in self.models.values())
+                or (self.models['blend'].forecast is not None
+                    and any(self.models[name].forecast is None for name in ('calibrated_regime', 'technical_quantile')))):
+            raise ValueError('incomplete OOS forecast comparison')
+
+
+class _Technical(_Record):
+    metrics: dict[str, float | int | None]
+    timeframe_returns: dict[str, float | None]
+    positions: dict[str, Probability | None]
+
+
+class _AssetResearch(_Record):
+    regime: RegimeType
+    technical: _Technical
+    windows: Annotated[dict[Horizon, _ForecastWindow], Field(min_length=3)]
+
+
+class _RiskModel(_Record):
+    covariance: list[list[float]]
+    weights: dict[Symbol, Probability]
+    annualized_volatility: dict[Symbol, Annotated[float, Field(ge=0)]]
+    oos_variance_mse: Annotated[float, Field(ge=0)] | None
+
+
+class _AllocationResearch(_Record):
+    symbols: list[Symbol]
+    training_intervals: Annotated[int, Field(ge=2)]
+    ledoit_wolf_shrinkage: Probability
+    models: dict[str, _RiskModel]
+    sample: _Sample
+    statistics: _Statistics
+
+
+class _ResearchAudit(_Record):
+    use: Literal['evaluate']
+    assets: dict[Symbol, _AssetResearch]
+    allocation: _AllocationResearch
 
 
 class ResearchPayload(_Selector):
-    schema_version: Annotated[int, Field(ge=1, le=2)]
+    schema_version: Annotated[int, Field(ge=1, le=3)]
     author: Id
     feature_version: Id
     universe_version: Id
@@ -106,14 +217,15 @@ class ResearchPayload(_Selector):
     protocol_sha256: Hash
     parent_hashes: Annotated[dict[Annotated[str, Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$')], Hash], Field(min_length=1)]
     fields: Annotated[dict[Metric, _Field | _DistributionField], Field(min_length=1)]
+    research_audit: _ResearchAudit | None = None
 
     @model_validator(mode='after')
     def check_semantics(self):
         times = [utc_instant(value) for value in (self.training_cutoff, self.data_available_at,
                  self.first_available_at, self.effective_at, self.expires_at)]
-        if self.schema_version == 2:
+        if self.schema_version >= 2:
             if self.input_as_of is None:
-                raise ValueError('research schema v2 requires input_as_of')
+                raise ValueError('research schema v2 and later require input_as_of')
             times.insert(2, utc_instant(self.input_as_of))
         elif 'input_as_of' in self.model_fields_set or 'return_distribution' in self.fields:
             raise ValueError('input_as_of and return distributions require research schema v2')
@@ -131,7 +243,33 @@ class ResearchPayload(_Selector):
                 raise ValueError(f'invalid kind, unit or value for {metric}')
             if metric == 'target_weight' and math.fsum(field.values.values()) > 1 + 1e-12:
                 raise ValueError('total target_weight exceeds one')
+        if self.schema_version == 3:
+            if self.feature_version != FEATURE_VERSION or self.research_audit is None:
+                raise ValueError('research schema v3 requires the unified feature version and an OOS audit')
+            self._check_oos_audit()
+        elif (self.feature_version == FEATURE_VERSION or self.research_audit is not None
+              or any(field.eligibility is not None for field in self.fields.values())):
+            raise ValueError('OOS audit and field eligibility require research schema v3')
         return self
+
+    def _check_oos_audit(self):
+        audit = self.research_audit
+        cutoff = utc_instant(self.input_as_of)
+        allocation = audit.allocation
+        if allocation.symbols != sorted(audit.assets) or allocation.models.keys() != set(RISK_MODELS):
+            raise ValueError('incomplete unified research comparison')
+        allocation.sample.check_cutoff(cutoff)
+        allocation.statistics.check_models(RISK_MODELS)
+
+        if any(model.weights.keys() != audit.assets.keys() or model.annualized_volatility.keys() != audit.assets.keys()
+               for model in allocation.models.values()):
+            raise ValueError('allocation audit does not cover the declared universe')
+        for asset in audit.assets.values():
+            for window in asset.windows.values():
+                window.sample.check_cutoff(cutoff)
+                window.check_models()
+        if self.model_dump(include={'fields'}, exclude_unset=True)['fields'] != fields_from_audit(audit.model_dump()):
+            raise ValueError('research fields do not match their OOS audit')
 
 
 class ResearchEnvelope(_Record):
@@ -254,7 +392,9 @@ def resolve_research_view(bundle_ref: dict, as_of: datetime | str, use: str, *, 
     payload, content_hash = _verified(path.read_bytes(), ref, authority)
     if ref.sha256 != content_hash:
         raise ValueError('research bundle reference digest mismatch')
-    view = {**payload.model_dump(exclude_unset=True, exclude={'fields', 'author', 'schema_version', 'universe_id', 'version'}),
+    view = {**payload.model_dump(exclude_unset=True, exclude={
+                'fields', 'author', 'schema_version', 'universe_id', 'version', 'research_audit',
+            }),
             'bundle_ref': ref.model_dump(), 'as_of': at.isoformat(), 'use': use, 'status': 'available',
             'assets': {}, 'fields': {}, 'shadow': {}}
     evidence = Eligibility(authority_root)
@@ -285,14 +425,24 @@ def resolve_research_view(bundle_ref: dict, as_of: datetime | str, use: str, *, 
     if reason:
         return {**view, 'status': 'unavailable', 'reason': reason}
 
+    if use != 'advice' and payload.research_audit is not None:
+        view['research_audit'] = payload.research_audit.model_dump()
     grants = authority.approvals.get(content_hash, {})
     for metric, field in payload.fields.items():
         grant = grants.get(metric)
         approved = grant is not None and grant.covers(field, payload, at)
-        if use == 'advice' and not approved:
-            continue
-        values = view['assets'] if approved and use != 'audit' else view['shadow']
-        view['fields'][metric] = {'kind': field.kind, 'unit': field.unit}
+        metadata = {'kind': field.kind, 'unit': field.unit}
+        if use != 'advice' and field.eligibility is not None:
+            metadata['eligibility'] = field.eligibility
         for symbol, value in field.model_dump()['values'].items():
-            values.setdefault(symbol, {})[metric] = value
+            qualified = approved
+            if field.eligibility is not None:
+                qualified = approved and field.eligibility[symbol] == 'advice_candidate'
+            elif payload.feature_version == 'regime-risk-v1' and field.kind == 'predictive':
+                qualified = False
+            if use == 'advice' and not qualified:
+                continue
+            bucket = 'assets' if qualified and use != 'audit' else 'shadow'
+            view['fields'][metric] = metadata
+            view[bucket].setdefault(symbol, {})[metric] = value
     return view

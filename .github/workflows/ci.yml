@@ -66,11 +66,8 @@ jobs:
       - name: Run pytest without host data or network
         run: python3 scripts/run_isolated_tests.py --python .venv/bin/python -- tests/ -v --tb=short
 
-      - name: M-stat research tests (统计层闸,带 scipy/statsmodels 数值栈)
-        # 评测闸子的可信度全吊在 experiments/signal-eval/mstat.py。它依赖 scipy/statsmodels
-        # (研究依赖,不进 production pyproject,走 uv run --with,同 DSPy 约定)。这一 lane 确保
-        # 那些 fixture 在自动 CI 真跑——不只靠本地手敲 --with 才抓回归(base pytest 会 importorskip 跳过)。
-        run: uv run --with scipy --with statsmodels python -m pytest experiments/signal-eval/ -q
+      - name: M-stat research tests (统计层闸，覆盖与发布器共用的数值核)
+        run: python3 scripts/run_isolated_tests.py --python .venv/bin/python -- experiments/signal-eval/ -q
 
       - name: Import rules (防 entry 直调 core primitives 漂移)
         # 强制分层契约：jobs / connectors / scripts 不能直接 import core.committee
@@ -82,7 +79,8 @@ jobs:
         # import-linter 只能封内部模块（外部包不进 grimp 图）——yfinance/requests/
         # urllib/sqlite3 import 与 .now() 时钟调用由本步兜底。走 AST 而非 grep：
         # docstring/注释里提到这些词不误伤，且连 pd.Timestamp.now() 也抓。
-        # 名单与 pyproject [tool.importlinter] 纯度契约保持一致。
+        # 名单与 pyproject [tool.importlinter] 纯度契约保持一致。SciPy/sklearn/statsmodels
+        # 只用于有限数组的计算 API（无数据集下载、模型文件或进程池），仍经过同一守卫。
         run: |
           uv run python - <<'PYEOF'
           import ast, glob, sys
@@ -131,6 +129,7 @@ jobs:
         run: |
           uv run python -c "import openinvest.calc.user_alpha, openinvest.services.action_plan, openinvest.services.user_alpha"
           uv run python -c "from openinvest.services.research_bundle import get_research_bundle, resolve_research_view; from openinvest.services.research_publisher import publish_research_bundle; from openinvest.calc.research_distribution import compute_research_fields; from openinvest.calc.research_plan import preview_constrained_plan"
+          uv run python -c "import openinvest.calc.research_allocation, openinvest.calc.research_evaluation, openinvest.calc.signal_statistics, openinvest.calc.technical_signals"
           uv run python -c "import openinvest.core.decision_evidence, openinvest.core.evidence_eligibility, openinvest.core.evaluation_protocol, openinvest.core.learning_control, openinvest.core.rule_audit; import openinvest.services.review_plans, openinvest.services.decision_quality, openinvest.services.restore_guard, openinvest.services.integrity_status, openinvest.services.event_replication, openinvest.services.news_identity, openinvest.services.operational_recovery; import openinvest.jobs.learning_review"
           uv run python -c "from openinvest.core.committee import parse_cio_memo, AGENT_UNAVAILABLE_MARKER"
           uv run python -c "import openinvest.services.bank_cost_opportunity, openinvest.services.jd_gold_quote, openinvest.services.native_bank_calendar"

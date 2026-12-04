@@ -101,7 +101,7 @@ The archive is a JSON object. This excerpt shows one observation. Supply histori
 }
 ```
 
-`closed_at` is the session close instant. `available_at` is when this exact price vintage first became available, including any adjustment or correction. The publisher uses the latest eligible revision at the training cutoff. The universe membership must also have been known by then.
+`closed_at` is the session close instant. `available_at` is when this exact price vintage first became available, including any adjustment or correction. The signed source digest binds every vintage visible at the release cutoff. The final fit uses the latest visible revision for each close. Each historical fit replays the revisions and mature labels available at that origin, beginning after declared universe membership became available.
 
 ```bash
 openinvest research_bundle publish archive.json --as-of "$TRAINING_CUTOFF" \
@@ -112,11 +112,15 @@ openinvest research_bundle resolve ref.json --use audit --as-of "$DECISION_AT" >
 openinvest research_bundle preview ref.json account.json policy.json --as-of "$DECISION_AT"
 ```
 
-Use timezone-aware ISO instants. The v2 payload records the requested cutoff as `input_as_of`, the latest selected close as `training_cutoff` and the latest selected input's availability as `data_available_at`. `EXPIRY` must be later than publication. `DECISION_AT` must be at or after first publication to fetch the release, including when the training cutoff is historical. The signing key is a local, unencrypted Ed25519 PKCS#8 PEM file.
+Use timezone-aware ISO instants. The v3 payload records the requested cutoff as `input_as_of`, the latest selected close as `training_cutoff` and the latest selected input's availability as `data_available_at`. `EXPIRY` must be later than publication. `DECISION_AT` must be at or after first publication to fetch the release, including when the training cutoff is historical. The signing key is a local, unencrypted Ed25519 PKCS#8 PEM file.
 
-Configure the client's `$INVEST_HOME/integrity/research_authority.json` before `get`. Set `origin` to the mirror's absolute path, `public_key` to the raw public key in hex, `universes` to a map such as `{"public-us":"us-v1"}`, and `feature_version` to `regime-risk-v1`. The required `revoked_sha256` array and `approvals` object can start empty for fetch and audit.
+Configure the client's `$INVEST_HOME/integrity/research_authority.json` before `get`. Set `origin` to the mirror's absolute path, `public_key` to the raw public key in hex, `universes` to a map such as `{"public-us":"us-v1"}`, and `feature_version` to `regime-risk-v2`. The required `revoked_sha256` array and `approvals` object can start empty for fetch and audit.
 
-For each asset, the distribution reports the 10th, 50th and 90th percentiles of historical terminal returns from the same starting regime. Historical regimes are reconstructed using revisions available at the requested training `--as-of`. A decision-by-decision historical backtest would need the price vintage available at each past decision. Horizons use the first close on or after 5, 20 and 60 calendar days. Returns are fractions. The count `n` includes overlapping windows. For annualized volatility and equal-risk reference weights, the covariance estimate uses aligned 24-hour return intervals shared by all symbols, annualized using the archive's `periods_per_year` (for example, 252 for exchange sessions or 365 for a daily crypto universe), with 10% shrinkage towards the sample diagonal. Symbols with different closing times can lack the common observations required to publish.
+The signed `research_audit` includes unconditional, raw Regime, calibrated Regime, technical and blended forecasts for 5, 20 and 60 calendar days. The Regime model uses effective-sample shrinkage and wider quantile bands, and reports historical in-window dips, peaks and path shapes. The technical model uses trailing returns, ATR and four exposure rules (trend, mean reversion, volatility target and breakout) to fit scikit-learn quantile and downside probability models. The released distribution averages the calibrated Regime and technical forecasts. Returns are fractions and each forecast's training `n` includes overlapping label windows.
+
+The risk audit compares diagonal shrinkage, Ledoit–Wolf shrinkage and their equal-weight covariance blend. All three use aligned 24-hour close-to-close returns shared by the universe and the archive's `periods_per_year`. Published weights target equal Euler risk under the blended covariance. Assets with different closing times can lack the common observations required to publish.
+
+The OOS audit reports the paired nonoverlapping sample, Brier and pinball loss, interval coverage, Newey–West HAC rank-IC tests and cost-adjusted Deflated Sharpe across the declared trials. Risk weights carry their own prediction errors and OOS statistics against an equal-weight portfolio. Trade-return simulations enter at a later close and include round-trip costs. Each forecast uses the actual first close at or after its calendar horizon, with realized price vintages fixed when all required legs first become available.
 
 Reviewers can reproduce both signed input hashes from the archive, the original training instant, and the publisher's code and dependency versions. The `snapshot` below contains the exact observations selected for review.
 
@@ -135,7 +139,9 @@ assert audit["protocol_sha256"] == digest(research_protocol(periods_per_year=sna
 PY
 ```
 
-Advice uses qualified parent evidence and independent field approvals bound to the payload hash. Both `prepare_committee` and `run_committee` accept `--research-bundle-ref ref.json` on the instance with the verified cache. The preview sizes reviewed weights against available cash, the cash floor, loss budget, fees, tradable units and lot sizes. It returns a plan without placing orders.
+Advice requires qualified parent evidence and independent field approvals bound to the payload hash. The resolver verifies the statistical stage from the signed audit. Both predictive fields require at least 30 paired OOS observations, 80% sample completeness, positive rank IC with a Newey–West t-statistic above 2, and DSR above 0.95. Return distributions additionally require effective conditional training `n` of 10, 75–85% interval coverage and at least 2% Brier skill against the as-of unconditional baseline in all three horizons. Fields graded `shadow_only` are visible in `evaluate` and `audit`. Predictions from the older `regime-risk-v1` publisher have evaluation use.
+
+Both `prepare_committee` and `run_committee` accept `--research-bundle-ref ref.json` on the instance with the verified cache. The preview sizes qualified weights against available cash, the cash floor, loss budget, fees, tradable units and lot sizes. It returns a plan without placing orders.
 
 ### Importing holdings from broker-app **screenshots** (you do the OCR; zero backend dependency)
 
