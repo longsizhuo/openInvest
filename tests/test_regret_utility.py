@@ -18,7 +18,7 @@ def quote(day, bid, ask=None, clock="close"):
 
 def score(short_bids, long_bid, **kwargs):
     terms = dict(opening_quantity=D(1), tranche_quantity=D(1), buy_fee_per_unit=ZERO,
-                 sell_fee_per_unit=ZERO, short_exit_fees=[ZERO] * 5, terminal_fee_per_unit=ZERO)
+                 sell_fee_per_unit=ZERO, short_exit_fees=[ZERO] * len(short_bids), terminal_fee_per_unit=ZERO)
     marks = [quote(i, bid) for i, bid in enumerate(short_bids, 1)]
     return score_regret(quote(0, 100), marks, quote(20, long_bid), **(terms | kwargs))
 
@@ -39,14 +39,22 @@ def test_falling_market_rewards_the_tranche_sold_and_charges_hold_for_exposure()
     assert result["ADD"] == RegretScore(20, 40, 0, 0, -10, -20, -60)
 
 
+def test_short_path_length_controls_drawdown_and_avoidance_but_not_long_opportunity():
+    one = score([110], 112)
+    extended = score([110, 110, 110, 110, 110, 80, 95, 97], 112)
+    assert one["HOLD"].loss_short == 0 and extended["HOLD"].loss_short == 30
+    assert one["TRIM"].avoided_short == 0 and extended["TRIM"].avoided_short == 3
+    assert one["ADD"].opportunity_long == extended["ADD"].opportunity_long == 12
+
+
 def test_peak_to_trough_includes_recovered_midweek_crash_and_separate_weighting():
     result = score([105, 103, 90, 95, 101], 110, lambda_loss=D(2), lambda_miss=D("0.5"))
-    assert result["HOLD"].loss_5d == 15 and result["HOLD"].utility == -35
-    assert result["ADD"].loss_5d == 30 and result["ADD"].utility == -50
+    assert result["HOLD"].loss_short == 15 and result["HOLD"].utility == -35
+    assert result["ADD"].loss_short == 30 and result["ADD"].utility == -50
     assert result["TRIM"].utility == -10
     unpenalized = score([105, 103, 90, 95, 101], 110, lambda_loss=ZERO, lambda_miss=ZERO)
-    assert unpenalized["HOLD"].loss_5d == 15 and unpenalized["HOLD"].utility == 0
-    assert unpenalized["ADD"].opportunity_xd == unpenalized["ADD"].utility == 10
+    assert unpenalized["HOLD"].loss_short == 15 and unpenalized["HOLD"].utility == 0
+    assert unpenalized["ADD"].opportunity_long == unpenalized["ADD"].utility == 10
 
 
 def test_distinct_execution_and_mark_clocks_with_side_specific_fees():
@@ -61,16 +69,16 @@ def test_distinct_execution_and_mark_clocks_with_side_specific_fees():
     assert result["HOLD"] == RegretScore(D("7.4"), D("1.8"), 0, 0, 0, 0, D("-9.2"))
     assert result["TRIM"] == RegretScore(D("3.7"), D("7.6"), D("3.7"), 0, D("3.7"), D("-5.8"), D("-7.6"))
     later = score_regret(origin, short, quote(60, 90, 92), **kwargs)
-    assert later["HOLD"].loss_5d == result["HOLD"].loss_5d
-    assert later["HOLD"].miss_xd == D("8.7") and later["ADD"].opportunity_xd == 0
+    assert later["HOLD"].loss_short == result["HOLD"].loss_short
+    assert later["HOLD"].miss_long == D("8.7") and later["ADD"].opportunity_long == 0
 
 
 def test_fees_can_consume_a_positive_move_and_are_charged_at_the_instant_of_execution():
     result = score([110] * 5, 101, buy_fee_per_unit=D(2), sell_fee_per_unit=D(1),
                    short_exit_fees=[D(1)] * 5, terminal_fee_per_unit=D(1))
-    assert result["ADD"].opportunity_xd == 0 and result["ADD"].excess_xd == -2
-    assert result["ADD"].loss_5d == 3  # Even though every later short-window mark rose
-    assert result["HOLD"].miss_xd == 0 and result["ADD"].miss_xd == 2
+    assert result["ADD"].opportunity_long == 0 and result["ADD"].excess_long == -2
+    assert result["ADD"].loss_short == 3  # Even though every later short-window mark rose
+    assert result["HOLD"].miss_long == 0 and result["ADD"].miss_long == 2
 
 
 def test_regret_only_compares_feasible_actions_including_ties():
@@ -88,7 +96,7 @@ def test_regret_only_compares_feasible_actions_including_ties():
     ({"lambda_miss": D("NaN")}, "risk weights"),
     ({"buy_fee_per_unit": None}, "fees must be known"),
     ({"sell_fee_per_unit": D(-1)}, "fees must be known"),
-    ({"short_exit_fees": [ZERO] * 4}, "five session marks"),
+    ({"short_exit_fees": [ZERO] * 4}, "one exit fee per session"),
     ({"short_exit_fees": [ZERO] * 4 + [None]}, "fees must be known"),
     ({"terminal_fee_per_unit": D("Infinity")}, "fees must be known"),
     ({"feasible_actions": ("ADD", "TRIM")}, "including HOLD"),
@@ -101,7 +109,7 @@ def test_invalid_or_missing_economics_fail_loudly(kwargs, message):
 
 
 @pytest.mark.parametrize(("short", "terminal", "message"), [
-    ([quote(i, 100) for i in range(1, 5)], quote(20, 100), "five session marks"),
+    ([], quote(20, 100), "nonempty short path"),
     ([quote(i, 100) for i in [1, 2, 2, 4, 5]], quote(20, 100), "chronological order"),
     ([quote(i, 100) for i in range(1, 6)], quote(5, 100), "chronological order"),
     ([quote(i, 100) for i in range(1, 6)], quote(20, 100, clock="intraday"), "registered product or clock"),

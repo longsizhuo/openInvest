@@ -1,14 +1,18 @@
 """Original Bank of Taiwan replay proposals and native after-hours quote paths."""
 
 from collections.abc import Iterator
-from datetime import datetime
+import csv
+from datetime import date, datetime, time
 from decimal import Decimal
 from hashlib import sha256
 import json
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from openinvest.calc.cashflow import Posting
-from scripts.research.regret_window import ResearchWindow
+from openinvest.calc.user_alpha import HorizonInputs
+from scripts.research.regret_paired import _verified, sealed_thresholds
+from scripts.research.regret_window import ResearchWindow, session_history
 
 
 BANK = "BOT-CNY-GOLD"
@@ -16,6 +20,9 @@ BATCH = Path("bank-opportunity-goal/replay/complete-2026-native-offline-batch")
 DENOMINATOR = Path("bank-opportunity-goal/full-2026-source-denominator-independent-dec02")
 COVERAGE_SEAL = Path("bank-opportunity-goal/scoring-only-mechanical-baselines-2026-dec02/mechanical-controls-registration.json")
 PRIMARY = "primary-30-20261202T191622434892Z.json"
+BASELINE = Path("bank-opportunity-goal/replay/baseline")
+OFFICIAL = Path("bank-opportunity-goal/official-taiwan-source")
+BANK_ZONE = ZoneInfo("Asia/Taipei")
 
 
 def _read(path: Path, digest: str | None = None):
@@ -37,6 +44,31 @@ def _entry(lane: dict) -> Posting | None:
     ):
         raise ValueError("archived bank quote outside the decision lease")
     return Posting(BANK, "first_eligible_posting_after_cio", observed, Decimal(quote["bid"]), Decimal(quote["ask"]))
+
+
+def _official_close(day):
+    return datetime.combine(date.fromisoformat(day), time(20), BANK_ZONE)
+
+
+def _history(root, daily_hash, calendar, marks):
+    """Join the checksum-bound native series through the official daily close tape."""
+    baseline_file = "data/bot-cny-afterhours-archived.csv"
+    baseline_hash = _read(root / BASELINE / "audit.json")["archived_input_files_sha256"][baseline_file]
+    gap_hash = _read(root / OFFICIAL / "provenance.json")["secondary_gap"]["sha256"]
+    close_marks = {}
+    for path, digest in ((BASELINE / baseline_file, baseline_hash),
+                         (OFFICIAL / "bot-cny-secondary-gap.csv", gap_hash),
+                         (OFFICIAL / "bot-cny-official-afterhours.csv", daily_hash)):
+        for row in csv.DictReader(_verified(root / path, digest).decode().splitlines()):
+            if (row["market"], row["currency"], row["unit"]) != ("BOT_CNY_GOLD_PASSBOOK_AFTER", "CNY", "g"):
+                raise ValueError(f"historical quote uses another bank product: {path}")
+            day = row["date"]
+            close_marks[day] = Posting(BANK, "official_session_end_bound", _official_close(day),
+                                       Decimal(row["bid"]), Decimal(row["ask"]))
+    close_marks.update(marks)
+    days = sorted(set(calendar) | close_marks.keys())
+    return session_history(BANK, [_official_close(day) for day in days], [close_marks.get(day) for day in days],
+                           sealed_thresholds(root))
 
 
 def bank_windows(root: Path) -> Iterator[tuple[dict, ResearchWindow]]:
@@ -70,6 +102,7 @@ def bank_windows(root: Path) -> Iterator[tuple[dict, ResearchWindow]]:
     earliest = min(day["session"] for day in dates)
     if any((day["date"] in marks) != day["daily_close_available"] for day in coverage if day["date"] > earliest):
         raise ValueError("bank settlement marks disagree with official daily coverage of the study period")
+    history = _history(root, registration["daily"]["sha256"], calendar, marks)
     tranche = Decimal(str(scoring["size_g"]))
     for day, row, forecast in zip(dates, primary["rows"], forecast_audit["rows"], strict=True):
         case = row["case"]
@@ -77,6 +110,18 @@ def bank_windows(root: Path) -> Iterator[tuple[dict, ResearchWindow]]:
         packet = _read(batch / window["packet_path"], window["packet_file_sha256"])["input"]
         if packet["instrument"]["symbol"] != BANK:
             raise ValueError(f"wrong bank product for {case}")
+        as_of = datetime.fromisoformat(packet["as_of"])
+        visible = packet["intraday"][-1]
+        observed = datetime.fromisoformat(visible["observed_at"])
+        received = datetime.fromisoformat(visible["received_at"])
+        if (visible["symbol"], visible["currency"], visible["unit"]) != (BANK, "CNY", "g"):
+            raise ValueError(f"wrong product in the bank decision quote: {case}")
+        if not observed <= received <= as_of < _official_close(day["session"]) or (
+            as_of.astimezone(BANK_ZONE).date().isoformat() != day["session"]
+        ):
+            raise ValueError(f"bank decision quote is unavailable at the sealed cutoff: {case}")
+        quote = Posting(BANK, "decision_cutoff_posting", observed,
+                        Decimal(str(visible["bid"])), Decimal(str(visible["ask"])))
         account = packet["account"]
         opening = Decimal(str(account["quantity"]))
         origin = _entry(row["raw_direction_only"])
@@ -119,6 +164,8 @@ def bank_windows(root: Path) -> Iterator[tuple[dict, ResearchWindow]]:
             raise ValueError(f"bank D5 forecast score disagrees for {case}")
         yield {
             "case_id": case, "cohort": "bank", "arm": "original", "product": BANK,
+            "information_cutoff": as_of.isoformat(),
+            "decision_quote_available_at": received.isoformat(),
             "action": row["raw"], "disposition": (first["first_result"] or {}).get("decision_status"),
             "review_status": row["review"], "published": row["published"],
             "business_disposition": row["business_disposition"], "archive_cohort": row["cohort"],
@@ -129,4 +176,5 @@ def bank_windows(root: Path) -> Iterator[tuple[dict, ResearchWindow]]:
             "archived_d5_initial_protocol_matched": target["matched_five_sessions"],
             "source": str(source.relative_to(root)), "proposal": proposal,
         }, ResearchWindow(origin, future, opening, tranche, "quoted_spread_only",
-                          "" if origin else "no eligible post-CIO quote before lease expiry")
+                          "" if origin else "no eligible post-CIO quote before lease expiry",
+                          horizon_inputs=HorizonInputs(as_of, quote, history))

@@ -4,7 +4,21 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from openinvest.calc.cashflow import Posting
-from openinvest.calc.regret_utility import Action, RegretScore
+from openinvest.calc.regime_probability import compute_regime_return_frame
+from openinvest.calc.regret_utility import Action, HorizonPair, HorizonSession, RegretScore, regret_precision
+from openinvest.calc.user_alpha import HorizonInputs, TrajectoryRegret, score_trajectory
+
+
+@regret_precision()
+def session_history(symbol, calendar, marks, thresholds):
+    """Build trailing-only regime labels on qualified closes and keep calendar gaps."""
+    import pandas as pd
+
+    closes = {day: mark.midpoint for day, mark in zip(calendar, marks, strict=True) if mark is not None}
+    frame = pd.DataFrame({"Close": [float(mid) for mid in closes.values()]}, index=pd.to_datetime(list(closes)))
+    classified = compute_regime_return_frame(frame, symbol, windows=(), regime_thresholds=thresholds)
+    regimes = dict(zip(closes, classified["regime"], strict=True)) if closes else {}
+    return tuple(HorizonSession(day, closes.get(day), regimes.get(day)) for day in calendar)
 
 
 @dataclass(frozen=True)
@@ -16,10 +30,29 @@ class ResearchWindow:
     cost_basis: str
     unavailable: str = ""
     modeled_side_rate: Decimal | None = None
+    horizon_inputs: HorizonInputs | None = None
 
 
-HORIZONS = (20, 60)  # Terminal session offsets in C3. Evidence quantiles use calendar days.
+LEGACY_CONTROL = HorizonPair(5, 20)
 CIO_ACTION = {"BUY": "ADD", "ACCUMULATE": "ADD", "ADD": "ADD", "HOLD": "HOLD", "TRIM": "TRIM", "SELL": "TRIM"}
+
+
+def score_window(window: ResearchWindow, horizons: HorizonPair | None, lambda_loss=Decimal(1), lambda_miss=Decimal(1)
+                 ) -> TrajectoryRegret:
+    # Bank quotes encode the spread on their own. An explicit spread-only scenario
+    # uses zero extra charges, while the archived actual charge remains unknown.
+    rate = Decimal(0) if window.cost_basis == "quoted_spread_only" else window.modeled_side_rate
+    if rate is None:
+        raise ValueError("modeled cost scenario requires its registered side rate")
+    return score_trajectory(
+        window.origin, window.future, opening_quantity=window.opening_quantity,
+        tranche_quantity=window.tranche_quantity, buy_fee_rate=rate, sell_fee_rate=rate,
+        horizons=horizons, horizon_inputs=window.horizon_inputs, lambda_loss=lambda_loss, lambda_miss=lambda_miss,
+    )
+
+
+def window_policy(horizons: HorizonPair | None) -> str:
+    return "endogenous" if horizons is None else str(horizons)
 
 
 @dataclass(frozen=True)
@@ -36,7 +69,8 @@ class Evidence:
 class CalibrationCase:
     case_id: str
     evidence: Evidence
-    horizon: int
+    policy: str
+    horizons: HorizonPair
     old: Action
     scores: dict[Action, RegretScore]
 
