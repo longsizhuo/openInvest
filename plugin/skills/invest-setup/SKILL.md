@@ -1,6 +1,6 @@
 ---
 name: invest-setup
-version: 0.6.0 # x-release-please-version
+version: 0.7.0 # x-release-please-version
 description: Initialize or connect openInvest only when requested or doctor reports needs_setup. Prefer the official remote MCP for new users; preserve existing local connections. Confirm base currency; optional risk preference and tracked assets must not be inferred.
 platforms: [linux, macos, windows]
 metadata:
