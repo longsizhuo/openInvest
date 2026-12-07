@@ -1711,6 +1711,7 @@ def test_market_observation_dimensions_bind_product_side_time_and_granularity():
             "sampling_granularity": "posting"}
     receipt = validate_market_citations([{**item, "dimensions": dims}], market_sources=sources)
     assert receipt["status"] == "bound" and receipt["citations"][0]["dimensions"] == dims
+    assert validate_market_citations([item], market_sources=sources)["citations"][0]["dimensions"] == dims
     assert receipt["citations"][0]["evidence_class"] == "public_market"
     for key, value in {"side": "bank_ask", "product": "GC=F", "currency": "USD", "unit": "oz",
                        "available_at": "2026-11-09T08:35:00Z", "observed_at": "2026-11-08",
@@ -1720,6 +1721,21 @@ def test_market_observation_dimensions_bind_product_side_time_and_granularity():
     assert validate_market_citations([{**item, "source_id": "bank_ask"}], market_sources=sources)["errors"]
     assert set(market_citation_catalog({"market_reference": reference, "native_bank_quote": {**posting, "bid": 499}})) == {
         "market_snapshot"}
+
+
+def test_finbert_annotation_is_not_a_public_market_quote():
+    from openinvest.core.committee.scenarios import market_citation_prompt
+    from openinvest.core.runner.event_format import FINBERT_REPORT_PREFIX
+
+    report = 'Issuer reported a weaker quarter. "Orders declined."'
+    score = FINBERT_REPORT_PREFIX + '{"negative": 0.99}'
+    sources = market_citation_catalog({"event_brief": report + "\n" + score})
+    assert report in market_citation_prompt(sources)
+    assert score not in market_citation_prompt(sources)
+    assert validate_market_citations([citation(source_quote=report)], market_sources=sources)["status"] == "bound"
+    assert validate_market_citations([citation(source_quote=score)], market_sources=sources)["errors"][0]["code"] == (
+        "market_citation_quote_not_in_source"
+    )
 
 
 def test_completed_session_sample_only_blocks_a_claim_of_an_observed_intraday_extreme():

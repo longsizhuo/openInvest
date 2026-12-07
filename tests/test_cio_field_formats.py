@@ -1,7 +1,7 @@
 """CIO memo 字段解析容忍 LLM 的常见写法：货币符号、千分位、正负号、markdown 加粗、句末句号。
 
 旧正则 SUGGESTED_ALLOC_xxx: (-?\\d+) 把 10,000 读成 10、¥800 读成 0（存档里有 3 次带 ¥ 的金额被记成 0）；
-CONFIDENCE 的 [\\d.]+ 把 "0.72." 的句号吃进去，float 抛错整轮作废；JSON 路径的字符串金额同样被读成 0。
+CONFIDENCE 的 [\\d.]+ 把 "0.72." 的句号吃进去，float 抛错整轮作废。JSON 金额只接受整数和明确的整数字符串。
 """
 from __future__ import annotations
 
@@ -39,13 +39,24 @@ def test_alloc_text_formats(raw, expected):
 
 
 @pytest.mark.parametrize("raw,expected", [
-    (5000, 5000), (5000.9, 5000), ("5,000", 5000), ("¥-3,000", -3000), (None, 0), ("N/A", 0),
-    (float("nan"), 0), (float("inf"), 0), ("1e4", 10000), ("￥5,000", 5000), ("AUD 5,000", 5000),
+    (5000, 5000), (0, 0), (-5000, -5000), ("5000", 5000), ("5,000", 5000),
+    ("-3,000", -3000), ("+5,000", 5000),
 ])
 def test_alloc_json_values(raw, expected):
     fields = {"verdict": "ACCUMULATE" if expected >= 0 else "TRIM", "confidence": 0.5, "dominant_view": "macro", "suggested_alloc_cny": raw}
     if expected < 0:fields["exit_intent"]="risk_reduction"
-    assert parse_cio_memo("(json)", fields=fields)["alloc_cny"] == expected
+    proposal = parse_cio_memo("(json)", fields=fields)
+    assert proposal["alloc_cny"] == expected
+    assert "_invalid_json_fields" not in proposal["_raw_proposal"]
+
+
+@pytest.mark.parametrize("raw", [
+    5000.0, float("nan"), float("inf"), "1e4", "¥-3,000", "￥5,000", "AUD 5,000",
+])
+def test_alloc_json_rejects_non_integer_formats(raw):
+    proposal = parse_cio_memo("(json)", fields={"verdict": "ACCUMULATE", "suggested_alloc_cny": raw})
+    assert proposal["alloc_cny"] == 0
+    assert proposal["_raw_proposal"]["_invalid_json_fields"] == ["suggested_alloc_cny"]
 
 
 def test_alloc_unparseable_warns(caplog):
@@ -53,8 +64,11 @@ def test_alloc_unparseable_warns(caplog):
     with caplog.at_level("WARNING", logger="openinvest.core.committee.cio_parse"):
         assert parse_cio_memo(_memo("约五千"))["alloc_cny"] == 0
         fields = {"verdict": "HOLD", "confidence": 0.5, "dominant_view": "macro", "suggested_alloc_cny": "N/A"}
-        assert parse_cio_memo("(json)", fields=fields)["alloc_cny"] == 0
-    assert sum("金额字段读不出数字" in r.message for r in caplog.records) == 2
+        proposal = parse_cio_memo("(json)", fields=fields)
+        assert proposal["alloc_cny"] == 0
+        assert proposal["_raw_proposal"]["_invalid_json_fields"] == ["suggested_alloc_cny"]
+    assert "金额字段读不出数字" in caplog.text
+    assert "JSON 金额字段不是整数" in caplog.text
 
 
 def test_confidence_trailing_period_parses():

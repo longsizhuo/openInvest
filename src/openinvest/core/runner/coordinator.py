@@ -116,7 +116,9 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     from openinvest.core.decision_evidence import preparation_state, market_snapshot
     from openinvest.core.memory_store import MemoryStore
 
-    from openinvest.core.committee.evidence import allocation_review, low_price_evidence, research_for_symbol, research_context
+    from openinvest.core.committee.evidence import (
+        allocation_review, descriptive_risk_context, low_price_evidence, research_for_symbol, research_context,
+    )
     prepared_state = preparation_state(MemoryStore().root)
     pm = PortfolioManager()
     target, symbol = committee_target(pm, symbol)
@@ -131,7 +133,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         }
 
     research = research_for_symbol(load_committee_research(research_bundle_ref, as_of=research_as_of), symbol)
-    research_block = research_context(research)
+    research_block = research_context(research) + descriptive_risk_context(research)
 
     jawz = None
     if jawz_as_of is not None:
@@ -326,8 +328,9 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     from openinvest.services.position_facts import market_reference_context, position_facts_context, position_scenario_context
     position_context=position_facts_context(facts['position_facts'])+'\n\n'+market_reference_context(facts['market_reference'])
     scenario_context = position_scenario_context(facts["position_facts"], facts["market_reference"])
-    citation_sources=market_citation_catalog(facts)
-    citation_context='\n\n=== MARKET CITATION CATALOG ===\n'+json.dumps({'sources':citation_sources},ensure_ascii=False,sort_keys=True)
+    from openinvest.core.committee.scenarios import market_citation_prompt
+    citation_sources = market_citation_catalog(facts)
+    citation_context = market_citation_prompt(citation_sources)
     prompts = {
         "macro_strategist": build_macro_strategist_prompt()+f"\n\nANALYSIS_AS_OF: {analysis_as_of}",
         "quant_round1": build_quant_prompt(target, "opening") + research_block,

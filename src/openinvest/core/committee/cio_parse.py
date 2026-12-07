@@ -46,6 +46,7 @@ DOMINANT_RE = _line_field("DOMINANT_VIEW", r"(?:\*\*)?(quant|macro|risk)\b")
 ALLOC_RE = _line_field(r"SUGGESTED_ALLOC_[A-Z]{3}", r"(?:\*\*)?([+\-−]?[ \t]*(?:[A-Za-z]{1,3}[ \t]*)?[¥￥$€£]?[ \t]*[+\-−]?[ \t]*\d[\d,]*)")
 _ALLOC_LINE_RE = _line_field(r"SUGGESTED_ALLOC_[A-Z]{3}", r"[^\n]*")
 _ALLOC_KEY_RE = re.compile(r"suggested_alloc_[a-z]{3}")
+_JSON_ALLOC_RE = re.compile(r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)")
 TRIM_REASON_RE = _line_field("TRIM_REASON", r"(?:\*\*)?(concentration|stop_loss|bearish)\b")
 REENTRY_PRICE_RE = _line_field("REENTRY_PRICE", r"(?:\*\*)?[¥$]?[ \t]*(-?[\d,]+(?:\.\d+)?)")
 REENTRY_CONDITION_RE = _line_field("REENTRY_CONDITION", r"(.+)")
@@ -61,24 +62,27 @@ _WU_SENTINEL = f"{AGENT_UNAVAILABLE_MARKER} reason="
 ATR_SPIKE_RE = re.compile(r"\batr_spike_ratio=([\d.]+)")
 
 
-def _alloc_int(raw: Any) -> int:
-    """建议金额 → 整数（基准币种）。数字直接取整；字符串去货币符号 / 千分位 / 加粗，
-    负号在货币符号前后都认（-¥3,000 / ¥-3000）；读不出数字 → 0 + warning。JSON 与正则两条路径共用。
-    字符串先按纯数字试 float（JSON 路径的 "1e4" → 10000，不能截成 1），失败再走正则。"""
-    if isinstance(raw, (int, float)):
-        return int(raw)
-    s = str(raw or "")
+def _text_alloc_int(raw: str) -> int:
+    """Read an amount from the legacy text protocol with its currency formatting."""
     try:
-        return int(float(s.replace(",", "")))
+        return int(float(raw.replace(",", "")))
     except (ValueError, OverflowError):
         pass
-    m = re.search(r"\d[\d,]*", s)
+    m = re.search(r"\d[\d,]*", raw)
     if not m:
-        if s.strip():
-            log.warning("parse_cio_memo: 金额字段读不出数字 → 0: %r", s[:80])
+        if raw.strip():
+            log.warning("parse_cio_memo: 金额字段读不出数字 → 0: %r", raw[:80])
         return 0
     n = int(m.group().replace(",", ""))
-    return -n if any(c in s[:m.start()] for c in "-−") else n
+    return -n if any(c in raw[:m.start()] for c in "-−") else n
+
+
+def _json_alloc_int(value: Any) -> int:
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and _JSON_ALLOC_RE.fullmatch(value):
+        return int(value.replace(",", ""))
+    raise ValueError("expected an integer amount")
 
 
 def regime_label_from_text(text: str) -> Optional[str]:
@@ -187,18 +191,32 @@ class DuplicateCioJSONField(ValueError):
 
 def strict_cio_json(text):
     def unique(pairs):
-        result={}
-        for key,value in pairs:
-            if key in result:raise DuplicateCioJSONField('duplicate_cio_json_key')
-            result[key]=value
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise DuplicateCioJSONField("duplicate_cio_json_key")
         return result
-    return json.loads(text,object_pairs_hook=unique,parse_constant=lambda value:(_ for _ in ()).throw(ValueError('nonfinite_cio_json_value')))
+
+    def reject_constant(value):
+        raise ValueError(f"nonfinite_cio_json_value: {value}")
+
+    return json.loads(text, object_pairs_hook=unique, parse_constant=reject_constant)
+
+
+_JSON_NUMERIC_TYPES = (int, float, str)
+
+
+def _json_float(value: Any) -> float:
+    if type(value) not in _JSON_NUMERIC_TYPES:
+        raise TypeError("expected a JSON number or a numeric string")
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError("expected a finite number")
+    return parsed
 
 
 def _fields_to_out(out: Dict[str, Any], fields: Dict[str, Any]) -> None:
-    """从结构化 JSON fields（DeepSeek JSON Output）填 out 基础字段，与 regex 路径同口径
-    （verdict&dominant_view&trim_reason 限定集 / confidence float / alloc int）。
-    类型异常一律退化到与"regex 没匹配"等价的默认值，不抛。"""
+    """Extract the legacy scalar representation and retain malformed wire fields for review."""
+    invalid = []
     # 与 VERDICT_RE 同口径：无法识别的值 → UNCLEAR。否则 'STRONG_BUY' / 回显模板
     # 'BUY|ACCUMULATE|...' 之类原样绕过下方 sanity/快崩防御，直进邮件标题和正文。
     v = str(fields.get("verdict") or "").strip().upper()
@@ -210,30 +228,43 @@ def _fields_to_out(out: Dict[str, Any], fields: Dict[str, Any]) -> None:
         if v:
             log.warning("parse_cio_memo: JSON verdict 非法值 %r → UNCLEAR", fields.get("verdict"))
     try:
-        out["confidence"] = float(fields.get("confidence") or 0.0)
-    except (TypeError, ValueError):
+        out["confidence"] = _json_float(fields.get("confidence", 0.0))
+    except (TypeError, ValueError, OverflowError):
+        invalid.append("confidence")
         out["confidence"] = 0.0
     dv = str(fields.get("dominant_view") or "").strip().lower()
     out["dominant_view"] = dv if dv in ("quant", "macro", "risk") else "tie"
-    try:
-        alloc = next((v for k, v in fields.items() if _ALLOC_KEY_RE.fullmatch(str(k))), None)
-        out["alloc_cny"] = _alloc_int(alloc)
-    except (TypeError, ValueError, OverflowError):
-        out["alloc_cny"] = 0
+    allocations = [key for key in fields if _ALLOC_KEY_RE.fullmatch(str(key))]
+    out["alloc_cny"] = 0
+    if len(allocations) == 1:
+        key = allocations[0]
+        try:
+            out["alloc_cny"] = _json_alloc_int(fields[key])
+        except ValueError:
+            invalid.append(key)
+            log.warning("parse_cio_memo: JSON 金额字段不是整数: %s", key)
+    elif len(allocations) > 1:
+        out["_duplicate_protocol_fields"] = sorted(allocations)
     tr = fields.get("trim_reason")
     tr = str(tr).lower() if tr else None
     out["trim_reason"] = tr if tr in ("concentration", "stop_loss", "bearish") else None
     rp = fields.get("reentry_price")
     try:
-        out["reentry_price"] = float(rp) if rp is not None else None
-    except (TypeError, ValueError):
+        price = _json_float(rp) if rp is not None else None
+        if price is not None and price <= 0:
+            raise ValueError("reentry_price must be positive")
+        out["reentry_price"] = price
+    except (TypeError, ValueError, OverflowError):
+        invalid.append("reentry_price")
         out["reentry_price"] = None
-    rc = fields.get("reentry_condition")
-    rc = rc.strip() if isinstance(rc, str) else None
-    out["reentry_condition"] = rc if (rc and rc.upper() != "N/A") else None
-    ep = fields.get("expected_path")
-    ep = ep.strip() if isinstance(ep, str) else None
-    out["expected_path"] = ep if (ep and ep.upper() != "N/A") else None
+    for key in ("reentry_condition", "expected_path"):
+        value = fields.get(key)
+        if value is not None and not isinstance(value, str):
+            invalid.append(key)
+        normalized = value.strip() if isinstance(value, str) else ""
+        out[key] = normalized if normalized and normalized.upper() != "N/A" else None
+    if invalid:
+        out["_invalid_json_fields"] = invalid
 
 
 def _read_text_verdict(text: str) -> Optional[str]:
@@ -290,7 +321,7 @@ def parse_cio_memo(
         m = DOMINANT_RE.search(text)
         out["dominant_view"] = m.group(1).lower() if m else "tie"
         m = ALLOC_RE.search(text)
-        out["alloc_cny"] = _alloc_int(m.group(1)) if m else 0
+        out["alloc_cny"] = _text_alloc_int(m.group(1)) if m else 0
         if not m and (line := _ALLOC_LINE_RE.search(text)):
             log.warning("parse_cio_memo: 金额字段读不出数字 → 0: %r", line.group(0)[:80])
         m = TRIM_REASON_RE.search(text)

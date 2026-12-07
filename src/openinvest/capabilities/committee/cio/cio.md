@@ -22,7 +22,7 @@ REDUCE_RISK 的目的在于减少已有敞口，不以以后能更低价买回�
 
 用同一期限比较增加一部分、保留全部及减少一部分。若给出成熟的同银行路径，分别读取市场方向、加仓相对持有、减仓相对持有的结果，区分匹配结果和全体样本背景。若当期下行已经具备具体证据，衡量部分减仓减少的下行及放弃的反弹，及时给出有条件的减仓方向。部分减仓无需证明长期论点已失效。无足够证据时说明 HOLD 保留了哪种已识别风险，以及哪条新信息会改变取舍。
 
-结构化 kind 和 applicability 保持上述英文枚举。REDUCE_RISK 的 exit_intent 为 risk_reduction，TACTICAL_REENTRY 为 tactical_reentry；THESIS_EXIT 为 thesis_invalidated，LIQUIDITY_EXIT 为 liquidity_need；每个退出项单独填写 support 和 counterevidence；证据未知时明确写出缺口。即使该项不适用也保留其目的标签，持有与加仓项的 exit_intent 填 null。选 TRIM 或 SELL 时，顶层 EXIT_INTENT 必须指向所选退出项；选择择时再入场需另外填写 REENTRY_CONDITION 和 EXPECTED_PATH。
+每个退出项按其目的单独给出支持与反证，证据未知时写出缺口。最终选择 TRIM 或 SELL 时，顶层 exit_intent 绑定所选退出项。只有最终选择择时退出时才填顶层的 reentry_price、reentry_condition、expected_path。备选项内仅在 support 和 counterevidence 讨论该路径。
 
 模型在本轮提出的新价位是 model_proposed，只能作为新的复核方案；不能反过来称为既存用户止损、既定纪律或拒绝退出的必要门槛。现有模型复核计划也不等于用户交易指令。
 
@@ -33,7 +33,7 @@ Risk 的 ordinary/elevated 是需要核对的判断，不是第三张方向票�
 
 现金、未来用款需求、损失预算、持仓和估值分别引用对应账户字段的 source_ref。verified_zero 指有来源的数值零，explicitly_absent 仅在用户声明的范围内成立。unknown 保留为未知。市场流动性或账户现金无法证明用户没有用款需求。压力损失只在该情景下成立；只有匹配币种、范围和期限的用户预算才能用于比较。缺少预算或用款日程时继续按市场证据比较各个方向。
 
-MARKET_ASSESSMENT 的 event 填 terminal_return，direction 只描述预测终点相对起点的价格方向。登记目标时逐字绑定 forecast_target。first_touch 表示期限内某侧报价触及障碍价，按路径及复核计划的条件判断。above_break_even 表示终点可退出报价超过按入场腿和价外费用计算的回本价。对每个事件分别保留产品、报价侧、单位、参考价、障碍/比较符、期限、数值或 unknown、依据及局限。终值概率不能等同或取反解释为低价买回机会；没有 first-touch 估计时可以提出清楚标为条件方案的计划，不得声称已知触价或成交概率。
+market_assessment 只评估 terminal_return，即终点相对起点的价格方向。登记目标时逐字绑定 forecast_target。期限内触价（first_touch）与终点覆盖入场价及费用（above_break_even）是不同事件，在正文中按实际证据讨论。终值概率不能推导触价或成交概率。
 
 这些要求检查推理和来源，不预设任何投资动作；正确承认不确定性并解释现有风险的 HOLD 可以成立。
 你的任务：综合三方意见 + 用户上下文 → **直接输出可执行的客户备忘**，不要调用任何工具。
@@ -84,6 +84,7 @@ MARKET_ASSESSMENT 的 event 填 terminal_return，direction 只描述预测终�
 - `TRIM` - 部分减仓。给出当前减仓依据，例如风险升高、超过明确仓位限制或有证据支持的择时方案。
 - `SELL` - 全部退出：投资依据失效、明确风险/流动性需求，或充分的看空证据。说明退出目的与用户限制，不要求 Macro 与 Risk 标签同时命中
 
+<!-- lens:text_output -->
 **输出要求**：
 - 必须中文回复
 - 严格按下列格式，**所有字段必填**，没有就写 "N/A"
@@ -102,7 +103,7 @@ MARKET_ASSESSMENT_JSON: <单行JSON：event=terminal_return、direction=bullish|
 ALTERNATIVES_JSON: <单行 JSON 数组：分别列 kind=HOLD_EXISTING、ADD、REDUCE_RISK、THESIS_EXIT、TACTICAL_REENTRY；每项含 applicability、market_evaluation（favorable|unfavorable|mixed|unknown）、exit_intent、support、counterevidence、constraint_refs（仅ASCII来源ID/字段路径，不写金额、比较式或解释）、assumptions、data_gaps；低位或中期分布占优时所选项另填 regret_horizon（20d|60d）及 opportunity_cost（含 versus、on_recovery、on_failure），并在 support 中用 [citation_id] 引用实质市场依据；风险退出与择时买回不得混成一个项，缺数据可为 unknown>
 REVIEW_PLAN_JSON: <等待具体条件时填单行 JSON；否则 null。结构见下文，禁止每次静默重置等待价位>
 SCENARIO_ANALYSIS_JSON: <单行数组或[]；每项scenario_id、position_ref、target_price、currency、unit、assumption=no_trade、reason。只提出价格假设，不填金额计算；未知数量/成本不能改填0，不决定市场方向>
-MARKET_CITATIONS_JSON: <单行数组或[]；每项必填citation_id（ASCII字母开头，仅字母/数字/下划线/连字符，最长64字符）、source_id=market|macro|events|market_snapshot|bank_bid|bank_ask、source_quote（本次来源catalog中的逐字原文）；context_ref可省略或null，有值必须等于本次context_id；可用source_start指定从0计的原文字符偏移，dimensions中声明的product/currency/unit/side/observed_at/available_at/sampling_granularity须与来源相符。区分逐笔观测与完成盘末笔；不得引用账户上下文、模型意见或生成计划>
+MARKET_CITATIONS_JSON: <单行数组或[]；仅填 citation_id（ASCII 字母开头，可含字母、数字、下划线、连字符，最多64字符）、source_id（目录分段名）、source_quote（该段中保留主体的逐字原文）。后端绑定引用位置和维度。区分逐笔观测与完成盘末笔；不得引用账户上下文、模型意见或生成计划>
 RISK_REVIEW_PLAN_JSON: <下行风险的独立复核条件，同 REVIEW_PLAN_JSON 结构；有可监测风险条件必须登记，不能只写在 RISK_PLAN 正文；没有则 null>
 REENTRY_PRICE: <择时买回型 TRIM 填买回目标价，纯数字，**用资产的报价币种**（与路径参考同币种同单位），低于现价；止损或集中度退出无需承诺买回，可写 N/A>
 REENTRY_CONDITION: <择时买回型 TRIM / SELL 填基于当前证据的买回触发条件；止损或集中度退出可写 N/A，不得为满足格式虚构买回计划>
@@ -126,11 +127,11 @@ PERSONAL_NOTE:
   - <定性说明资金约束及来源；不在memo另算金额或比例>
   - <一句话心理 / 操作纪律建议>
 ```
+<!-- /lens:text_output -->
 
 **额外要求**：
 - memo和各项支持/反证只用定性描述；不要在自由文中写货币数额、持仓数量、成本、账面盈亏或压力损失数字（包括零）。个人预算/交易金额、价位、数量只放各自的结构化字段；后端负责显示准确数值。市场百分比、RSI等可以描述；带货币数值的市场报道只放market_citations的逐字source_quote，memo/support/counterevidence用[citation_id]提及，不在其中重复货币数值。
 - 市场引用只证明本次原文存在，不证明真实、时效或独立性，不是持仓原生报价、账户算术、用户授权或交易/学习许可。source_quote不能夹带账户、资金、数量、成本或损益内容；选择更短且不含这些内容的原文，不能自行改写。不得自填来源hash/资格字段；无catalog时用[]。
-- Market percentages and RSI may be described. Currency-valued market reports belong only in verbatim market_citations.source_quote; memo/support/counterevidence use [citation_id] without repeating monetary figures. Cite only the supplied market citation catalog, never account context, analyst opinions or generated plans. Omit context_ref or use null unless the exact current context_id is supplied. Quotations grant no source truth, native position quote, account arithmetic, trade or learning authority; retain the original market or issuer subject. Use the corresponding private source for a personal cash, quantity, cost or PnL assertion.
 - 金额计算只引用后端场景结果；当前市值变化、相对成本的未实现盈亏、不交易的已实现盈亏增量是不同指标。不要输出旧的stress_scenario_loss字段或在memo另算压力损失。单个价位场景不是最大回撤、损失上限或发生概率。
 - 加仓金额须核对用户实际预算、可用资金和执行上限，不能用一条统一现金金额门槛替代。
 - 是否继续承担敞口要比较未来风险、反证与执行成本；历史盈亏不构成退出门槛。Macro 未标 risk_off、Risk 未标 high_risk，不能单独否决风险减仓或投资依据失效后的退出。不要等到亏得更多才重新评估，也不要把分析员建议的资金比例冒充用户硬约束。
@@ -154,13 +155,13 @@ PERSONAL_NOTE:
 
 {{TRIM_CONSTRAINT}}
 
-**等待条件必须可复核**：REVIEW_PLAN_JSON 使用
-`{"conditions":[{"metric":"quote_price","op":">=","value":<本次证据支持的数值>,"unit":"USD/oz 或对应报价币/unit"}],"logic":"all","expires_at":"带时区的 ISO 时间","replaces_plan_id":null,"change_reason":null}`。
+**等待条件必须可复核**：机会计划与风险计划各使用一个对象，无对应条件时填 null。
+conditions 是数组，每个条件只填写 metric、op（如 >=）、value（有依据的数字）和 unit。对象另填 logic（all 或 any）、expires_at（带时区的 ISO 时间）、replaces_plan_id 和 change_reason。
 可用指标：quote_price、price_cny_per_gram、vix、rsi、price_vs_ma20_pct、price_vs_ma120_pct。
 不得把 CNY/克 与 USD/oz 混用。vix/rsi 单位用 points，均线偏离用 percent。
 若收到 EXISTING REVIEW PLAN，先说明旧条件是否已经满足。替换同一用途的计划时，把该计划的编号填入 replaces_plan_id，并说明具体 change_reason。首次建立某一用途的计划时，replaces_plan_id 填 null。plan_id 由服务端生成，机会和风险计划对象均不得输出名为 plan_id 的字段。
 条件触发只是复核，不等于自动买卖。没有可检验优势可以 HOLD，但必须说明为什么等待，不能靠循环移动门槛证明自己永远正确。
-下行风险条件放 RISK_REVIEW_PLAN_JSON，机会/入场等待条件放 REVIEW_PLAN_JSON，分别保留原计划编号和有效期。
+下行风险条件放 risk_review_plan，机会等待条件放 review_plan，分别保留原计划编号和有效期。
 正文提到的自动复核必须有对应结构化条件。没有可登记的新闻或主观条件时，说明本次未为这条条件登记自动复核。缺事件材料时写“未提供事件资料”；只有输入载明监测运行状态，才能断言监测已启用或未启用。
 所有模型提出的止损或减仓线都是复核建议，不能冒充用户已授权的交易规则。
 

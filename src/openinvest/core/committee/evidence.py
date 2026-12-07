@@ -40,6 +40,7 @@ def research_for_symbol(view: dict | None, symbol: str) -> dict | None:
     if view["use"] != "advice":
         raise ValueError("committee requires an advice research view")
     values = view["assets"].get(symbol, {})
+    risk = view.get("descriptive_risk", {}).get(symbol)
     return {
         **{key: view[key] for key in (
             "bundle_ref", "as_of", "status", "use", "parent_hashes", "protocol_sha256",
@@ -49,6 +50,7 @@ def research_for_symbol(view: dict | None, symbol: str) -> dict | None:
         **{key: view[key] for key in ("input_as_of", "reason") if key in view},
         "symbol": symbol,
         "parameters": {key: {"value": value, **view["fields"][key]} for key, value in values.items()},
+        **({"descriptive_risk": risk} if risk else {}),
     }
 
 
@@ -92,8 +94,8 @@ def news_reaction_context(reaction: dict | None) -> str:
         "inconclusive": "现有证据不足以认定情绪错杀。",
     }[reaction["classification"]]
     if reaction.get("finbert"):
-        reading += (" FinBERT 评估报道对象的文本极性。极端利空遇到抗跌或趋势完好的急跌时，"
-                    "可复核反向机会。均线破位及发行人下调指引是独立的风险证据。")
+        reading += (" FinBERT 评估报道对象的文本极性。finbert 中的 contrarian_candidate 表示负面报道与已收盘价格背离，"
+                    "供复核情绪错杀。均线破位或下调指引是反证。此筛查不改变上方对基本面及合格中期分布的判断。")
     return ("\n\n=== 二阶预期差 / NEWS REACTION ASSESSMENT ===\n" + reading
             + " 收盘区间包含其他市场变化；已如期的宏观读数本身不能证明发行人基本面改善。"
               "研究分位数以发布时的 regime 为条件，须保留 p10 下行风险。\n"
@@ -107,7 +109,20 @@ def research_context(research: dict | None) -> str:
             "Market research only. Apply account constraints and execution authority separately.\n"
             "Interpret values in the stated currency and price basis. Keep them separate from native quotes "
             "and differently adjusted local series. Unqualified required market data yields UNCLEAR/DATA_UNTRUSTED.\n"
-            + json.dumps(research, ensure_ascii=False, sort_keys=True, allow_nan=False))
+            + json.dumps({key: value for key, value in research.items() if key != "descriptive_risk"},
+                         ensure_ascii=False, sort_keys=True, allow_nan=False))
+
+
+def descriptive_risk_context(research: dict | None) -> str:
+    if not research or "descriptive_risk" not in research:
+        return ""
+    projection = {key: research[key] for key in ("symbol", "currency", "price_basis", "input_as_of", "descriptive_risk")}
+    return ("\n\n=== CHRONOS-BOLT DESCRIPTIVE RISK ===\n"
+            "The p10–p90 band describes modelled closing returns. Nominal coverage is the model's interval level. "
+            "Actual coverage and Brier come from the stated historical out-of-sample count. Returns can fall outside the band. "
+            "Use only to describe the range of risk, with its price basis. Do not use as directional, first-touch, sizing, "
+            "target-weight or execution evidence.\n"
+            + json.dumps(projection, ensure_ascii=False, sort_keys=True, allow_nan=False))
 
 
 def execution_constraints_context(single_invest_cap=None,resolved=None):
