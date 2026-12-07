@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.69.1](https://github.com/longsizhuo/openInvest/compare/v0.69.0...v0.69.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **cio,research:** align CIO JSON schema contract and enable read-only Chronos risk display ([c8de814](https://github.com/longsizhuo/openInvest/commit/c8de8141604cf9a8edaeb95504e5155b37f0bd41))
+
 ## [0.69.0](https://github.com/longsizhuo/openInvest/compare/v0.68.10...v0.69.0) (2026-12-07)
 
 
