@@ -69,7 +69,7 @@ openinvest doctor
 |------|------|
 | `openinvest` | CLI（status / run_committee / buy / sell / ...） |
 | `openinvest-mcp` | MCP server（给 agent 用；默认 stdio，`--http` 起 remote streamable-HTTP，BETA） |
-| `openinvest-web` | API server（仅 remote hub 部署用，见 [08-deployment.md](wiki/08-deployment.md)） |
+| `openinvest-web` | API server（仅 remote hub 部署用，见 [08-deployment.md](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/08-deployment.md)） |
 
 **更新**：`skills/invest/scripts/run.sh update` 或 `uvx --refresh openinvest doctor`。
 
@@ -273,7 +273,7 @@ INVEST_HOME=~/openInvest python -m openinvest.jobs.commsec_sync
 
 `openinvest-web` 起 FastAPI（Web API 已 **deprecated**，只服务 `INVEST_API_BASE`
 转发与内部触发，不再新增端点）。容器 / systemd / Caddy 细节见
-[08-deployment.md](wiki/08-deployment.md)。
+[08-deployment.md](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/08-deployment.md)。
 
 ---
 
