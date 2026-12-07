@@ -281,6 +281,29 @@ class _PriceResearchAudit(_Record):
                     or cutoff <= utc_instant(CHRONOS_CUTOFF_BOUND)):
                 raise ValueError('invalid Chronos-Bolt checkpoint or pretraining cutoff')
 
+    def descriptive_risk(self) -> dict:
+        if 'chronos_bolt' not in self.selected_models:
+            return {}
+        assets = {}
+        for symbol, asset in self.assets.items():
+            windows = {}
+            for horizon, window in asset.windows.items():
+                result = window.models['chronos_bolt']
+                forecast, calibration = result.forecast, result.calibration
+                if forecast is None or calibration is None or forecast.p10 == forecast.p90:
+                    continue
+                windows[horizon] = {
+                    'p10': forecast.p10, 'p90': forecast.p90, 'session_step': forecast.session_step,
+                    'oos_n': window.sample.n, 'coverage': calibration.coverage, 'brier': calibration.brier,
+                    'last_outcome_available_at': window.sample.last_outcome_available_at,
+                }
+            if windows:
+                assets[symbol] = {
+                    'kind': 'descriptive_risk', 'model': 'Chronos-Bolt', 'unit': 'simple_return_fraction',
+                    'nominal_coverage': 0.8, 'windows': windows,
+                }
+        return assets
+
 
 class ResearchPayload(_Selector):
     schema_version: Annotated[int, Field(ge=1, le=4)]
@@ -513,16 +536,22 @@ def resolve_research_view(bundle_ref: dict, as_of: datetime | str, use: str, *, 
         reason = 'expired'
     elif use == 'advice' and at > decision_evidence.utc_now():
         reason = 'future_advice_as_of'
-    elif use != 'audit' and not evidence.allows_digests(
-        [(protocol_id, payload.protocol_sha256), *payload.parent_hashes.items()], use,
-        as_of=at, excluded_hashes=set(authority.revoked_sha256), excluded_ids=local_denied,
-    ):
-        reason = 'parent_unqualified'
     else:
         reason = None
     if reason:
         return {**view, 'status': 'unavailable', 'reason': reason}
 
+    if use != 'audit' and not evidence.allows_digests(
+        [(protocol_id, payload.protocol_sha256), *payload.parent_hashes.items()], use,
+        as_of=at, excluded_hashes=set(authority.revoked_sha256), excluded_ids=local_denied,
+    ):
+        return {**view, 'status': 'unavailable', 'reason': 'parent_unqualified'}
+
+    # Source qualification applies before display. Forecast promotion applies
+    # separately to the predictive fields below.
+    if use != 'audit' and isinstance(payload.research_audit, _PriceResearchAudit):
+        if descriptive := payload.research_audit.descriptive_risk():
+            view['descriptive_risk'] = descriptive
     if use != 'advice' and payload.research_audit is not None:
         view['research_audit'] = payload.research_audit.model_dump()
     grants = authority.approvals.get(content_hash, {})

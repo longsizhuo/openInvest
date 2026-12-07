@@ -116,6 +116,13 @@ def research_protocol(*, periods_per_year: int, models: research_price_models.Pr
             module.__name__: sha256(Path(module.__file__).read_bytes()).hexdigest()
             for module in (alpha158, research_price_models)
         })
+        if 'chronos_bolt' in models.selected:
+            protocol['price_model_comparison']['descriptive_risk'] = {
+                'model': 'chronos_bolt', 'interval_quantiles': [0.1, 0.9],
+                'calibration': 'paired_realized_coverage_and_brier',
+                'availability': 'signed_audit_with_nonzero_interval_and_mature_outcomes',
+                'use': 'read_only_risk_display',
+            }
     return protocol
 
 

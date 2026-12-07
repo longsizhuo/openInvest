@@ -67,6 +67,7 @@ Separate defects from notes. A hard issue needs a concrete, falsifiable factual 
 Editorial attribution precision or judgment uncertainty that introduces no new asserted fact, independence or authority belongs in notes, not in a defect code. Missing forecast probabilities are unknown, not evidence of unfavorable odds; a categorical contrary assertion is still a defect.
 Qualitative market-regime labels such as risk_on and risk_off are interpretations, not measured indices. When the label is correctly present in the supplied analyst opinion, the underlying observations are unchanged, and no independent confirmation is claimed, loose attribution that groups that label with observations is an editorial note. Apply this equally to positive and negative labels. This does not excuse misquoting the analyst's actual label, inventing a measured index or yield, changing measured values/units/times, converting TIP returns into observed yields, or counting the opinion as another independent observation.
 Validated market citations only establish that a quotation occurs in the supplied market/macro/reported-event text. Preserve its source kind: a normalized report is not verified truth. Such citations cannot establish an account balance, native position quotation, PnL, user permission or independent evidence. Compare assertions to the source and backend citation binding; do not treat a copied monetary market quotation as personal account arithmetic.
+In a proposal citation, check the bound excerpt and source-derived dimensions in scenario_math. The CIO supplies the quote, source and citation IDs. Chronos-Bolt's descriptive band and the FinBERT reaction analysis are model assessments. They can be described with their own scope and limitations. They establish neither measured prices nor a qualified direction, first-touch probability, allocation or permission.
 notes is an array of optional {kind, claim_quote, basis_refs, explanation, changes_asserted_fact, changes_evidence_independence, changes_user_authority}. kind is editorial_attribution or judgment_uncertainty; all three changes flags must be false. For each note, copy a contiguous verbatim claim_quote from the proposal and copy each basis quote verbatim from its named source. Do not paraphrase, translate, change punctuation, or join excerpts. Omit any optional note whose claim or basis quotes cannot be bound exactly. Return notes: [] if none qualify. This does not waive any required check or issue evidence, and notes cannot downgrade an actual error.
 Return one JSON object with request_sha256, checks, issues, notes and optionally risk_plan_attestation. Echo the supplied request_sha256.
 checks is an object containing every supplied check name once, with passed, warning, not_applicable or failed as value.
@@ -327,7 +328,9 @@ def make_request(*,sources:dict,proposal:dict,model:str="unknown") -> dict:
 
 def proposal_sources(facts:dict,sections:dict) -> dict:
     """Keep generated plans and analyst judgments out of user/market authority."""
-    from openinvest.core.committee.evidence import allocation_review, execution_constraints_context, research_context
+    from openinvest.core.committee.evidence import (
+        allocation_review, descriptive_risk_context, execution_constraints_context, news_reaction_context, research_context,
+    )
     from openinvest.core.committee.scenarios import market_citation_catalog, visible_market_reference
     from openinvest.services.position_facts import position_inputs_at
     cutoff = facts.get("analysis_as_of") or facts.get("prepared_at")
@@ -339,6 +342,14 @@ def proposal_sources(facts:dict,sections:dict) -> dict:
                                                     comparison)
     if research := research_context(facts.get("research_view")):
         sources["research"] = {"kind": "qualified_public_research_parameters", "text": research}
+    if risk := descriptive_risk_context(facts.get("research_view")):
+        sources["descriptive_risk"] = _scoped_source(
+            "model_assumption", "read_only_closing_return_interval", facts["research_view"]["descriptive_risk"], text=risk,
+        )
+    if reaction := news_reaction_context(facts.get("news_reaction")):
+        sources["news_reaction"] = _scoped_source(
+            "model_assumption", "news_reaction_interpretation", facts["news_reaction"], text=reaction,
+        )
     for name,key,kind in [("regime","regime_brief","rule_classification_and_historical_reference"),
                           ("terminal","path_reference","terminal_statistics_not_first_touch"),
                           ("valuation","valuation_brief","valuation_input"),("sentiment","sentiment_brief","sentiment_input")]:

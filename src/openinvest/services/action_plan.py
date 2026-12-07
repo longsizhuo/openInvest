@@ -74,6 +74,39 @@ def build_action_plan() -> dict:
     pm = PortfolioManager()
     managed = {a['symbol']: a for a in pm.strategy.get('target_assets', [])}
     decisions = {s: decision_evidence.current_plan_decision(pm.store.root, s) for s in managed}
+    plan = _build_trade_plan(pm, decisions)
+    refs = {symbol: ref for symbol in managed if (ref := decision_evidence.latest_plan_research_ref(pm.store.root, symbol))}
+    if refs:
+        now = decision_evidence.utc_now()
+        views = {sha: resolve_research_view(ref, now, 'advice', root=pm.store.data_root)
+                 for sha, ref in {ref['sha256']: ref for ref in refs.values()}.items()}
+        risk = {}
+        for symbol, ref in refs.items():
+            view = views[ref['sha256']]
+            if interval := view.get('descriptive_risk', {}).get(symbol):
+                risk[symbol] = _risk_display(view, interval)
+        if risk:
+            plan['descriptive_risk'] = risk
+    return plan
+
+
+def _risk_display(view, interval):
+    windows = {}
+    for horizon, window in interval['windows'].items():
+        windows[horizon] = {
+            **window,
+            'summary': f"约 {horizon[:-1]} 个日历天（模型按 {window['session_step']} 个交易日估算），"
+                       f"收盘涨跌幅的参考范围是 {window['p10']:+.2%} 至 {window['p90']:+.2%}。"
+                       f"过去同期限的 {window['oos_n']} 次检验中，实际涨跌落在区间内的比例为 {window['coverage']:.0%}。",
+        }
+    return {
+        **interval, 'windows': windows, 'bundle_ref': view['bundle_ref'], 'input_as_of': view['input_as_of'],
+        'currency': view['currency'], 'price_basis': view['price_basis'],
+        'summary': 'Chronos-Bolt 提供收盘涨跌幅的波动参考。实际走势可能超出范围。这个区间不生成交易指令。',
+    }
+
+
+def _build_trade_plan(pm, decisions):
     refs = {view['bundle_ref']['sha256']: view['bundle_ref'] for d in decisions.values() if d
             and (view := d['input_health'].get('research_view')) and view['status'] == 'available'}
     if not refs:
@@ -87,7 +120,7 @@ def build_action_plan() -> dict:
         return _blocked('研究包已失效或尚未获准用于此刻的建议，请更新研究包。', currency)
     if view['price_basis'] != 'adjusted_close':
         return _blocked('研究包的历史价格口径与组合风险使用的复权收盘价不一致。', currency)
-    covered = {s for s in managed if 'target_weight' in view['assets'].get(s, {})}
+    covered = {s for s in decisions if 'target_weight' in view['assets'].get(s, {})}
     if not covered:
         return _blocked('研究包缺少获准用于当前策略的目标仓位。', currency)
     policy = pm.strategy.get('action_plan_policy')
@@ -129,7 +162,7 @@ def build_action_plan() -> dict:
     view = resolve_research_view(ref, now, 'advice', root=pm.store.data_root)
     if view['status'] != 'available':
         return _blocked('取得行情期间研究包已失效，请刷新方案。', currency)
-    if covered != {s for s in managed if 'target_weight' in view['assets'].get(s, {})}:
+    if covered != {s for s in decisions if 'target_weight' in view['assets'].get(s, {})}:
         return _blocked('取得行情期间研究目标的授权已变更，请刷新方案。', currency)
     for s, d in decisions.items():
         if d and ((d['input_health'].get('research_view') or {}).get('bundle_ref') != ref or not

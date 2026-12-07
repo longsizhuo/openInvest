@@ -20,8 +20,14 @@ from openinvest.calc.research_evaluation import (
     CHRONOS_REPO, CHRONOS_REVISION, HORIZONS, PRICE_MODELS, PRICE_TRIAL_BUDGET, price_model_qualified,
 )
 from openinvest.core import decision_evidence
-from openinvest.services import research_bundle, research_publisher
+from openinvest.core.committee import debate
+from openinvest.core.evidence_eligibility import Eligibility, EvidenceUnavailable
+from openinvest.core.runner import coordinator
+from openinvest.services import action_plan, research_bundle, research_price_models, research_publisher
 from tests.integrity_helpers import review_synthetic_release
+from tests.test_committee_contract import _make_hold_cio_agent_factory
+from tests.test_committee_research_bundle import account, direct
+from tests.test_prepare_committee import _mock_world
 
 
 def _bars():
@@ -188,6 +194,103 @@ def test_price_gate_requires_calibration_dsr_hac_sample_and_known_costs():
         section[key] = value
         assert not price_model_qualified(window, name, costs_known=True)
         section[key] = old
+
+
+@pytest.fixture
+def chronos_release(account, tmp_path, monkeypatch):
+    monkeypatch.setattr(research_price_models, "_require", lambda *args: None)
+    monkeypatch.setattr(research_price_models, "version", lambda name: "test")
+
+    def quantiles(self, close, dates, horizons):
+        steps = {"5d": 3, "20d": 14, "60d": 42}
+        return {h: {"n": len(close), "effective_n": None, "p10": -0.05, "p50": 0.01, "p90": 0.07,
+                    "p_below": 0.4, "session_step": steps[h]} for h in horizons}
+
+    monkeypatch.setattr(research_price_models.PriceModels, "_chronos_quantiles", quantiles)
+    _, key, clock, _, ref, release = _release(tmp_path, monkeypatch, ("chronos_bolt",))
+    payload = json.loads(release.read_bytes())["payload"]
+    review_synthetic_release(account.data_root, release.parents[1], key.public_key().public_bytes_raw().hex(),
+                             payload, ("return_distribution",), feature_version=research_bundle.FEATURE_VERSION)
+    assert research_bundle.get_research_bundle("public-us", clock, "v1", root=account.data_root) == ref
+    return ref, clock, payload
+
+
+def test_chronos_risk_displays_with_qualified_sources_and_shadow_forecast(account, chronos_release, monkeypatch):
+    ref, clock, payload = chronos_release
+    view = research_bundle.resolve_research_view(ref, clock, "advice", root=account.data_root)
+    assert view["status"] == "available" and not view["assets"]
+    interval = view["descriptive_risk"]["SAMPLE"]
+    assert interval["kind"] == "descriptive_risk" and interval["nominal_coverage"] == 0.8
+    assert set(interval["windows"]) == {"5d"}
+    window = payload["research_audit"]["assets"]["SAMPLE"]["windows"]["5d"]
+    assert interval["windows"]["5d"] == {
+        "p10": -0.05, "p90": 0.07, "session_step": 3, "oos_n": window["sample"]["n"],
+        "coverage": window["models"]["chronos_bolt"]["calibration"]["coverage"],
+        "brier": window["models"]["chronos_bolt"]["calibration"]["brier"],
+        "last_outcome_available_at": window["sample"]["last_outcome_available_at"],
+    }
+    assert window["models"]["chronos_bolt"]["stage"] == "shadow_only"
+    for cutoff in (clock - timedelta(seconds=1), clock + timedelta(days=2)):
+        assert "descriptive_risk" not in research_bundle.resolve_research_view(
+            ref, cutoff, "evaluate", root=account.data_root,
+        )
+
+    account.update_fields("strategy", target_assets=[{"symbol": "SAMPLE"}])
+    prompts = {}
+    monkeypatch.setattr(debate, "_create_agent", _make_hold_cio_agent_factory(prompts))
+    row = direct(["SAMPLE"], ref)["SAMPLE"]
+    brief = coordinator.prepare_committee_brief("SAMPLE", research_bundle_ref=ref)
+    assert row["research_view"] == brief["research_view"]
+    assert row["research_view"]["descriptive_risk"] == interval and not row["research_view"]["parameters"]
+    for prompt in (prompts["cio"], brief["prompts"]["cio"]):
+        assert "CHRONOS-BOLT DESCRIPTIVE RISK" in prompt
+        assert "QUALIFIED PUBLIC RESEARCH PARAMETERS" not in prompt
+    plan = action_plan.build_action_plan()
+    assert plan["status"] == "blocked" and plan["rows"] == []
+    assert "-5.00% 至 +7.00%" in plan["descriptive_risk"]["SAMPLE"]["windows"]["5d"]["summary"]
+
+    authority = account.data_root / "integrity/research_authority.json"
+    trust = json.loads(authority.read_text())
+    trust["revoked_sha256"].append(ref["sha256"])
+    authority.write_text(json.dumps(trust))
+    assert "descriptive_risk" not in action_plan.build_action_plan()
+
+
+@pytest.mark.parametrize("withdrawal", ["publisher_hash", "local_hash"])
+def test_chronos_risk_rejects_revoked_ancestor(account, chronos_release, withdrawal):
+    ref, clock, payload = chronos_release
+    root = account.data_root
+    registry = root / "integrity/eligibility.json"
+    snapshot = json.loads(registry.read_text())
+    records = snapshot["artifacts"]
+    parent_id, = payload["parent_hashes"]
+    parent = records[parent_id]
+    raw_id, archive_id = "source:raw_closes", "source:close_archive"
+    raw_hash, archive_hash = "a" * 64, "b" * 64
+    records[raw_id] = {**parent, "sha256": raw_hash}
+    records[archive_id] = {**parent, "sha256": archive_hash, "origin": "derived",
+                           "parents": [raw_id], "parent_hashes": {raw_id: raw_hash}}
+    parent.update(origin="derived", parents=[archive_id], parent_hashes={archive_id: archive_hash})
+    registry.write_text(json.dumps(snapshot))
+
+    account.update_fields("strategy", target_assets=[{"symbol": "SAMPLE"}])
+    brief = coordinator.prepare_committee_brief("SAMPLE", research_bundle_ref=ref)
+    assert brief["research_view"]["descriptive_risk"] and not brief["research_view"]["parameters"]
+
+    if withdrawal == "publisher_hash":
+        authority = root / "integrity/research_authority.json"
+        trust = json.loads(authority.read_text())
+        trust["revoked_sha256"].append(raw_hash)
+        authority.write_text(json.dumps(trust))
+    else:
+        Eligibility(root).revoke(raw_hash, "upstream closing prices withdrawn")
+
+    for use in ("evaluate", "advice"):
+        view = research_bundle.resolve_research_view(ref, clock, use, root=root)
+        assert view["reason"] == "parent_unqualified"
+        assert "descriptive_risk" not in view
+    with pytest.raises(EvidenceUnavailable, match="descriptive risk expired or lost source eligibility"):
+        decision_evidence.load_context(account.root, brief["context_id"], "SAMPLE")
 
 
 def test_real_optional_models_sign_and_publish_offline(tmp_path, monkeypatch):

@@ -110,6 +110,9 @@ class EventBrief(str):
         return value
 
 
+FINBERT_REPORT_PREFIX = "金融新闻文本情绪（FinBERT，面向报道对象）: "
+
+
 def _source_clock(raw):
     """Render the archived timestamp only when its time zone is known."""
     try:
@@ -236,7 +239,7 @@ def format_event_brief(
         sentiment = finbert_by_event.get(e.get("event_id")) if finbert_by_event else None
         if sentiment:
             finbert_reports.append(sentiment)
-            lines.append("金融新闻文本情绪（FinBERT，面向报道对象）: " + json.dumps(sentiment, ensure_ascii=False, allow_nan=False))
+            lines.append(FINBERT_REPORT_PREFIX + json.dumps(sentiment, ensure_ascii=False, allow_nan=False))
         if e.get("supersedes"):
             lines.append(f" ↳ supersedes event {e['supersedes']}")
         if e.get("revision_observed_at"):

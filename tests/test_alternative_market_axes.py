@@ -187,6 +187,36 @@ def test_json_number_cannot_be_used_as_tactical_path_evidence():
     assert alternative_contract(raw)["reason"] == "tactical_exit_path_missing"
 
 
+def test_futures_ledger_reference_and_tactical_fields_have_distinct_slots():
+    from openinvest.core.committee.scenarios import narrative_schema_errors
+
+    proposal = exit_proposal(None, "HOLD")
+    first = proposal["alternatives"][0]
+    first["constraint_refs"] = [f"ledger:{'a' * 64}:holdings:GC=F:cost_basis", "holdings:GC=F:current_quantity"]
+    assert not narrative_schema_errors(proposal)
+    first["constraint_refs"] = ["account.cash.USD=100"]
+    tactical = next(row for row in proposal["alternatives"] if row["kind"] == "TACTICAL_REENTRY")
+    tactical["reentry_condition"] = "A named condition belongs in the selected proposal."
+    paths = [row["path"] for row in narrative_schema_errors(proposal)]
+    assert paths == ["alternatives.0.constraint_refs", f"alternatives.{proposal['alternatives'].index(tactical)}.shape"]
+
+
+def test_null_forecast_target_leaves_the_forecast_unregistered():
+    from openinvest.core.committee.scenarios import narrative_schema_errors
+    from openinvest.core.evaluation_protocol import retain_bound_forecast_target
+
+    proposal = exit_proposal(None, "HOLD")
+    assessment = proposal["market_assessment"]
+    assessment["forecast_target"] = None
+    assert not narrative_schema_errors(proposal)
+    retain_bound_forecast_target(proposal)
+    assert "forecast_target" not in proposal["market_assessment"]
+    proposal["market_assessment"]["forecast_target"] = {"invented": "target"}
+    assert narrative_schema_errors(proposal) == [
+        {"code": "proposal_schema_invalid", "path": "market_assessment.forecast_target"},
+    ]
+
+
 @pytest.mark.parametrize("event", ["first_touch", "above_break_even"])
 def test_other_events_cannot_bind_to_the_registered_terminal_direction(event):
     from openinvest.core.evaluation_protocol import retain_bound_forecast_target

@@ -49,6 +49,10 @@ _PRICE_SOURCES = {"market_snapshot", "bank_bid", "bank_ask"}
 _CITATION_KINDS = {**{key: kind for key, (_, kind) in _MARKET_SOURCES.items()},
                    **dict.fromkeys(_PRICE_SOURCES, "public_price_observation")}
 _DIMENSIONS = ("product", "currency", "unit", "side", "observed_at", "available_at", "sampling_granularity")
+_CONSTRAINT_REF = re.compile(
+    r"[A-Za-z0-9_][A-Za-z0-9_.:/#-]*"
+    r"|(?:ledger:[a-f0-9]{64}:)?holdings:[A-Z0-9^][A-Z0-9.^=_/-]*:(?:cost_basis|current_quantity)"
+)
 
 
 def visible_market_reference(reference, analysis_as_of, native_bank_quote=None):
@@ -69,11 +73,15 @@ def visible_market_reference(reference, analysis_as_of, native_bank_quote=None):
 
 def market_citation_catalog(facts):
     """Project only original market inputs; hashes bind bytes, never truth."""
+    from openinvest.core.runner.event_format import FINBERT_REPORT_PREFIX
+
     facts=facts if isinstance(facts,dict) else {}
     result = {}
     cutoff = utc_time(facts.get("analysis_as_of"))
     for source_id, (key, kind) in _MARKET_SOURCES.items():
         text = facts.get(key)
+        if source_id == "events" and isinstance(text, str):
+            text = "".join(line for line in text.splitlines(keepends=True) if not line.startswith(FINBERT_REPORT_PREFIX))
         if isinstance(text, str) and text.strip() and text.strip() != "not_provided":
             result[source_id] = {"kind": kind, "text": text, "evidence_class": "public_market",
                                  "analysis_as_of": cutoff.isoformat() if cutoff else None,
@@ -104,6 +112,11 @@ def market_citation_catalog(facts):
         result[source_id] = {"kind": "public_price_observation", "evidence_class": "public_market", "value": observation,
                              "text": text, "source_sha256": hashlib.sha256(text.encode()).hexdigest()}
     return result
+
+
+def market_citation_prompt(sources):
+    blocks = [f"### {source_id} ({source['kind']})\n{source['text']}" for source_id, source in sources.items()]
+    return "\n\n=== MARKET CITATION CATALOG ===\n" + "\n\n".join(blocks) if blocks else ""
 
 
 # A bound price, by itself, cannot tell a reader whose money the number denotes.
@@ -343,7 +356,7 @@ def narrative_schema_errors(fields):
         if name=='market_assessment':
             if any(not _text_shape(v) for k, v in value.items() if k != 'forecast_target'):
                 fail(name + '.text_shape')
-            if 'forecast_target' in value:
+            if value.get('forecast_target') is not None:
                 from openinvest.core.evaluation_protocol import valid_forecast_target
                 if not valid_forecast_target(value['forecast_target']):
                     fail(name + '.forecast_target')
@@ -387,9 +400,11 @@ def narrative_schema_errors(fields):
                     if (not isinstance(cost, dict) or set(cost) != {'versus','on_recovery','on_failure'}
                             or any(not isinstance(value, str) or not value.strip() for value in cost.values())):
                         fail(f'alternatives.{i}.opportunity_cost')
-                refs=item.get('constraint_refs') or []
-                if not isinstance(refs,list) or any(not isinstance(ref,str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.:/#-]*',ref) for ref in refs):
+                refs = item.get('constraint_refs', [])
+                if not isinstance(refs, list) or any(not isinstance(ref, str) or not _CONSTRAINT_REF.fullmatch(ref) for ref in refs):
                     fail(f'alternatives.{i}.constraint_refs')
+    for path in fields.get('_invalid_json_fields', ()):
+        fail(path)
     return errors
 
 

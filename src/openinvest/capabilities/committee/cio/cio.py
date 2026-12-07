@@ -23,68 +23,65 @@ from openinvest.capabilities.committee.i18n import (
 from openinvest.capabilities.loader import apply_lens_blocks, load_skill
 
 
-# DeepSeek JSON Output 模式追加段——覆盖 SKILL.md 的 VERDICT: 文本格式，要求吐单个
-# JSON 对象。字段名与 cio_parse.parse_cio_memo 的 fields 抽取一一对应；额外 memo 字段
-# 承载完整 prose（GUI/transcript 展示用，不丢分析）。必含 "json" 字样（DeepSeek 要求）。
-def _json_output_addendum() -> str:
+def _json_output_contract() -> str:
     from openinvest.utils.base_currency import base_currency
-    # 金额字段名带基准币种（suggested_alloc_cny / _aud …），cio_parse 接受任意三字母币种
-    return ("\n\n" + bilingual(
-        """=== 输出格式覆盖（本次仅此一种）===
-忽略上方 `VERDICT: / CONFIDENCE: ...` 文本格式。只输出**一个 JSON 对象**（不要 markdown 代码围栏、不要任何额外文字），字段如下：
-{
-  "verdict": "BUY|ACCUMULATE|HOLD|TRIM|SELL|UNCLEAR",
-  "confidence": 0.0~1.0 的数字,
-  "dominant_view": "quant|macro|risk",
-  "suggested_alloc_cny": 可核定的执行金额（整数；暂不能核定填0，可执行的 SELL/TRIM 为负数）,
-  "trim_reason": "concentration|stop_loss|bearish"（非 TRIM 用 null）,
-  "exit_intent": "risk_reduction|thesis_invalidated|liquidity_need|tactical_reentry" 或 null,
-  "hold_reason": "maintain_position|wait_for_entry_quote|wait_for_market_evidence|wait_for_edge|user_constraint|data_untrusted" 或 null,
-  "holder_direction": {"basis": "market_only_for_holder|bank_entry_cost|account_specific|unknown", "support_citation": "exact ID of the market quote supporting the chosen action", "counter_citation": "different exact ID of substantive counterevidence"},
-  "market_assessment": {"event": "terminal_return", "direction": "bullish|bearish|uncertain|unknown", "horizon": "判断期限或未知", "support": "本次市场支持证据", "counterevidence": "实质反证及局限", "execution_data_gaps": "只列执行资料缺口，不作为市场看空证据"},
-  "alternatives": 数组；必须分别列 HOLD_EXISTING、ADD、REDUCE_RISK、THESIS_EXIT、TACTICAL_REENTRY，可增加 LIQUIDITY_EXIT；每项含 kind、applicability（applicable|not_applicable|unknown，依据持仓、可用资金与明确约束；不偏好不等于不适用）、market_evaluation（每项必填 favorable|unfavorable|mixed|unknown，只衡量市场依据）、exit_intent、support、counterevidence、constraint_refs、assumptions、data_gaps；每项都须写明支持与反证，退出项按各自目的举证；低位或中期分布占优时所选项另填 regret_horizon、opportunity_cost，并在 support 引用市场原文 [citation_id]；TRIM/SELL 的 exit_intent 绑定所选退出项，择时再入场须单列 reentry_condition 和 expected_path,
-  "review_plan": 按上述结构给出条件、单位、带时区有效期和变更理由的对象，或 null,
-  "scenario_analysis": 数组或空数组；每项只给 scenario_id、position_ref（逐字引用 typed position facts）、target_price、currency、unit、assumption="no_trade"、reason。金额由后端复算，不自填损失、未实现或已实现盈亏；缺数据保持未知，不以缺少场景为方向门槛,
-  "market_citations": 数组或[]；每项必填citation_id（ASCII字母开头，仅字母/数字/下划线/连字符，最长64字符）、source_id（market|macro|events|market_snapshot|bank_bid|bank_ask）、source_quote（逐字引用本次原始市场来源，保留发行人或市场主语；私人账户字段只能引用各自账户事实）；context_ref可省略或null，有值必须逐字等于本次context_id。可用source_start指定原文字符偏移（从0计），dimensions仅填有来源的product/currency/unit/side/observed_at/available_at/sampling_granularity；逐笔、完成盘末笔与盘中极值不可互替,
-  "risk_review_plan": 独立的下行风险复核计划，同 review_plan 结构，或 null；不得只在 memo 中承诺监控,
-  "reentry_price": 择时退出用低于现价的数字，资产报价币种、与现价同单位；stop_loss / concentration 或 risk_reduction / thesis_invalidated / liquidity_need 退出及未择时的动作可用 null,
-  "reentry_condition": 择时买回条件；stop_loss / concentration 或 risk_reduction / thesis_invalidated / liquidity_need 退出及未择时的动作可用 null,
-  "expected_path": 择时退出的回补路径依据；非择时动作可用 null,
-  "memo": "多段定性市场分析；个人资金金额、持仓数量、成本及损益数字只放对应结构化字段/后端表，不写自由财务计算。市场百分比、RSI等可描述；含货币数值的市场报道只放market_citations的逐字source_quote，memo/support/counterevidence用[citation_id]引用，不在其中重复货币数值"
-}
-市场引用只证明原文存在，不证明来源真实、时效或独立性；不能成为持仓原生报价、账户算术、用户授权或交易/学习许可。不得引用账户上下文、分析员模型意见或生成计划。没有来源catalog时用[]；不可凭空编造来源或把引用数字变成个人资金金额。
-上方所有规则照旧（sanity / TRIM 约束 / 集中度 / 输入失败保留未知，由后端处理资格，不把输入失败当成市场HOLD），只是承载在 JSON 字段里。""",
-        """=== Output format override (this is the only format for this call) ===
-Ignore the `VERDICT: / CONFIDENCE: ...` text format above. Output **a single JSON object only** (no markdown code fences, no extra text), with the following fields:
-{
-  "verdict": "BUY|ACCUMULATE|HOLD|TRIM|SELL|UNCLEAR",
-  "confidence": a number between 0.0 and 1.0,
-  "dominant_view": "quant|macro|risk",
-  "suggested_alloc_cny": executable integer amount (zero when it cannot be sized; negative for a sized SELL/TRIM),
-  "trim_reason": "concentration|stop_loss|bearish" (null when not TRIM),
-  "exit_intent": "risk_reduction|thesis_invalidated|liquidity_need|tactical_reentry" or null,
-  "hold_reason": "maintain_position|wait_for_entry_quote|wait_for_market_evidence|wait_for_edge|user_constraint|data_untrusted" or null,
-  "holder_direction": {"basis": "market_only_for_holder|bank_entry_cost|account_specific|unknown", "support_citation": "exact ID of the market quote supporting the chosen action", "counter_citation": "different exact ID of substantive counterevidence"},
-  "market_assessment": {"event": "terminal_return", "direction": "bullish|bearish|uncertain|unknown", "horizon": "horizon or unknown", "support": "market support", "counterevidence": "material counterevidence and limitations", "execution_data_gaps": "execution gaps, not bearish market evidence"},
-  "alternatives": an array with separate HOLD_EXISTING, ADD, REDUCE_RISK, THESIS_EXIT and TACTICAL_REENTRY entries; optional LIQUIDITY_EXIT. Each includes kind, applicability (applicable|not_applicable|unknown based on holdings, available funds and stated constraints; an unchosen option may be applicable), market_evaluation (required for each option; favorable|unfavorable|mixed|unknown based on market evidence only), exit_intent, support, counterevidence, constraint_refs, assumptions and data_gaps. Supply support and counterevidence for every option, addressing each exit’s own purpose. At a low price rank or with a favorable medium-term distribution include regret_horizon and opportunity_cost in the selected option and cite [citation_id] in its support. Bind a TRIM or SELL to the selected exit_intent. A tactical exit requires its own reentry_condition and expected_path,
-  "review_plan": conditions, units, timezone-aware expiry and explicit replacement reason using the structure above, or null,
-  "scenario_analysis": array or []; each entry contains scenario_id, position_ref (exact sealed typed position ref), target_price, currency, unit, assumption="no_trade", reason. The backend calculates amounts; do not supply loss/unrealized/realized PnL. Missing scenario data does not select an action,
-  "market_citations": array or []; each entry requires citation_id (ASCII letter first, letters/digits/underscore/hyphen, maximum 64 characters), source_id (market|macro|events|market_snapshot|bank_bid|bank_ask), source_quote (verbatim public input retaining the issuer or market subject; personal account assertions require the corresponding account source); context_ref may be omitted or null, otherwise it must exactly match the current context_id. Optional source_start selects the zero-based character offset; optional dimensions must match the source product/currency/unit/side/observed_at/available_at/sampling_granularity. A session-final posting cannot establish an intraday extreme,
-  "risk_review_plan": a separate downside-risk review plan using the same structure, or null; monitoring promised in prose must have structured conditions,
-  "reentry_price": number below the current price for a tactical exit, in the asset's quote currency and unit; null is allowed for stop_loss / concentration or risk_reduction / thesis_invalidated / liquidity_need exits and other non-tactical actions,
-  "reentry_condition": tactical reentry condition; null is allowed for stop_loss / concentration or risk_reduction / thesis_invalidated / liquidity_need exits and other non-tactical actions,
-  "expected_path": path evidence for tactical reentry; null is allowed for non-tactical actions,
-  "memo": "multi-paragraph qualitative analysis; personal funds, position quantities, cost and PnL belong only in their typed fields/backend tables, never free prose. Market percentages and RSI may be described. Currency-valued market reports belong only in verbatim market_citations.source_quote; memo/support/counterevidence refer to [citation_id] without repeating those monetary figures"
-}
-Market citations prove quotation existence only, not truth, freshness or evidence independence. They cannot become native position quotes, account arithmetic, user authority or trade/learning permission. Do not cite account context, analyst model opinions or generated plans. Use [] without a source catalog; never invent a source or turn a cited number into a personal financial amount.
-All rules above still apply (sanity checks / TRIM constraints / concentration / input failure remains unknown and is qualified separately, not evidence for a market HOLD) -- they are just carried in the JSON fields.""",
-    )).replace("suggested_alloc_cny", f"suggested_alloc_{base_currency().lower()}")
+
+    schema = """{
+  "verdict": "HOLD",
+  "confidence": 0.6,
+  "dominant_view": "quant",
+  "suggested_alloc_cny": 0,
+  "trim_reason": null,
+  "exit_intent": null,
+  "hold_reason": "maintain_position",
+  "market_assessment": {"event":"terminal_return","direction":"uncertain","horizon":"20d","support":"…","counterevidence":"…","execution_data_gaps":"…"},
+  "alternatives": [
+    {"kind":"HOLD_EXISTING","applicability":"applicable","market_evaluation":"mixed","exit_intent":null,"support":"…","counterevidence":"…","constraint_refs":[],"assumptions":[],"data_gaps":[]},
+    {"kind":"ADD","applicability":"unknown","market_evaluation":"mixed","exit_intent":null,"support":"…","counterevidence":"…","constraint_refs":[],"assumptions":[],"data_gaps":[]},
+    {"kind":"REDUCE_RISK","applicability":"unknown","market_evaluation":"mixed","exit_intent":"risk_reduction","support":"…","counterevidence":"…","constraint_refs":[],"assumptions":[],"data_gaps":[]},
+    {"kind":"THESIS_EXIT","applicability":"unknown","market_evaluation":"unknown","exit_intent":"thesis_invalidated","support":"…","counterevidence":"…","constraint_refs":[],"assumptions":[],"data_gaps":[]},
+    {"kind":"TACTICAL_REENTRY","applicability":"unknown","market_evaluation":"unknown","exit_intent":"tactical_reentry","support":"…","counterevidence":"…","constraint_refs":[],"assumptions":[],"data_gaps":[]}
+  ],
+  "holder_direction": {"basis":"unknown","support_citation":null,"counter_citation":null},
+  "market_citations": [],
+  "review_plan": null,
+  "risk_review_plan": null,
+  "scenario_analysis": [],
+  "reentry_price": null,
+  "reentry_condition": null,
+  "expected_path": null,
+  "memo": "…"
+}""".replace("suggested_alloc_cny", f"suggested_alloc_{base_currency().lower()}")
+
+    return bilingual(
+        """输出单个 JSON 对象，无代码围栏或额外文本。顶层只用示例所列字段和本提示明示的可选字段。补充说明放 memo。按本次证据替换示例内容。""",
+        """Return one JSON object with no code fences or surrounding text. Use only the displayed top-level keys and any optional keys explicitly described in this prompt. Put extra explanation in memo. Replace the sample values using the supplied evidence.""",
+    ) + "\n" + schema + "\n" + bilingual(
+        """- verdict 取 BUY / ACCUMULATE / HOLD / TRIM / SELL / UNCLEAR。confidence 是 0 至 1 的数字，dominant_view 取 quant / macro / risk。金额用整数，无法核定填 0，已核定退出金额为负。UNCLEAR 的置信度和金额均为 0。
+- trim_reason 仅在 TRIM 时填 concentration / stop_loss / bearish。hold_reason 仅在 HOLD 时填 maintain_position / wait_for_entry_quote / wait_for_market_evidence / wait_for_edge / user_constraint / data_untrusted。其余用 null。
+- market_assessment 的 direction 取 bullish / bearish / uncertain / unknown。horizon、support、counterevidence、execution_data_gaps 用文本。只有收到登记目标时才可加 forecast_target，逐字复制给定对象。
+- alternatives 必须各有一项 HOLD_EXISTING、ADD、REDUCE_RISK、THESIS_EXIT、TACTICAL_REENTRY。适用时另列 LIQUIDITY_EXIT。applicability 取 applicable / not_applicable / unknown，market_evaluation 取 favorable / unfavorable / mixed / unknown。exit_intent 依次为 null、null、risk_reduction、thesis_invalidated、tactical_reentry，LIQUIDITY_EXIT 用 liquidity_need。每项只用示例中的字段，support 和 counterevidence 写实质依据。constraint_refs 只列已提供的账户字段 ID（例如 account.quantity 或 account.future_cash_need），没有用 []。只有给出 ALLOCATION_REVIEW_JSON 时，所选项补充该期限中的 regret_horizon 和 opportunity_cost（versus、on_recovery、on_failure），并在 support 引用实质市场证据。
+- reentry_price、reentry_condition、expected_path 仅属于顶层。仅当实际选择 tactical_reentry 时填写，买回价用原生报价单位，低于参考价。讨论未选中的择时项时把条件和局限写入该项的 support / counterevidence。其他退出的这三个字段填 null。
+- holder_direction.basis 取 market_only_for_holder / bank_entry_cost / account_specific / unknown。若持有是唯一账户前提，使用 market_only_for_holder。台银已核实的账面成本可另支持有独立市场证据的条件式加仓。需要支持与反证时关联两个不同的有效引用 ID；缺证据填 unknown。
+- market_citations 每条仅填 citation_id、source_id、source_quote。citation_id 以 ASCII 字母开头，可含字母、数字、下划线或连字符，最多 64 字符。source_id 用目录分段名，source_quote 只复制该段中显示的一段完整原文，保留主体和标点。位置和维度由后端绑定，无可引原文用 []。把 [citation_id] 紧跟在它支持的市场陈述后，写在句号内。账户与实施缺口另句写，缺资料写“未提供”，不要推断用户缺什么或重述建议金额。
+- review_plan 和 risk_review_plan 采用前述机会/下行复核结构。scenario_analysis 没有需要计算的场景用 []，否则每项只填 scenario_id、position_ref（准确复制持仓快照 ID）、target_price（数字）、currency、unit、assumption（no_trade）、reason。后端复算，缺少仓位或成本保持未知。
+- memo 用两至四个短段落综合市场证据、实质反证、行动取舍、账户缺口与复核。金额、数量和限额数值（含零）只放对应结构化字段。账户信息未知表示资料未提供。""",
+        """- verdict is BUY / ACCUMULATE / HOLD / TRIM / SELL / UNCLEAR. confidence is a number from 0 to 1. dominant_view is quant / macro / risk. Allocate an integer, zero if unsized, negative for a sized exit. UNCLEAR uses zero confidence and amount.
+- trim_reason is concentration / stop_loss / bearish for TRIM. hold_reason is maintain_position / wait_for_entry_quote / wait_for_market_evidence / wait_for_edge / user_constraint / data_untrusted for HOLD. Use null when inapplicable.
+- market_assessment.direction is bullish / bearish / uncertain / unknown. Write horizon, support, counterevidence and execution_data_gaps as text. Only add forecast_target for a supplied registered target, copying the object exactly.
+- Include each alternative once: HOLD_EXISTING, ADD, REDUCE_RISK, THESIS_EXIT, TACTICAL_REENTRY. Add LIQUIDITY_EXIT when relevant. applicability is applicable / not_applicable / unknown, and market_evaluation is favorable / unfavorable / mixed / unknown. Their exit_intents in order are null, null, risk_reduction, thesis_invalidated, tactical_reentry, and liquidity_need. Use the example's keys and give substantive support and counterevidence for each. Use supplied account field IDs only in constraint_refs (such as account.quantity or account.future_cash_need), or []. If ALLOCATION_REVIEW_JSON is supplied, also give the chosen alternative its regret_horizon from that input and opportunity_cost with versus, on_recovery and on_failure. Cite material market evidence in its support.
+- reentry_price, reentry_condition and expected_path are top-level keys. Fill them only for a chosen tactical_reentry, with a price below the reference in the asset's native quote unit. Discuss an unchosen tactical path in the alternative's support and counterevidence. Use null for the three fields on other exits.
+- holder_direction.basis is market_only_for_holder / bank_entry_cost / account_specific / unknown. Use market_only_for_holder when holding is the only account premise. Verified Bank of Taiwan book cost can also inform a conditional addition independently supported by market evidence. Provide distinct valid citation IDs for material support and counterevidence when needed. Use unknown if evidence is missing.
+- Each market_citations item contains citation_id, source_id and source_quote. citation_id starts with an ASCII letter and uses letters, digits, underscores or hyphens, up to 64 characters. Use the catalog heading for source_id. Copy a contiguous excerpt exactly as displayed for source_quote, including its subject and punctuation. The server binds positions and dimensions. Use [] without an eligible quote. Put [citation_id] immediately after the market claim it supports and before the period. State account and execution gaps in separate sentences as missing inputs. Leave allocation amounts in their typed field.
+- Use the opportunity/risk condition structure above for review_plan and risk_review_plan. Use [] when no scenario needs calculation. Otherwise use scenario_id, position_ref (copy the exact position snapshot ID), target_price (number), currency, unit, assumption (no_trade) and reason. The backend calculates the amounts and keeps missing inputs unknown.
+- Write two to four short memo paragraphs covering market support, material counterevidence, the chosen tradeoff, execution gaps and review. Amounts, quantities and numerical limits, including zero, go in their typed fields. Describe unknown account details as missing inputs.""",
+    )
 
 
 def build_cio_prompt(asset: Dict[str, Any], json_mode: bool = False) -> str:
     """渲染 CIO prompt（含 asset 占位符 + config 阈值条件注入）。
 
-    json_mode=True 追加 JSON 输出段（DeepSeek JSON Output，门控见 utils.llm.supports_json_output）。
+    按调用模式仅渲染一种输出契约。
     """
     from openinvest.core.config import load_config
     asset_name = asset.get("display_name", asset.get("symbol"))
@@ -328,20 +325,17 @@ def build_cio_prompt(asset: Dict[str, Any], json_mode: bool = False) -> str:
             "Substantive counterevidence can justify HOLD. Weigh the downside avoided by a partial reduction against rebound "
             "participation forfeited. Risk reduction requires no buyback. Advice and review plans grant no trading authority.",
         )
+    prompt = apply_lens_blocks(prompt, "text_output", not json_mode)
     prompt = localize_prompt_output_requirements(prompt)
-    contract = (
-        "Start your first line exactly with `VERDICT:` and fill every required field in order. "
-        "Do not write any prose before the structured fields."
-        if get_invest_lang() == "en"
-        else "第一行必须直接从 `VERDICT:` 开始，并按顺序填写所有必填字段。不要在结构化字段前写任何散文说明。"
-    )
-    prompt = (
-        f"{build_output_language_directive(artifact='analysis memo', keep_verbatim_headers=True)}\n"
-        f"{build_field_value_language_directive()}\n"
-        f"{contract}\n\n{prompt}"
-    )
+    language = build_output_language_directive(artifact="analysis memo", keep_verbatim_headers=not json_mode)
     if json_mode:
-        prompt += _json_output_addendum()
+        prompt = f"{language}\n\n{prompt}\n\n{_json_output_contract()}"
+    else:
+        contract = bilingual(
+            "第一行必须直接从 `VERDICT:` 开始，并按顺序填写所有必填字段。",
+            "Start your first line exactly with `VERDICT:` and fill every required field in order.",
+        )
+        prompt = f"{language}\n{build_field_value_language_directive()}\n{contract}\n\n{prompt}"
     if is_native_bank_gold:
         prompt += "\n\n" + bilingual(
             "台银下一笔挂牌复核：仅当机会裁决为 HOLD、本轮明确决定在首笔新的有效台银双边挂牌到来时复核，"

@@ -1017,7 +1017,8 @@ def load_context(
     expected_ref_supplied = expected_research_bundle_ref is not _ANY_RESEARCH_BUNDLE
     if expected_ref_supplied and expected_research_bundle_ref != (research or {}).get("bundle_ref"):
         raise EvidenceUnavailable("research bundle does not match the requested context")
-    if research is not None and (research["parameters"] or expected_ref_supplied):
+    risk = (research or {}).get("descriptive_risk")
+    if research is not None and (research["parameters"] or risk or expected_ref_supplied):
         from openinvest.core.committee.evidence import research_for_symbol
         from openinvest.services.research_bundle import resolve_research_view
 
@@ -1025,7 +1026,7 @@ def load_context(
         # submission. A corrected review date cannot retroactively justify a prompt.
         cutoffs = [clock]
         prepared_as_of = datetime.fromisoformat(research["as_of"])
-        if research["parameters"] and prepared_as_of != clock:
+        if (research["parameters"] or risk) and prepared_as_of != clock:
             cutoffs.insert(0, prepared_as_of)
         for cutoff in cutoffs:
             current = research_for_symbol(
@@ -1033,9 +1034,11 @@ def load_context(
             )
             if any(current["parameters"].get(key) != field for key, field in research["parameters"].items()):
                 raise EvidenceUnavailable("research parameters expired or lost eligibility after prepare")
+            if risk and current.get("descriptive_risk") != risk:
+                raise EvidenceUnavailable("descriptive risk expired or lost source eligibility after prepare")
         # A fresh request also needs any newly qualified fields.
         if expected_ref_supplied and any(
-            current.get(key) != research.get(key) for key in ("parameters", "status", "reason")
+            current.get(key) != research.get(key) for key in ("parameters", "descriptive_risk", "status", "reason")
         ):
             raise EvidenceUnavailable("research view changed since the cached decision")
     if "context_authority" in payload:
@@ -1508,6 +1511,21 @@ def current_plan_decision(memory_root, symbol):
         return None
     return read_sealed_record(memory_root / ".evidence/decisions" / (head["decision_id"] + ".json"),
                               id_field="decision_id")["payload"]
+
+
+def latest_plan_research_ref(memory_root, symbol):
+    """Read the latest sealed research binding for risk display, independent of advice."""
+    head = _read_order(_sequence_path(memory_root, symbol)).get("head")
+    if not head:
+        return None
+    decision = read_sealed_record(memory_root / ".evidence/decisions" / (head["decision_id"] + ".json"),
+                                  id_field="decision_id")["payload"]
+    context = read_sealed_record(memory_root / ".evidence/contexts" / (decision["context_id"] + ".json"),
+                                 id_field="context_id")["payload"]
+    if decision["symbol"] != symbol or context["symbol"] != symbol:
+        raise EvidenceIntegrityError("action plan research binding belongs to a different symbol")
+    research = context["inputs"].get("research_view")
+    return research["bundle_ref"] if research else None
 
 
 def latest_display_decision(memory_root, symbol, *, for_continuation=False):
