@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.69.0](https://github.com/longsizhuo/openInvest/compare/v0.68.10...v0.69.0) (2026-12-07)
+
+
+### Features
+
+* **calc,committee:** unify per-leg cashflow math and six-stage decision clock ([e5959c3](https://github.com/longsizhuo/openInvest/commit/e5959c34d8d8231e56dd48c5b727a97e92307a8e))
+* **calc,research:** add multi-horizon counterfactual regret scorer and rescore archived traces ([6ca9016](https://github.com/longsizhuo/openInvest/commit/6ca9016c9882b0c406158b6de3e868392db2c260))
+* **calc,research:** derive endogenous friction and regime horizons for regret scoring ([9941caf](https://github.com/longsizhuo/openInvest/commit/9941cafad4d1a924f96ce4bf5fcb205afd4c53f3))
+* **calc,services:** add portfolio risk, risk budget, and target-vol rebalance ([1b16b51](https://github.com/longsizhuo/openInvest/commit/1b16b51b2156de915b8f908adec162146121db87))
+* **committee,calc:** add contrarian news-reaction evidence and symmetric regret calibration ([19b7420](https://github.com/longsizhuo/openInvest/commit/19b7420dc5e07248d42d6aa51757ed610032b035))
+* **committee:** bind decisions and review plans to verified evidence ([c657164](https://github.com/longsizhuo/openInvest/commit/c65716493295ea5d1bb0b3b2c11975cf4e5f5696))
+* **committee:** distinguish unknown account facts and scope claim citations ([fba919c](https://github.com/longsizhuo/openInvest/commit/fba919c3a8a3092dd1926708645828d27f5b9ec6))
+* **events,calc:** add bilingual FinBERT news sentiment scorer and contrarian replay benchmark ([c0075ef](https://github.com/longsizhuo/openInvest/commit/c0075efa424b28e8e8aaa1ef7676e0b2fb871a78))
+* **ledger,mcp:** separate decision feedback from execution evidence with immutable decision_id ([946e127](https://github.com/longsizhuo/openInvest/commit/946e12778299964ec3a30e7f9e9b6c3042d8e42c))
+* **market:** qualify price feeds and propagate source failures ([fc3659f](https://github.com/longsizhuo/openInvest/commit/fc3659f417d532802dbf5716e51601edb08bb906))
+* **research:** add Chronos-Bolt and Alpha158/LightGBM price models with OOS benchmark ([070ddbc](https://github.com/longsizhuo/openInvest/commit/070ddbcadf787d1d367b8af0a59a3334d7020ebd))
+* **research:** add point-in-time quant distribution publisher for signed research bundles ([0eb3536](https://github.com/longsizhuo/openInvest/commit/0eb35364b2b6c00f21688bfa3afc2d056046ba69))
+* **research:** add signed research bundle delivery, dual-entry resolver, and constrained plan ([b94d3fb](https://github.com/longsizhuo/openInvest/commit/b94d3fbd39b4ba77770b1dd7654c1a25f3e04356))
+* **research:** unify internal quant trio with external open-source models and statistical gates ([bf87749](https://github.com/longsizhuo/openInvest/commit/bf8774927762f05c08d956e9f9cd9c360fb5f367))
+* **services,committee:** add read-only Jawz macro/health committee sample ([b8bd254](https://github.com/longsizhuo/openInvest/commit/b8bd2549af7a62a44da711acec4c386c05ef87a1))
+* **user-alpha,action-plan:** add beginner action plan and behavior-gap scoreboard across CLI, MCP, and Web API ([f5c9582](https://github.com/longsizhuo/openInvest/commit/f5c95820ca5696f9c29c6ea9d88da19bb9bbefef))
+
+
+### Bug Fixes
+
+* **api:** expose qualified decisions across MCP and web clients ([51ffe30](https://github.com/longsizhuo/openInvest/commit/51ffe300c7346e25d9c25ff73138f7d12c7e32f1))
+* **ci:** update moved wiki links to openInvest-docs and run fresh-deps in isolation ([cfd90f0](https://github.com/longsizhuo/openInvest/commit/cfd90f0372f034e59bc6aacd9195fda949148f70))
+* **market:** preserve gold quote units and price observation windows ([af9f818](https://github.com/longsizhuo/openInvest/commit/af9f818898796c57dca0a6445503fbe1d0ded234))
+* **notifications:** preserve signal delivery state across failures and retries ([3578349](https://github.com/longsizhuo/openInvest/commit/3578349300f1a875f435177321b70aa71f6f2203))
+* **plugin:** isolate Hermes digest environment and require cron opt-in ([95a516d](https://github.com/longsizhuo/openInvest/commit/95a516deb294a67ff60942eb1768edbb105020db))
+* **plugin:** retain a private temp directory in Windows digest launches ([8083a1d](https://github.com/longsizhuo/openInvest/commit/8083a1d97e26c9c089fd931102a2ec2f226b5890))
+
+
+### Docs
+
+* mount openInvest-docs as optional git submodule ([#621](https://github.com/longsizhuo/openInvest/issues/621)) ([b67d4d9](https://github.com/longsizhuo/openInvest/commit/b67d4d9ed5aa3c9023c372b2dafbe2ea2485cc1b))
+* simplify READMEs and split heavy docs to openInvest-docs ([#620](https://github.com/longsizhuo/openInvest/issues/620)) ([7115c41](https://github.com/longsizhuo/openInvest/commit/7115c41b3eb35aa0f19dcc563fd9255a1a458525))
+* surface public website & docs repo in READMEs and sync submodule ([#622](https://github.com/longsizhuo/openInvest/issues/622)) ([d98ee17](https://github.com/longsizhuo/openInvest/commit/d98ee17afeb6721fa9ec03e429ed147fba616482))
+
 ## [0.68.10](https://github.com/longsizhuo/openInvest/compare/v0.68.9...v0.68.10) (2026-11-09)
 
 
