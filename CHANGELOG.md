@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.70.0](https://github.com/longsizhuo/openInvest/compare/v0.69.2...v0.70.0) (2026-12-08)
+
+
+### Features
+
+* **plugin:** switch plugin .mcp.json and PyPI/marketplace manifests to Hosted MCP ([620d6bb](https://github.com/longsizhuo/openInvest/commit/620d6bbfca0f7ed385c1c6cc24dd50cf68ae5d32))
+
 ## [0.69.2](https://github.com/longsizhuo/openInvest/compare/v0.69.1...v0.69.2) (2026-12-08)
 
 
