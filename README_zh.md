@@ -4,7 +4,7 @@
 
 # openInvest
 
-**面向 AI Agent 的自托管投资决策引擎——强制信息隔离、多轮交叉质询，并保留完整可审计的决策记录。**
+**面向 AI Agent 的投资决策引擎——托管 MCP 1 分钟 OAuth 接入，强制信息隔离、多轮交叉质询，并保留完整可审计的决策记录。**
 
 [![Python](https://img.shields.io/badge/Python-3.13+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20Hermes%20%7C%20OpenClaw-informational)](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/20-agent-usage-tutorial.md)
@@ -22,21 +22,66 @@ openInvest 旨在赋能 Claude Code、Codex、Hermes、OpenClaw 等个人 Agent�
 
 ---
 
-## 快速开始
+## 快速开始 — 托管 MCP（推荐）
 
-### 1. 连接托管 MCP（推荐）
-
-打开[连接 MCP](https://openinvest.involutionhell.com/connect/)，在客户端添加以下 Streamable HTTP 地址并通过 OAuth 登录：
+无需本地安装 Python、`uv` 或配置 API Key。通过 **Streamable HTTP** 添加端点并用 Google / GitHub 1 分钟完成 OAuth 登录，即可在多端共享个人账本与决策审计记录：
 
 ```text
 https://openinvest.involutionhell.com/mcp
 ```
 
-推理由你的 Agent 完成，服务端负责保存个人账本与决策记录。详见[接入教程](https://openinvest.involutionhell.com/docs/zh/hosted-mcp)与[隐私政策](https://openinvest.involutionhell.com/docs/zh/privacy)。托管账本长期保存。网页告知后，研究记录默认开启，可将去标识化金额及币种用于训练。可在账户设置中关闭记录，保存和删除规则见隐私政策。
+**1. 在你的 AI 客户端中添加端点**
 
-### 2. 本地插件或 MCP
+```bash
+# Claude Code（添加后执行 /mcp 完成 OAuth 登录）
+claude mcp add --transport http openinvest https://openinvest.involutionhell.com/mcp
 
-插件可使用已有 MCP 连接。选择本地部署时，账本保存在自己的设备上。若客户端已连接多个账本，请选择要使用的账本。
+# Codex（按浏览器提示完成 OAuth 授权）
+codex mcp add openinvest --url https://openinvest.involutionhell.com/mcp
+```
+
+<details>
+<summary>Cursor、ChatGPT、Hermes 及 Bearer Token 客户端配置</summary>
+
+**Cursor / 通用 Streamable HTTP MCP JSON**
+
+```json
+{
+  "mcpServers": {
+    "openinvest": {
+      "url": "https://openinvest.involutionhell.com/mcp"
+    }
+  }
+}
+```
+
+**Hermes（`config.yaml`）**
+
+```yaml
+mcp_servers:
+  openinvest:
+    url: https://openinvest.involutionhell.com/mcp
+    auth: oauth
+```
+
+**ChatGPT** — 在 ChatGPT Plugins 中选择 **Add → Add custom MCP server**，填入 `https://openinvest.involutionhell.com/mcp`，选择 **OAuth** 并完成授权。
+
+不支持 OAuth 的客户端可在[账户设置](https://openinvest.involutionhell.com/account/?view=settings)生成个人访问令牌（Personal Access Token）。完整客户端指南见[托管 MCP 接入教程](https://openinvest.involutionhell.com/docs/zh/hosted-mcp)。
+
+</details>
+
+**2. OAuth 登录并初始化账本**
+
+1. 打开[连接 MCP](https://openinvest.involutionhell.com/connect/)用 Google 或 GitHub 登录（或在客户端拉起浏览器时直接完成 OAuth 授权）。
+2. 在对话里直接发送第一句指令：
+   > 检查 openInvest 的初始化状态；如果需要新建账本，请先问我使用什么基准币种。
+
+推理由你的 Agent 完成，服务端负责持久保存个人账本与决策审计记录。数据保留、删除与研究记录开关可在[账户设置](https://openinvest.involutionhell.com/account/?view=settings)与[隐私政策](https://openinvest.involutionhell.com/docs/zh/privacy)中随时管理。
+
+<details>
+<summary>进阶：本地自托管与 GitHub Actions（仅适合需要完全离线部署的开发者）</summary>
+
+**本地插件或 stdio MCP**
 
 ```bash
 # Claude Code
@@ -53,15 +98,17 @@ hermes plugins install openinvest --enable
 # OpenClaw
 openclaw plugins install clawhub:openinvest
 
-# 本地 MCP
+# 本地 stdio MCP
 claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest-mcp
 ```
 
 完整自托管部署及 LLM 配置（默认 DeepSeek，支持任意 OpenAI 兼容接口）见 [docs/QUICK_START.md](docs/QUICK_START.md) 与 [docs/wiki/22-configuration.md](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/22-configuration.md)。
 
-### 3. Serverless 自托管（GitHub Actions）
+**Serverless 自托管（GitHub Actions）**
 
 将本仓库 Fork 为 **Private**（工作流会将持仓与决议提交回仓库，**设为 Public 会泄露财务隐私**）。在本地初始化 `memory/` 并推送（`git add -f memory/`），在仓库 Secrets 中配置 `LLM_API_KEY`（或 `DEEPSEEK_API_KEY`）、`EMAIL_SENDER`、`EMAIL_PASSWORD` 和 `DIGEST_EMAIL_TO`，然后启用 `daily-report` 工作流即可（默认每天北京时间 10:00 自动运行）。
+
+</details>
 
 ---
 

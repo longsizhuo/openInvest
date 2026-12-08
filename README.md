@@ -4,7 +4,7 @@
 
 # openInvest
 
-**A self-hosted investment decision engine for AI agents, with strict information isolation, cross-challenge debate, and an auditable decision trail.**
+**An investment decision engine for AI agents — connect in 1 minute via Hosted MCP, with strict information isolation, cross-challenge debate, and an auditable decision trail.**
 
 [![Python](https://img.shields.io/badge/Python-3.13+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20Hermes%20%7C%20OpenClaw-informational)](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/20-agent-usage-tutorial.md)
@@ -22,21 +22,68 @@ openInvest powers existing personal agents (Claude Code, Codex, Hermes, OpenClaw
 
 ---
 
-## Quick Start
+## Quick Start — Hosted MCP (Recommended)
 
-### 1. Hosted MCP (Recommended)
-
-Add the Streamable HTTP endpoint to your agent client and sign in via OAuth at [Connect MCP](https://openinvest.involutionhell.com/connect/):
+Zero local Python, `uv`, or API keys required. Connect over **Streamable HTTP** with 1-minute OAuth sign-in (Google or GitHub) and share your portfolio ledger and decision trail across devices:
 
 ```text
 https://openinvest.involutionhell.com/mcp
 ```
 
-Your agent runs the reasoning; the service persists your ledger and decision trail. See the [client guide](https://openinvest.involutionhell.com/docs/hosted-mcp) and [privacy policy](https://openinvest.involutionhell.com/docs/privacy) for retention and deletion options. Hosted ledgers are retained long term. After the notice, research recording defaults on and can include de-identified amounts and currencies for training. You can disable it in account settings.
+**1. Add the endpoint to your AI client**
 
-### 2. Local Plugin or MCP
+```bash
+# Claude Code (then run /mcp to complete OAuth sign-in)
+claude mcp add --transport http openinvest https://openinvest.involutionhell.com/mcp
 
-The plugin can use your existing MCP connection. Choose a local deployment to keep the ledger on your machine and select the intended ledger if you have several connections.
+# Codex (complete browser OAuth when prompted)
+codex mcp add openinvest --url https://openinvest.involutionhell.com/mcp
+```
+
+<details>
+<summary>Cursor, ChatGPT, Hermes &amp; Bearer-token clients</summary>
+
+**Cursor / Generic Streamable HTTP MCP JSON**
+
+```json
+{
+  "mcpServers": {
+    "openinvest": {
+      "url": "https://openinvest.involutionhell.com/mcp"
+    }
+  }
+}
+```
+
+**Hermes (`config.yaml`)**
+
+```yaml
+mcp_servers:
+  openinvest:
+    url: https://openinvest.involutionhell.com/mcp
+    auth: oauth
+```
+
+**ChatGPT** — In ChatGPT Plugins, choose **Add → Add custom MCP server**, enter `https://openinvest.involutionhell.com/mcp`, select **OAuth**, and authorize.
+
+For clients without OAuth support, generate a personal access token in [Account Settings](https://openinvest.involutionhell.com/account/?view=settings). Full setup instructions: [Hosted MCP Guide](https://openinvest.involutionhell.com/docs/hosted-mcp).
+
+</details>
+
+**2. Sign in & initialize**
+
+1. Open [Connect MCP](https://openinvest.involutionhell.com/connect/) and sign in with Google or GitHub (or finish OAuth directly when your client opens the browser).
+2. Send your agent your first prompt:
+   > Check openInvest's setup state. If a ledger is needed, ask me which base currency to use.
+
+Your agent runs the reasoning; openInvest persists your ledger and auditable decision trail. Data retention, deletion, and research-recording preferences can be managed anytime in [Account Settings](https://openinvest.involutionhell.com/account/?view=settings) and the [Privacy Policy](https://openinvest.involutionhell.com/docs/privacy).
+
+<details>
+<summary>Advanced: Local Self-Hosting &amp; Serverless (GitHub Actions)</summary>
+
+Only needed if you want to keep the ledger fully on your own machine or run unattended via a private GitHub repository.
+
+**Local Plugin or stdio MCP**
 
 ```bash
 # Claude Code
@@ -53,15 +100,17 @@ hermes plugins install openinvest --enable
 # OpenClaw
 openclaw plugins install clawhub:openinvest
 
-# Any local MCP client
+# Any local stdio MCP client
 claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest-mcp
 ```
 
 For full self-hosting setup and LLM provider configuration (DeepSeek by default, or any OpenAI-compatible API), see [docs/QUICK_START.md](docs/QUICK_START.md) and [docs/wiki/22-configuration.md](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/22-configuration.md).
 
-### 3. Serverless (GitHub Actions)
+**Serverless (GitHub Actions)**
 
 Fork this repository as **Private** (workflow commits holdings and verdicts back to the repo—a public fork will leak your financial data). Initialize `memory/` locally (`git add -f memory/`), add `LLM_API_KEY` (or `DEEPSEEK_API_KEY`), `EMAIL_SENDER`, `EMAIL_PASSWORD`, and `DIGEST_EMAIL_TO` to repository Secrets, then enable the `daily-report` workflow (runs daily at 10:00 CST).
+
+</details>
 
 ---
 
