@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.longsizhuo/openinvest",
   "title": "openInvest",
-  "description": "Hosted MCP investment runtime for AI agents — isolated LLM investment committee, persistent portfolio ledger, and auditable decision accounting",
+  "description": "Hosted MCP investment committee, portfolio ledger, and auditable decisions for AI agents.",
   "websiteUrl": "https://openinvest.involutionhell.com",
   "icons": [
     {
