@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.70.1](https://github.com/longsizhuo/openInvest/compare/v0.70.0...v0.70.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **registry:** shorten MCP server description ([18ce6bd](https://github.com/longsizhuo/openInvest/commit/18ce6bdd0b93203e979ae4b2e349e5b6969ebd01))
+
 ## [0.70.0](https://github.com/longsizhuo/openInvest/compare/v0.69.2...v0.70.0) (2026-12-08)
 
 
