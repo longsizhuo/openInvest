@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.69.2](https://github.com/longsizhuo/openInvest/compare/v0.69.1...v0.69.2) (2026-12-08)
+
+
+### Docs
+
+* prioritize Hosted MCP in README/llms-install and add server.json icon/websiteUrl ([8f47063](https://github.com/longsizhuo/openInvest/commit/8f4706391d421313685b76e9fe68c91b7db25550))
+
 ## [0.69.1](https://github.com/longsizhuo/openInvest/compare/v0.69.0...v0.69.1) (2026-12-07)
 
 
