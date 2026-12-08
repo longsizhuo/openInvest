@@ -1,11 +1,11 @@
 {
   "name": "invest",
-  "description": "Portfolio ledger, market data and Agent-run investment research. Use the selected MCP connection; official remote connection is recommended, with local deployment optional.",
+  "description": "Hosted MCP investment committee, portfolio ledger, and market data for AI agents (https://openinvest.involutionhell.com/mcp via 1-minute OAuth; optional local self-hosting available).",
   "author": {
     "name": "longsizhuo",
     "url": "https://github.com/longsizhuo"
   },
-  "homepage": "https://github.com/longsizhuo/openInvest",
+  "homepage": "https://openinvest.involutionhell.com",
   "repository": "https://github.com/longsizhuo/openInvest",
   "license": "MIT",
   "keywords": [
