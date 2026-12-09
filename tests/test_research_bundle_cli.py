@@ -75,10 +75,11 @@ def test_local_ref_reaches_both_cli_runners_despite_same_day_cache(tmp_path, mon
     assert calls == [ref, ref]
 
 
-def test_legacy_remote_cannot_drop_asked_for_bundle(tmp_path, monkeypatch):
+@pytest.mark.parametrize('command', ['run_committee', 'prepare_committee'])
+def test_legacy_remote_cannot_drop_asked_for_bundle(tmp_path, monkeypatch, command):
     monkeypatch.setattr(remote_dispatch, '_request', lambda *a, **kw: pytest.fail('unexpected remote request'))
     with pytest.raises(SystemExit):
-        remote_dispatch.maybe_dispatch_remote(argparse.Namespace(cmd='run_committee', research_bundle_ref=tmp_path / 'ref'))
+        remote_dispatch.maybe_dispatch_remote(argparse.Namespace(cmd=command, research_bundle_ref=tmp_path / 'ref'))
     assert not remote_dispatch.maybe_dispatch_remote(argparse.Namespace(cmd='research_bundle'))
 
 

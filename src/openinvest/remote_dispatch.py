@@ -187,7 +187,14 @@ def _h_strategy(_: argparse.Namespace) -> None:
     _print_response_or_die(_request("GET", "/api/skill/strategy"))
 
 
-def _h_user_action_plan(_: argparse.Namespace) -> None:
+def _reject_remote_research_ref(args: argparse.Namespace, tool: str) -> None:
+    if getattr(args, "research_bundle_ref", None) is not None:
+        _die({"status": "error", "error": f"旧版 REST 的 {tool} 不支持 --research-bundle-ref",
+              "hint": f"在缓存研究包的实例运行 CLI，或将该引用传给该实例的 MCP {tool} 工具。"})
+
+
+def _h_user_action_plan(args: argparse.Namespace) -> None:
+    _reject_remote_research_ref(args, "user_action_plan")
     _print_response_or_die(_request("GET", "/api/user_action_plan", timeout=120))
 
 
@@ -321,6 +328,7 @@ def _h_delete_holding(args: argparse.Namespace) -> None:
 
 
 def _h_prepare_committee(args: argparse.Namespace) -> None:
+    _reject_remote_research_ref(args, "prepare_committee")
     # prepare 在 hub 拉 2y 行情 + 事实块，秒级到几十秒
     _print_response_or_die(_request(
         "POST", "/api/committee/prepare",
@@ -406,6 +414,7 @@ def _h_run_committee(args: argparse.Namespace) -> None:
 
     LLM key 只在 hub 的 .env；进度打 stderr，最终 JSON 打 stdout。
     """
+    _reject_remote_research_ref(args, "run_committee")
     symbol = args.symbol
     safe_sym = safe_symbol(symbol)
 
@@ -563,9 +572,6 @@ def maybe_dispatch_remote(args: argparse.Namespace) -> bool:
     cmd = getattr(args, "cmd", None) or ""
     if cmd in LOCAL_WHITELIST:
         return False
-    if getattr(args, "research_bundle_ref", None) is not None:
-        _die({"status": "error", "error": "旧版 REST 转发不支持本地研究包引用",
-              "hint": "在缓存研究包的实例运行 CLI，或将该实例的研究包引用传给其 MCP 委员会工具。"})
     if cmd in DISABLED:
         err, hint = DISABLED[cmd]
         _die({"status": "error", "error": err, "hint": hint})

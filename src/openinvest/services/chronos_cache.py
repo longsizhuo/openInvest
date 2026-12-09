@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 CHRONOS_CACHE_SOURCE = "chronos_cache"
 _SOURCE = "chronos_bolt"
 _MISSING = "chronos_bolt_missing"
+_NEGATIVE_TTL = timedelta(days=1)
 _CACHE_ERRORS = (sqlite3.Error, OSError, json.JSONDecodeError)
 _HISTORY_ERRORS = (*MARKET_TRANSPORT_ERRORS, YFException, ValueError, TypeError, KeyError, AttributeError)
 _LISTING = re.compile(r"\^?[A-Z0-9][A-Z0-9._=+-]*", re.ASCII)
@@ -72,13 +73,17 @@ def _cache_symbol(symbol: str, kind: str | None) -> str:
     return symbol
 
 
-def _cached(cache: MarketCache, symbol: str, at: datetime) -> ChronosLookup:
-    # Unsupported labels can come from a private ledger. Store only their key digest on a miss.
-    missing = cache.get(_MISSING, sha256(symbol.encode()).hexdigest(), revision=CHRONOS_REVISION, at=at)
+def _cached(cache: MarketCache, symbol: str, at: datetime, *, bar_date: str | None = None) -> ChronosLookup:
+    # Keep invalidations visible beyond their retry windows so older bands cannot resurface.
+    missing = cache.latest(_MISSING, sha256(symbol.encode()).hexdigest(), CHRONOS_REVISION,
+                           at=at, include_expired=True)
     if missing is not None:
-        return ChronosLookup("negative_hit", missing["reason"])
-    record = cache.latest(_SOURCE, symbol, CHRONOS_REVISION, at=at)
-    return ChronosLookup("hit", record=record) if record else ChronosLookup("miss")
+        retry_at = missing.value.get("retry_at", missing.expires_at)
+        if at.timestamp() < retry_at:
+            return ChronosLookup("negative_hit", missing.value["reason"])
+    record = cache.latest(_SOURCE, symbol, CHRONOS_REVISION, at=at, scope_prefix=bar_date,
+                          after=missing.stored_at if missing else None)
+    return ChronosLookup("hit", record=record.value) if record else ChronosLookup("miss")
 
 
 def lookup_chronos_risk(symbol: str, *, kind: str | None = None, as_of: datetime | None = None,
@@ -130,16 +135,20 @@ def _fill(cache, symbol, model, *, refresh):
             close, input_as_of, currency, basis = _daily_closes(symbol)
         except _UnusableHistory as exc:
             reason = str(exc)
-            cache.put(_MISSING, key, {"reason": reason}, revision=CHRONOS_REVISION, ttl=timedelta(days=1))
+            observed = utc_now()
+            marker = {"reason": reason, "retry_at": (observed + _NEGATIVE_TTL).timestamp()}
+            # Unsupported private labels are represented only by their digest.
+            cache.put(_MISSING, key, marker, scope=observed.isoformat(timespec="microseconds"),
+                      revision=CHRONOS_REVISION, at=observed)
             return ChronosLookup("negative_cached", reason)
         except _HISTORY_ERRORS as exc:
             log.warning("Chronos daily history unavailable (%s)", type(exc).__name__)
             return ChronosLookup("unavailable", "history_source_error")
 
         bar_date = close.index[-1].date().isoformat()
-        record = cache.get(_SOURCE, symbol, scope=bar_date, revision=CHRONOS_REVISION)
-        if record is not None:
-            return ChronosLookup("hit", record=record)
+        matching = _cached(cache, symbol, utc_now(), bar_date=bar_date)
+        if matching.status != "miss":
+            return matching
         try:
             windows = _risk_windows(model(), close, input_as_of)
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
@@ -161,7 +170,9 @@ def _fill(cache, symbol, model, *, refresh):
                 "calibration_method": "nonoverlapping_rolling_origins_on_retrieved_daily_vintage",
             },
         }
-        cache.put(_SOURCE, symbol, record, scope=bar_date, revision=CHRONOS_REVISION, at=generated)
+        # Keep the previous vintage queryable when the same bar is revalidated after an invalidation.
+        scope = f"{bar_date}/{generated.isoformat(timespec='microseconds')}"
+        cache.put(_SOURCE, symbol, record, scope=scope, revision=CHRONOS_REVISION, at=generated)
         return ChronosLookup("warmed", record=record)
 
 

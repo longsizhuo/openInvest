@@ -1,6 +1,7 @@
 """Completed closes and isolated cache projections through the ordinary account entry points."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 import json
 import os
 
@@ -161,6 +162,58 @@ def test_negative_entry_suppresses_an_older_band(daily_market, fake_model):
     skipped = chronos_cache.lookup_chronos_risk("AAA")
     assert skipped.status == "negative_hit" and skipped.research_view("AAA") is None
     assert fetches == ["AAA", "AAA"] and len(fake_model) == 1
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_historical_lookup_keeps_negative_boundary_after_expiry_and_refill(daily_market, fake_model, legacy, monkeypatch):
+    now, tape, _ = daily_market
+    cache = market_cache.MarketCache()
+    lookup = chronos_cache.lookup_chronos_risk
+    warm = chronos_cache.warm_chronos_cache
+    before = now[0]
+    assert warm(["AAA"])["AAA"]["status"] == "warmed"
+    original = lookup("AAA").record
+    now[0] += timedelta(days=1)
+    if legacy:
+        # The previous release wrote a single TTL row per ticker.
+        cache.put("chronos_bolt_missing", sha256(b"AAA").hexdigest(), {"reason": "no_daily_history"},
+                  revision=chronos_cache.CHRONOS_REVISION, ttl=timedelta(days=1))
+    else:
+        tape[0] = pd.DataFrame()
+        assert warm(["AAA"])["AAA"]["status"] == "negative_cached"
+    blocked_at = now[0] + timedelta(hours=6)
+    now[0] = blocked_at
+    negative = {"status": "negative_hit", "reason": "no_daily_history"}
+    assert lookup("AAA", as_of=blocked_at).summary() == negative
+
+    now[0] += timedelta(days=1)
+    expired_at = now[0]
+    cache.put("equibles_prices", "XSHG:600519", {"fixture": "unrelated"}, ttl=timedelta(days=1))
+    assert lookup("AAA", as_of=blocked_at).summary() == negative
+    assert lookup("AAA", as_of=expired_at).summary() == {"status": "miss"}
+    assert lookup("AAA").record is None
+
+    # Even a revision of the same completed bar needs a new validated vintage.
+    now[0] += timedelta(seconds=1)
+    tape[0] = _bars()
+    tape[0].iat[-1, 1] *= 1.01
+    if legacy:
+        monkeypatch.setenv("OPENINVEST_CHRONOS_ON_DEMAND", "1")
+        result = lookup("AAA", allow_on_demand=True).summary()
+    else:
+        result = warm(["AAA"])["AAA"]
+    assert result == {"status": "warmed", "last_closed_bar_date": "2026-12-07"}
+    refreshed = lookup("AAA").record
+    assert refreshed["descriptive_risk"]["source_fingerprint"] != original["descriptive_risk"]["source_fingerprint"]
+    assert len(fake_model) == 2
+    assert lookup("AAA", as_of=before).record == original
+    assert lookup("AAA", as_of=blocked_at).summary() == negative
+    assert lookup("AAA", as_of=expired_at).record is None
+
+    now[0] += timedelta(days=1)
+    tape[0] = _bars(periods=10)
+    assert warm(["AAA"])["AAA"]["reason"] == "insufficient_history"
+    assert lookup("AAA", as_of=blocked_at).summary() == negative
 
 
 def test_cli_warms_public_symbols_and_skips_non_listings(daily_market, fake_model, capfd):

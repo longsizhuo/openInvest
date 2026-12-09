@@ -86,6 +86,37 @@ def test_status_routes_to_skill_status(recorder, capfd):
     assert _out_json(capfd) == payload
 
 
+@pytest.mark.parametrize("entry", ["cli", "handler"])
+def test_remote_action_plan_rejects_explicit_bundle_before_http(recorder, capfd, monkeypatch, tmp_path, entry):
+    from openinvest import cli
+
+    ref_path = tmp_path / "ref.json"
+    ref_path.write_text('{"universe_id":"public-us","version":"v1"}', encoding="utf-8")
+    command = ["user_action_plan", "--research-bundle-ref", str(ref_path)]
+    with pytest.raises(SystemExit) as exc:
+        if entry == "cli":
+            monkeypatch.setattr(sys, "stdout", sys.stdout)
+            monkeypatch.setattr(sys, "argv", ["openinvest", *command])
+            cli.main()
+        else:
+            rd._h_user_action_plan(cli.build_parser().parse_args(command))
+    assert exc.value.code == 1
+    assert recorder["calls"] == []
+    error = _out_json(capfd)
+    assert error["status"] == "error" and "--research-bundle-ref" in error["error"]
+    assert "user_action_plan" in error["hint"]
+
+
+def test_remote_action_plan_without_bundle_uses_existing_get(recorder, capfd):
+    url = f"{BASE}/api/user_action_plan"
+    payload = {"status": "blocked", "rows": []}
+    recorder["routes"][f"GET {url}"] = FakeResponse(200, payload)
+
+    assert rd.maybe_dispatch_remote(Namespace(cmd="user_action_plan")) is True
+    assert [(call["method"], call["url"]) for call in recorder["calls"]] == [("GET", url)]
+    assert _out_json(capfd) == payload
+
+
 def test_history_passes_n_param(recorder, capfd):
     recorder["routes"][f"GET {BASE}/api/skill/history"] = FakeResponse(
         200, {"recent_trades": [], "recent_debates": []})

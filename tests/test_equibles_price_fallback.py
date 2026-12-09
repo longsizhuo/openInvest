@@ -12,6 +12,7 @@ import pytest
 
 import openinvest.utils.equibles as eq
 import openinvest.utils.exchange_fee as ef
+from openinvest.services.market_cache import MarketCache
 
 _TABLE = """Daily prices for XSHG:600519 (Kweichow Moutai Co.,Ltd.), quoted in CNY:
 
@@ -177,6 +178,35 @@ def test_prices_ttl_can_expire_before_utc_day_rollover(key, monkeypatch):
     now[0] += timedelta(seconds=1)
     eq.fetch_daily_prices("600519.SS", "2026-06-01")
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("closes", [("NaN", "N/A"), ("0", "-1"), ("inf", "-inf")])
+def test_invalid_closes_never_fill_positive_price_cache(key, monkeypatch, closes):
+    now = datetime(2026, 6, 27, tzinfo=UTC)
+    monkeypatch.setattr(eq, "utc_now", lambda: now)
+    text = _TABLE.replace("| 1212.10 |", f"| {closes[0]} |").replace("| 1168.63 |", f"| {closes[1]} |")
+    calls = []
+    _fake_tool(monkeypatch, calls, text)
+
+    assert eq.fetch_daily_prices("600519.SS", "2026-06-01") is None
+    assert MarketCache().get("equibles_prices", "XSHG:600519", scope="2026-06-01", revision="2026-06-27", at=now) is None
+    _fake_tool(monkeypatch, calls, _TABLE.replace("| 1168.63 |", "| NaN |", 1))
+    assert eq.fetch_daily_prices("600519.SS", "2026-06-01")["Close"].iloc[0] == pytest.approx(1212.10)
+    assert eq.fetch_daily_prices("600519.SS", "2026-06-01") is not None
+    assert len(calls) == 2
+
+
+def test_daily_prices_refresh_an_invalid_preexisting_cache_entry(key, monkeypatch):
+    now = datetime(2026, 6, 27, tzinfo=UTC)
+    monkeypatch.setattr(eq, "utc_now", lambda: now)
+    old_text = _TABLE.replace("| 1212.10 |", "| NaN |").replace("| 1168.63 |", "| NaN |")
+    MarketCache().put("equibles_prices", "XSHG:600519", {"text": old_text, "retrieved_at_utc": now.isoformat()},
+                      scope="2026-06-01", revision="2026-06-27", at=now, ttl=timedelta(days=1))
+    calls = []
+    _fake_tool(monkeypatch, calls)
+    result = eq.fetch_daily_prices("600519.SS", "2026-06-01")
+    assert result["Close"].iloc[0] == pytest.approx(1212.10)
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("tool_error", [False, True])

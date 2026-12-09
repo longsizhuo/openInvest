@@ -158,7 +158,9 @@ def fetch_daily_prices(symbol: str, start: str) -> Optional[pd.DataFrame]:
                 return None
             cached = cache.get("equibles_prices", mic, scope=start, revision=day, at=now)
             if cached is not None:
-                return _price_table(cached["text"], cached["retrieved_at_utc"])
+                table = _price_table(cached["text"], cached["retrieved_at_utc"])
+                if table is not None:
+                    return table
             return _fetch_price_table(cache, mic, start, day, api_key)
     except (*_PROVIDER_ERRORS, *_CACHE_ERRORS) as exc:
         log.warning("Equibles GetStockPrices %s skipped (%s): %s", mic, type(exc).__name__, exc)
@@ -197,6 +199,8 @@ def _price_table(text: str, retrieved_at_utc: str) -> Optional[pd.DataFrame]:
         [[pd.to_numeric(v.replace(",", ""), errors="coerce") for v in r[1:]] for r in data],
         columns=header[1:], index=pd.to_datetime([r[0] for r in data]),
     )
+    if not df["Close"].between(0, float("inf"), inclusive="neither").any():
+        return None
     df.attrs.update(attribution=ATTRIBUTION, retrieved_at_utc=retrieved_at_utc)
     return df.sort_index()
 

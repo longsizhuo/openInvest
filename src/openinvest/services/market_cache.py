@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from typing import Any, NamedTuple
 
 from openinvest.core.memory_store import _file_lock
 from openinvest.paths import INVEST_ROOT
@@ -15,6 +16,12 @@ from openinvest.paths import INVEST_ROOT
 
 def utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+class _CacheEntry(NamedTuple):
+    value: Any
+    stored_at: float
+    expires_at: float | None
 
 
 class MarketCache:
@@ -50,28 +57,41 @@ class MarketCache:
 
     def get(self, source: str, subject: str, *, scope: str = "", revision: str = "",
             at: datetime | None = None):
-        return self._read(source, subject, revision, scope, at)
+        entry = self._read(source, subject, revision, scope, at)
+        return entry.value if entry else None
 
-    def latest(self, source: str, subject: str, revision: str, *, at: datetime):
-        """Find the latest ISO-date scope already written at the requested instant."""
-        return self._read(source, subject, revision, None, at)
+    def latest(self, source: str, subject: str, revision: str, *, at: datetime,
+               scope_prefix: str | None = None, after: float | None = None,
+               include_expired: bool = False) -> _CacheEntry | None:
+        """Find the latest visible time-ordered scope, optionally after an invalidation."""
+        return self._read(source, subject, revision, None, at, scope_prefix=scope_prefix,
+                          after=after, include_expired=include_expired)
 
-    def _read(self, source, subject, revision, scope, at):
+    def _read(self, source, subject, revision, scope, at, *, scope_prefix=None, after=None, include_expired=False):
         try:
             self.path.stat()
         except FileNotFoundError:
             return None
         stamp = (at or utc_now()).timestamp()
-        scope_clause = "AND scope = ?" if scope is not None else ""
-        args = (source, subject, revision, stamp, stamp)
+        where = ["source = ?", "subject = ?", "revision = ?", "stored_at <= ?"]
+        args = [source, subject, revision, stamp]
         if scope is not None:
-            args += (scope,)
+            where.append("scope = ?")
+            args.append(scope)
+        if scope_prefix is not None:
+            where.append("substr(scope, 1, length(?)) = ?")
+            args.extend((scope_prefix, scope_prefix))
+        if after is not None:
+            where.append("stored_at > ?")
+            args.append(after)
+        if not include_expired:
+            where.append("(expires_at IS NULL OR expires_at > ?)")
+            args.append(stamp)
         with self._connect() as db:
-            row = db.execute(f"""SELECT value FROM market_cache
-                WHERE source = ? AND subject = ? AND revision = ?
-                AND stored_at <= ? AND (expires_at IS NULL OR expires_at > ?) {scope_clause}
+            row = db.execute(f"""SELECT value, stored_at, expires_at FROM market_cache
+                WHERE {" AND ".join(where)}
                 ORDER BY scope DESC LIMIT 1""", args).fetchone()
-        return json.loads(row[0]) if row else None
+        return _CacheEntry(json.loads(row[0]), row[1], row[2]) if row else None
 
     def put(self, source: str, subject: str, value, *, scope: str = "", revision: str = "",
             ttl: timedelta | None = None, at: datetime | None = None) -> None:
@@ -82,7 +102,10 @@ class MarketCache:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("DELETE FROM market_cache WHERE expires_at <= ?", (stamp,))
+            # Only TTL writers collect their own source. Older Chronos TTL rows
+            # still mark a historical invalidation after their retry window ends.
+            if ttl is not None:
+                db.execute("DELETE FROM market_cache WHERE source = ? AND expires_at <= ?", (source, stamp))
             db.execute("""INSERT INTO market_cache VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(source, subject, revision, scope) DO UPDATE SET
                     value = excluded.value, stored_at = excluded.stored_at, expires_at = excluded.expires_at""",
