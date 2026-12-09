@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pandas as pd
 import pytest
 
@@ -103,6 +105,8 @@ def test_yfinance_down_a_share_falls_back_to_equibles(yf_down, key, monkeypatch)
     source = df.attrs['source_observation']
     assert source['provider'] == 'equibles' and source['fetch_status'] == 'ok'
     assert source['quote_fresh'] is False  # Date-only historical prices remain references.
+    assert source['attribution'] == eq.ATTRIBUTION
+    assert eq.ATTRIBUTION in ef.analyze_multi_timeframe(df, "Moutai", include_source_timestamps=False)
 
 
 def test_fallback_throttled_across_calls(yf_down, key, monkeypatch):
@@ -137,3 +141,77 @@ def test_deep_history_increments_and_refetches_on_basis_shift(yf_down, key, monk
 
     assert calls[0][1]["startDate"] == "2026-06-19"
     assert len(calls) == 2 and calls[1][1]["startDate"] < "2025-01-01"
+
+
+def test_prices_cache_by_start_and_utc_day_keeps_source_metadata(key, monkeypatch):
+    now = [datetime(2026, 6, 27, tzinfo=UTC)]
+    monkeypatch.setattr(eq, "utc_now", lambda: now[0])
+    calls = []
+    _fake_tool(monkeypatch, calls)
+    first = eq.fetch_daily_prices("600519.SS", "2026-06-01")
+    now[0] += timedelta(hours=23, minutes=59)
+    monkeypatch.setenv("EQUIBLES_API_KEY", "another-tenant")
+    second = eq.fetch_daily_prices("600519.SS", "2026-06-01")
+    pd.testing.assert_frame_equal(first, second)
+    assert len(calls) == 1
+    assert first.attrs == second.attrs == {
+        "attribution": eq.ATTRIBUTION, "retrieved_at_utc": "2026-06-27T00:00:00+00:00",
+    }
+    eq.fetch_daily_prices("600519.SS", "2026-06-23")
+    assert len(calls) == 2
+    now[0] += timedelta(minutes=1)
+    assert eq.fetch_daily_prices("600519.SS", "2026-06-01").attrs["retrieved_at_utc"].startswith("2026-06-28")
+    assert len(calls) == 3
+
+
+def test_prices_ttl_can_expire_before_utc_day_rollover(key, monkeypatch):
+    now = [datetime(2026, 6, 27, 10, tzinfo=UTC)]
+    monkeypatch.setattr(eq, "utc_now", lambda: now[0])
+    monkeypatch.setenv("OPENINVEST_EQUIBLES_PRICES_TTL_SECONDS", "60")
+    calls = []
+    _fake_tool(monkeypatch, calls)
+    eq.fetch_daily_prices("600519.SS", "2026-06-01")
+    now[0] += timedelta(seconds=59)
+    eq.fetch_daily_prices("600519.SS", "2026-06-01")
+    assert len(calls) == 1
+    now[0] += timedelta(seconds=1)
+    eq.fetch_daily_prices("600519.SS", "2026-06-01")
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("tool_error", [False, True])
+def test_not_found_cache_lasts_24_hours_across_dates_and_start_ranges(key, monkeypatch, tool_error):
+    now = [datetime(2026, 6, 27, 23, 30, tzinfo=UTC)]
+    monkeypatch.setattr(eq, "utc_now", lambda: now[0])
+    calls = []
+
+    def fetch(_, args, api_key):
+        calls.append(args["ticker"])
+        text = "Listing 'XSHG:510300' not found. Use a bare ticker ..."
+        if tool_error:
+            raise eq.EquiblesToolError(text)
+        return text
+
+    monkeypatch.setattr(eq, "call_tool", fetch)
+    assert eq.fetch_daily_prices("510300.SS", "2026-06-01") is None
+    now[0] += timedelta(hours=23, minutes=59)
+    assert eq.fetch_daily_prices("510300.SS", "2026-06-25") is None
+    assert calls == ["XSHG:510300"]
+    now[0] += timedelta(minutes=1)
+    assert eq.fetch_daily_prices("510300.SS", "2026-06-25") is None
+    assert calls == ["XSHG:510300"] * 2
+
+
+def test_transient_errors_are_never_cached_as_missing(key, monkeypatch):
+    calls = []
+
+    def fetch(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise eq.EquiblesToolError("API key not found")
+        return _TABLE
+
+    monkeypatch.setattr(eq, "call_tool", fetch)
+    assert eq.fetch_daily_prices("600519.SS", "2026-06-01") is None
+    assert eq.fetch_daily_prices("600519.SS", "2026-06-01") is not None
+    assert len(calls) == 2

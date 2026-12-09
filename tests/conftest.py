@@ -67,8 +67,10 @@ def _isolate_invest_env(monkeypatch):
     成为真正的 per-test config 隔离闸（不再只隔离 env 一半）。
     """
     from openinvest.core.config import reset_config
-    for key in [k for k in os.environ if k.startswith("INVEST_")
-                and not (_ISOLATED_RUN and k in ("INVEST_HOME", "INVEST_TEST_ISOLATED"))] + list(OUTBOUND_KEYS):
+    keep = {"INVEST_HOME", "INVEST_TEST_ISOLATED"} if _ISOLATED_RUN else set()
+    prefixes = ("INVEST_", "OPENINVEST_CHRONOS_", "OPENINVEST_EQUIBLES_")
+    keys = {key for key in os.environ if key.startswith(prefixes)} - keep
+    for key in keys.union(OUTBOUND_KEYS, {"EQUIBLES_API_KEY"}):
         monkeypatch.delenv(key, raising=False)
     # 测试环境没有 LLM key，reasoning_by_agent() 自动判会落到 agent 模式；既有测试断言的是
     # backend 行为，默认钉 backend，测 agent 模式的测试在 body 里 setenv("…", "agent")
@@ -85,6 +87,7 @@ def _isolate_memory_root(tmp_path, monkeypatch):
     需要特定目录的测试照常在 test body 里 patch MEMORY_ROOT（晚于本 fixture，不冲突）。"""
     import openinvest.core.memory_store as ms
     monkeypatch.setattr(ms, "MEMORY_ROOT", tmp_path / "_memory_root")
+    monkeypatch.setenv("OPENINVEST_SHARED_CACHE_DIR", str(tmp_path / "_market_cache"))
     # A price alert in another test may have written events into the default
     # database. Recall and the account's evidence verifier must see the same owner.
     from openinvest.core.runner import event_brief

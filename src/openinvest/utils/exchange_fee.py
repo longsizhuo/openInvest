@@ -151,6 +151,10 @@ def _history_source(frame, symbol, *, provider=None, metadata=None, basis='adjus
     result = history_observation(frame, provider=selected, metadata=saved.get('metadata', {}) if aligned else {},
         price_basis=saved.get('basis', 'unverified') if aligned else 'unverified', fetch_status=state,
         received_at=saved.get('received_at') if aligned else None)
+    if selected == 'equibles':
+        from openinvest.utils.equibles import ATTRIBUTION
+
+        result['attribution'] = ATTRIBUTION
     latest_date = frame.index[-1].date().isoformat() if not frame.empty else None
     latest_observed = (aligned and latest_date in saved.get('observed_prices',{})
         and saved['observed_prices'][latest_date] == float(frame['Close'].iloc[-1]))
@@ -238,15 +242,14 @@ def _equibles_fallback(symbol: str, df_db: pd.DataFrame, today_str: str) -> bool
     raw = fetch_daily_prices(symbol, start)
     basis = 'adjusted_close' if raw is not None and 'Adj Close' in raw.columns else 'raw_close'
     df = adjusted_with_raw(raw)
-    received_at = datetime.now(timezone.utc).isoformat()
     if deep and df is not None and len(_splice_mismatch_days(df, df_db, today_str)) >= 2:
         print(f"⚠️ [equibles_fallback] {symbol} 重叠日复权基准变化，改拉 2 年重写")
         raw = fetch_daily_prices(symbol, two_years_ago)
         basis = 'adjusted_close' if raw is not None and 'Adj Close' in raw.columns else 'raw_close'
         df = adjusted_with_raw(raw)
-        received_at = datetime.now(timezone.utc).isoformat()
     if df is None or df.empty:
         return False
+    received_at = raw.attrs.get('retrieved_at_utc') or datetime.now(timezone.utc).isoformat()
     valid_rows = 0
     observed_prices = {}
     for idx, row in df.iterrows():

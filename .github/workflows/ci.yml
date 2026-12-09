@@ -147,6 +147,7 @@ jobs:
           uv run python -c "from openinvest.jobs.pnl_snapshot import _is_trading_window, _redact_token_in, _outperform_events"
           uv run python -c "from openinvest.services.financial_publication import historical_performance_publication_block"
           uv run python -c "from openinvest.services.jawz import read_macro_context"
+          uv run python -c "from openinvest.services.market_cache import MarketCache; from openinvest.services.chronos_cache import lookup_chronos_risk, warm_chronos_cache"
           uv run python -c "from openinvest.jobs.daily_report_builder import assemble_full_report, classify_asset_freshness, format_staleness_warning, portfolio_summary_text"
           uv run python -c "from openinvest.jobs.dca_daily import run, _holding_for_quote"
           uv run python -c "from openinvest.jobs.paper_autopilot import run"

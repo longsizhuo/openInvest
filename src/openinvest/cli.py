@@ -157,7 +157,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_brief)
     sub.add_parser("live_prices").set_defaults(func=cmd_live_prices)
     sub.add_parser("discipline", help="委员会纪律台账(不作为率+拦冲动+反事实损益)").set_defaults(func=cmd_discipline)
-    sub.add_parser("user_action_plan", help="查看当前建议、整手数量、费用、交易前后风险和阻塞原因").set_defaults(func=cmd_user_action_plan)
+    p = sub.add_parser("user_action_plan", help="查看当前建议、整手数量、费用、交易前后风险和阻塞原因")
+    p.add_argument("--research-bundle-ref", type=Path, help="本机 research_bundle get 输出的 JSON 引用文件")
+    p.set_defaults(func=cmd_user_action_plan)
     p = sub.add_parser("user_alpha_scoreboard", help="按执行证据比较系统方案、用户操作与持有的净结果")
     p.add_argument("--days", type=int, default=90, help="回看决策的天数（1–3650）")
     p.add_argument("--window-days", type=int, choices=(1, 7, 30), default=30, help="比较窗口的日历天数")
@@ -271,6 +273,11 @@ def build_parser() -> argparse.ArgumentParser:
         operation.add_argument("--as-of", required=True, type=datetime.fromisoformat,
                                help="含时区的 ISO 8601 研究时点")
         operation.set_defaults(func=cmd_research_bundle)
+
+    p = sub.add_parser("research-cache", help="预热服务端共享的只读研究缓存")
+    warm = p.add_subparsers(dest="operation", required=True).add_parser("warm", help="按最新已收盘日线填充 Chronos-Bolt 区间")
+    warm.add_argument("--symbols", nargs="+", required=True, metavar="SYMBOL", help="空格分隔的标的代码")
+    warm.set_defaults(func=cmd_warm_research_cache)
 
     p = sub.add_parser("prepare_committee")
     p.add_argument("symbol")

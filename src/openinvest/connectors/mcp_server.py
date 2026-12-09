@@ -344,14 +344,14 @@ def rebalance_plan(
 
 
 @_tool(annotations=_RO)
-def user_action_plan() -> Dict[str, Any]:
+def user_action_plan(research_bundle_ref: _ResearchRef = None) -> Dict[str, Any]:
     """Show the account's current action plan with whole-lot quantities, costs, risk
     before and after the proposed trades, and plain-language reasons or blockers.
     This is a preview and places no orders.
     """
     _check_advisory()
     from openinvest.services.action_plan import build_action_plan
-    return build_action_plan()
+    return build_action_plan(research_bundle_ref=research_bundle_ref)
 
 
 @_tool(annotations=_RO)

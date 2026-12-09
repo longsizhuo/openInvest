@@ -16,6 +16,7 @@ from openinvest.core.portfolio_manager import PortfolioManager
 from openinvest.core.schemas import ActionPlanPolicy
 from openinvest.jobs.review_calc import confidence_display
 from openinvest.jobs.verdict_review import load_confidence_lookup
+from openinvest.services.chronos_cache import lookup_chronos_risk
 from openinvest.services.ledger_evidence import account_source_status
 from openinvest.services.portfolio_risk import load_return_panel
 from openinvest.services.research_bundle import resolve_research_view, utc_instant
@@ -62,7 +63,7 @@ def _row_reason(symbol, decision, direction, policy, research_target):
     return None
 
 
-def build_action_plan() -> dict:
+def build_action_plan(*, research_bundle_ref: dict | None = None) -> dict:
     """Use the account's current research-bound decisions and explicitly configured broker costs.
 
     strategy.action_plan_policy uses the research preview cash/loss/prohibition fields
@@ -73,47 +74,72 @@ def build_action_plan() -> dict:
         return _blocked('请先初始化账户，记录你的持仓、现金和跟踪标的。')
     pm = PortfolioManager()
     managed = {a['symbol']: a for a in pm.strategy.get('target_assets', [])}
+    holdings = {h['symbol']: h for h in pm.holdings if not h.get('is_tracking_only')}
     decisions = {s: decision_evidence.current_plan_decision(pm.store.root, s) for s in managed}
-    plan = _build_trade_plan(pm, decisions)
-    refs = {symbol: ref for symbol in managed if (ref := decision_evidence.latest_plan_research_ref(pm.store.root, symbol))}
-    if refs:
-        now = decision_evidence.utc_now()
+    plan = _build_trade_plan(pm, decisions, research_bundle_ref)
+    symbols = dict.fromkeys([*managed, *holdings])
+    now = decision_evidence.utc_now()
+    if research_bundle_ref is not None:
+        view = resolve_research_view(research_bundle_ref, now, 'advice', root=pm.store.data_root)
+        signed = dict.fromkeys(symbols, view)
+    else:
+        refs = {s: ref for s in symbols if (ref := decision_evidence.latest_plan_research_ref(pm.store.root, s))}
         views = {sha: resolve_research_view(ref, now, 'advice', root=pm.store.data_root)
                  for sha, ref in {ref['sha256']: ref for ref in refs.values()}.items()}
-        risk = {}
-        for symbol, ref in refs.items():
-            view = views[ref['sha256']]
+        signed = {s: views[ref['sha256']] for s, ref in refs.items()}
+
+    risk, statuses = {}, {}
+    allow_on_demand = True
+    for symbol in symbols:
+        if symbol in signed:
+            view = signed[symbol]
             if interval := view.get('descriptive_risk', {}).get(symbol):
                 risk[symbol] = _risk_display(view, interval)
-        if risk:
-            plan['descriptive_risk'] = risk
+            continue
+        kind = (managed.get(symbol) or {}).get('kind') or (holdings.get(symbol) or {}).get('kind')
+        lookup = lookup_chronos_risk(symbol, kind=kind, allow_on_demand=allow_on_demand)
+        statuses[symbol] = lookup.summary()
+        if lookup.status in ('warmed', 'negative_cached', 'unavailable'):
+            allow_on_demand = False
+        if view := lookup.research_view(symbol):
+            risk[symbol] = _risk_display(view, view['descriptive_risk'])
+    if risk:
+        plan['descriptive_risk'] = risk
+    if statuses:
+        plan['descriptive_risk_status'] = statuses
     return plan
 
 
 def _risk_display(view, interval):
     windows = {}
     for horizon, window in interval['windows'].items():
+        coverage = window['coverage']
+        sample = (f"过去同期限的 {window['oos_n']} 次检验中，实际涨跌落在区间内的比例为 {coverage:.0%}。"
+                  if coverage is not None else "同期限暂无可用的历史检验样本。")
         windows[horizon] = {
             **window,
             'summary': f"约 {horizon[:-1]} 个日历天（模型按 {window['session_step']} 个交易日估算），"
                        f"收盘涨跌幅的参考范围是 {window['p10']:+.2%} 至 {window['p90']:+.2%}。"
-                       f"过去同期限的 {window['oos_n']} 次检验中，实际涨跌落在区间内的比例为 {window['coverage']:.0%}。",
+                       + sample,
         }
     return {
         **interval, 'windows': windows, 'bundle_ref': view['bundle_ref'], 'input_as_of': view['input_as_of'],
         'currency': view['currency'], 'price_basis': view['price_basis'],
+        **({key: view[key] for key in ('trade_authorized', 'parameters')} if view['bundle_ref'] is None else {}),
         'summary': 'Chronos-Bolt 提供收盘涨跌幅的波动参考。实际走势可能超出范围。这个区间不生成交易指令。',
     }
 
 
-def _build_trade_plan(pm, decisions):
-    refs = {view['bundle_ref']['sha256']: view['bundle_ref'] for d in decisions.values() if d
-            and (view := d['input_health'].get('research_view')) and view['status'] == 'available'}
+def _build_trade_plan(pm, decisions, research_bundle_ref=None):
+    refs = {ref['sha256']: ref for d in decisions.values() if d and (view := d['input_health'].get('research_view'))
+            and view['status'] == 'available' and (ref := view['bundle_ref']) is not None}
     if not refs:
         return _blocked('请先用当前有效的研究包召开委员会，取得与你的账户绑定的结论。')
     if len(refs) != 1:
         return _blocked('各标的采用了不同版本的研究包，请用同一版本重新评估。')
     ref = next(iter(refs.values()))
+    if research_bundle_ref is not None and ref != research_bundle_ref:
+        return _blocked('请用本次指定的研究包重新召开委员会，取得与该版本绑定的结论。')
     view = resolve_research_view(ref, decision_evidence.utc_now(), 'advice', root=pm.store.data_root)
     currency = view['currency']
     if view['status'] != 'available':

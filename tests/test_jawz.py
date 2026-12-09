@@ -1,6 +1,7 @@
 """Anonymous Jawz MCP reads used by the Coordinator's optional macro context."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from urllib.error import HTTPError
@@ -8,6 +9,7 @@ from urllib.error import HTTPError
 import pytest
 
 from openinvest.services import jawz
+from openinvest.services import market_cache
 
 
 AS_OF = "2026-11-20"
@@ -105,6 +107,49 @@ def test_dated_macro_and_current_source_health_have_separate_clocks(mcp):
     for key in ("collector", "sources", "curated_sources"):
         assert current[key] == health[key]
         assert key not in macro
+
+
+def test_historical_hit_is_shared_and_keeps_retrieval_times(mcp, monkeypatch, tmp_path):
+    _, _, _, requests = mcp
+    monkeypatch.setattr(market_cache, "INVEST_ROOT", tmp_path / "tenant-a")
+    first = jawz.read_macro_context(AS_OF)
+    monkeypatch.setattr(market_cache, "INVEST_ROOT", tmp_path / "tenant-b")
+    second = jawz.read_macro_context(AS_OF)
+    assert first == second
+    assert len(requests) == 2
+    assert first["dashboard"]["retrieved_at_utc"] != first["data_health"]["retrieved_at_utc"]
+    assert not (tmp_path / "tenant-a").exists() and not (tmp_path / "tenant-b").exists()
+
+
+def test_concurrent_misses_only_read_jawz_once(mcp):
+    *_, requests = mcp
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(jawz.read_macro_context, [AS_OF] * 4))
+    assert all(result == results[0] for result in results)
+    assert len(requests) == 2
+
+
+def test_today_cache_is_rechecked_as_point_in_time_after_utc_midnight(mcp, monkeypatch):
+    dashboard, _, _, requests = mcp
+    dashboard["as_of"] = HEALTH_DATE
+    dashboard.pop("as_of_requested")
+    live = jawz.read_macro_context(HEALTH_DATE)
+    assert jawz.read_macro_context(HEALTH_DATE) == live
+    assert len(requests) == 2 and not live["dashboard"]["excluded_non_pit_cards"]
+
+    previous_clock = jawz.datetime
+
+    class Tomorrow(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return previous_clock.now(tz) + timedelta(days=1)
+
+    monkeypatch.setattr(jawz, "datetime", Tomorrow)
+    dashboard["as_of_requested"] = HEALTH_DATE
+    dated = jawz.read_macro_context(HEALTH_DATE)
+    assert dated["dashboard"]["excluded_non_pit_cards"] == ["investment"]
+    assert dated["dashboard"]["retrieved_at_utc"] != live["dashboard"]["retrieved_at_utc"]
+    assert jawz.read_macro_context(HEALTH_DATE) == dated and len(requests) == 4
 
 
 def test_today_accepts_live_dashboard_without_dated_read_fields(mcp):

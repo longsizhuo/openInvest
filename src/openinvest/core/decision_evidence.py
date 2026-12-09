@@ -1018,7 +1018,14 @@ def load_context(
     if expected_ref_supplied and expected_research_bundle_ref != (research or {}).get("bundle_ref"):
         raise EvidenceUnavailable("research bundle does not match the requested context")
     risk = (research or {}).get("descriptive_risk")
-    if research is not None and (research["parameters"] or risk or expected_ref_supplied):
+    if research is not None and research["bundle_ref"] is None:
+        from openinvest.services.chronos_cache import CHRONOS_CACHE_SOURCE
+
+        # The interval is frozen with the committee context. It carries no bundle rights.
+        if (research.get("source") != CHRONOS_CACHE_SOURCE or research.get("symbol") != symbol
+                or research.get("trade_authorized") is not False or research["parameters"] != {}):
+            raise EvidenceIntegrityError("shared descriptive risk cannot carry research authority")
+    elif research is not None and (research["parameters"] or risk or expected_ref_supplied):
         from openinvest.core.committee.evidence import research_for_symbol
         from openinvest.services.research_bundle import resolve_research_view
 

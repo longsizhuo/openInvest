@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from importlib.metadata import version
 from importlib.util import find_spec
+from itertools import batched
 
 import numpy as np
 import pandas as pd
@@ -90,17 +91,27 @@ class PriceModels:
         return regime, by_horizon, positions
 
     def _chronos_quantiles(self, close, training_dates, horizons):
+        return self.chronos_quantiles_batch([(close, training_dates, horizons)])[0]
+
+    def chronos_quantiles_batch(self, inputs):
+        """Predict independent close prefixes using only the session dates visible in each."""
+        predictions = [dict.fromkeys(horizons) for _, _, horizons in inputs]
+        active = []
+        for index, (close, dates, horizons) in enumerate(inputs):
+            if len(close) < TRAINING_LABELS:
+                continue
+            steps = {}
+            for horizon in horizons:
+                end = dates.searchsorted(dates + pd.Timedelta(horizon))
+                matured = end < len(end)
+                if matured.any():
+                    steps[horizon] = int(np.ceil(np.median(end[matured] - np.flatnonzero(matured))))
+            if steps:
+                active.append((index, close.tail(CHRONOS_CONTEXT), steps))
+        if not active:
+            return predictions
         import torch
 
-        steps = {}
-        for h in horizons:
-            end = training_dates.searchsorted(training_dates + pd.Timedelta(h))
-            matured = end < len(end)
-            if matured.any():
-                steps[h] = int(np.ceil(np.median(end[matured] - np.flatnonzero(matured))))
-        predictions = dict.fromkeys(horizons)
-        if len(close) < TRAINING_LABELS or not steps:
-            return predictions
         if self.chronos is None:
             from chronos import ChronosBoltPipeline
 
@@ -108,21 +119,26 @@ class PriceModels:
                 CHRONOS_REPO, revision=CHRONOS_REVISION, device_map="cpu", dtype=torch.float32,
                 use_safetensors=True, token=False,
             )
-        context = torch.tensor(close.tail(CHRONOS_CONTEXT).to_numpy(), dtype=torch.float32)
-        quantiles, _ = self.chronos.predict_quantiles(
-            context, prediction_length=max(steps.values()), quantile_levels=list(CHRONOS_LEVELS),
-        )
-        returns = np.maximum(quantiles[0].numpy().astype(float) / close.iat[-1] - 1, -1)
-        if not np.isfinite(returns).all():
-            raise ValueError("Chronos-Bolt returned non-finite forecasts")
-        for h, step in steps.items():
-            values = np.sort(returns[step - 1])
-            # Average quantile levels for identical knots before inverting the CDF.
-            knots, labels = np.unique(values, return_inverse=True)
-            levels = np.bincount(labels, weights=CHRONOS_LEVELS) / np.bincount(labels)
-            predictions[h] = {"n": len(context), "effective_n": None, "p10": values[0].item(),
-                              "p50": values[4].item(), "p90": values[8].item(),
-                              "p_below": float(np.interp(0, knots, levels)), "session_step": step}
+        for batch in batched(active, 8):
+            contexts = [torch.tensor(close.to_numpy(), dtype=torch.float32) for _, close, _ in batch]
+            quantiles, _ = self.chronos.predict_quantiles(
+                contexts, prediction_length=max(max(steps.values()) for _, _, steps in batch),
+                quantile_levels=list(CHRONOS_LEVELS),
+            )
+            for (index, close, steps), prediction in zip(batch, quantiles.numpy(), strict=True):
+                returns = np.maximum(prediction.astype(float) / close.iat[-1] - 1, -1)
+                if not np.isfinite(returns).all():
+                    raise ValueError("Chronos-Bolt returned non-finite forecasts")
+                for horizon, step in steps.items():
+                    values = np.sort(returns[step - 1])
+                    # Average quantile levels for identical knots before inverting the CDF.
+                    knots, labels = np.unique(values, return_inverse=True)
+                    levels = np.bincount(labels, weights=CHRONOS_LEVELS) / np.bincount(labels)
+                    predictions[index][horizon] = {
+                        "n": len(close), "effective_n": None, "p10": values[0].item(),
+                        "p50": values[4].item(), "p90": values[8].item(),
+                        "p_below": float(np.interp(0, knots, levels)), "session_step": step,
+                    }
         return predictions
 
 

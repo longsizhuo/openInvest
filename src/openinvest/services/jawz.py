@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from urllib.request import Request, urlopen
+
+from openinvest.services.market_cache import MarketCache
 
 
 ENDPOINT = "https://jawz.ai/api/mcp"
@@ -31,12 +33,27 @@ def _read(tool: str, arguments: dict) -> tuple[dict, str]:
 
 
 def read_macro_context(as_of: str) -> dict:
-    """The requested date applies to the dashboard only. Health has no historical API."""
+    """Cache the dashboard and the separately timestamped health observed with it."""
     day = date.fromisoformat(as_of)
-    today = datetime.now(UTC).date()
-    if day.isoformat() != as_of or day > today:
+    if day.isoformat() != as_of or day > datetime.now(UTC).date():
         raise ValueError("Jawz as_of must be YYYY-MM-DD, no later than today UTC")
 
+    cache = MarketCache()
+    with cache.fill_lock("jawz", as_of):
+        now = datetime.now(UTC)
+        cached = cache.get("jawz", as_of, at=now)
+        if cached is not None:
+            return cached
+        result, dated = _load_macro_context(as_of, day, now.date())
+        stored = datetime.now(UTC)
+        # A snapshot served as live today cannot prove point-in-time coverage tomorrow.
+        ttl = None if dated else datetime.combine(day + timedelta(days=1), time.min, UTC) - stored
+        if ttl is None or ttl > timedelta(0):
+            cache.put("jawz", as_of, result, ttl=ttl, at=stored)
+        return result
+
+
+def _load_macro_context(as_of: str, day: date, today: date) -> tuple[dict, bool]:
     dashboard, retrieved_at = _read("get_dashboard", {"as_of": as_of})
     if dashboard["as_of"] != as_of:
         raise ValueError(f"Jawz returned dashboard for {dashboard['as_of']}, requested {as_of}")
@@ -88,4 +105,4 @@ def read_macro_context(as_of: str) -> dict:
             "any_stale": health["any_stale"], "any_unavailable": health["any_unavailable"],
             "scope_note": health["scope_note"],
         },
-    }
+    }, dated

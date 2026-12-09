@@ -137,7 +137,10 @@ def analyze_multi_timeframe(hist: pd.DataFrame, title: str, *, include_source_ti
 
     observation = hist.attrs.get('source_observation') or {}
     if not include_source_timestamps:
-        observation = {key: observation[key] for key in ('provider','fetch_status','price_basis','market_state','freshness','quote_fresh','history_basis_qualified','history_basis') if key in observation}
+        observation = {key: observation[key] for key in (
+            'provider', 'attribution', 'fetch_status', 'price_basis', 'market_state', 'freshness', 'quote_fresh',
+            'history_basis_qualified', 'history_basis',
+        ) if key in observation}
     if observation.get('history_basis_qualified') is False:
         import json
         return (f"数据口径未核对: {title}; mixed/unverified price history; "

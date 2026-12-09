@@ -132,7 +132,15 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
             ),
         }
 
-    research = research_for_symbol(load_committee_research(research_bundle_ref, as_of=research_as_of), symbol)
+    chronos_status = {}
+    if research_bundle_ref is None:
+        from openinvest.services.chronos_cache import lookup_chronos_risk
+
+        chronos = lookup_chronos_risk(symbol, kind=target.get("kind"), as_of=research_as_of, allow_on_demand=True)
+        research = chronos.research_view(symbol)
+        chronos_status["descriptive_risk_status"] = chronos.summary()
+    else:
+        research = research_for_symbol(load_committee_research(research_bundle_ref, as_of=research_as_of), symbol)
     research_block = research_context(research) + descriptive_risk_context(research)
 
     jawz = None
@@ -271,7 +279,9 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     market, jd_gold_quote = add_jd_gold_market_quote(market, target, position_facts, pm.store)
     clock = utc_now()
     analysis_as_of = clock.isoformat()
-    market, news_reaction = add_news_reaction(market, symbol, df_target, event_brief, research, clock)
+    market, news_reaction = add_news_reaction(
+        market, symbol, df_target, event_brief, research if research_bundle_ref is not None else None, clock,
+    )
     research_block += news_reaction_context(news_reaction)
     source_context = cio_source_context(market, regime_brief, analysis_as_of,
                                         macro_data=str(macro_data), event_brief=event_brief,historical_qualification=historical_qualification)
@@ -280,6 +290,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         **({"jd_gold_market_quote": jd_gold_quote} if jd_gold_quote is not None else {}),
         **({"named_gold_close": named_gold_close} if named_gold_close is not None else {}),
         "research_view": research,
+        **chronos_status,
         **({"news_reaction": news_reaction} if news_reaction else {}),
         "regime_brief": regime_brief, "sentiment_brief": sentiment_brief,
         "path_profile": path_profile, "atr_pct": metrics.get("atr_pct"),
@@ -365,6 +376,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         "position_facts": facts['position_facts'],
         "market_reference": facts['market_reference'],
         "research_view": research,
+        **chronos_status,
         **({"news_reaction": news_reaction} if news_reaction else {}),
         "market_citation_sources": citation_sources,
         "macro_data": facts["macro_data"],

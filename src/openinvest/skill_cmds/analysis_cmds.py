@@ -19,7 +19,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from openinvest.skill_cmds._helpers import _print_json, _safe_close
+from openinvest.skill_cmds._helpers import _print_json, _read_json_object, _safe_close
 from openinvest.paths import INVEST_ROOT
 
 # 本模块需自有 ROOT 以承接 test_onboarding 对 cmd_status 的 ROOT patch（no-op 但需符号存在）
@@ -312,9 +312,11 @@ def cmd_discipline(_: argparse.Namespace) -> None:
     _print_json({"summary": s, "markdown": render_discipline_md(s)})
 
 
-def cmd_user_action_plan(_: argparse.Namespace) -> None:
+def cmd_user_action_plan(args: argparse.Namespace) -> None:
     from openinvest.services.action_plan import build_action_plan
-    _print_json(build_action_plan())
+
+    path = getattr(args, "research_bundle_ref", None)
+    _print_json(build_action_plan(research_bundle_ref=_read_json_object(path) if path else None))
 
 
 def cmd_user_alpha_scoreboard(args: argparse.Namespace) -> None:

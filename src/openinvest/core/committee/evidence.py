@@ -119,7 +119,8 @@ def descriptive_risk_context(research: dict | None) -> str:
     projection = {key: research[key] for key in ("symbol", "currency", "price_basis", "input_as_of", "descriptive_risk")}
     return ("\n\n=== CHRONOS-BOLT DESCRIPTIVE RISK ===\n"
             "The p10–p90 band describes modelled closing returns. Nominal coverage is the model's interval level. "
-            "Actual coverage and Brier come from the stated historical out-of-sample count. Returns can fall outside the band. "
+            "Empirical coverage and Brier use the stated historical sample. Null means no eligible test sample. "
+            "Returns can fall outside the band. "
             "Use only to describe the range of risk, with its price basis. Do not use as directional, first-touch, sizing, "
             "target-weight or execution evidence.\n"
             + json.dumps(projection, ensure_ascii=False, sort_keys=True, allow_nan=False))

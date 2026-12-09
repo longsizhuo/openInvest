@@ -11,14 +11,13 @@ core.committee_runner 是 service layer，allow_indirect_imports 合法（不直
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
 from datetime import datetime
 from pathlib import Path
 
 from openinvest.utils.symbols import safe_symbol, symbol_format_hint
-from openinvest.skill_cmds._helpers import _print_json
+from openinvest.skill_cmds._helpers import _print_json, _read_json_object
 from openinvest.paths import INVEST_ROOT
 
 # 本模块需自有 ROOT：cmd_run_committee 在全局读 ROOT 拼 transcript_path
@@ -30,6 +29,7 @@ __all__ = [
     "cmd_ibkr_autopilot",
     "cmd_prepare_committee",
     "cmd_research_bundle",
+    "cmd_warm_research_cache",
     "cmd_run_committee",
     "cmd_save_committee",
 ]
@@ -144,11 +144,13 @@ def cmd_ibkr_autopilot(args: argparse.Namespace) -> None:
 # 作为 shared loader (2026-05-16 三路径统一; 三 entry 不再各自实现一份)
 
 
-def _read_json_object(path: Path) -> dict:
-    value = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
-        raise ValueError(f"{path} must contain a JSON object")
-    return value
+def cmd_warm_research_cache(args: argparse.Namespace) -> None:
+    from openinvest.services.chronos_cache import warm_chronos_cache
+
+    results = warm_chronos_cache(args.symbols)
+    _print_json({"chronos_bolt": results})
+    if any(result["status"] == "unavailable" for result in results.values()):
+        raise SystemExit(1)
 
 
 def cmd_research_bundle(args: argparse.Namespace) -> None:
