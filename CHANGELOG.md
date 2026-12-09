@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.71.0](https://github.com/longsizhuo/openInvest/compare/v0.70.1...v0.71.0) (2026-12-09)
+
+
+### Features
+
+* **market-cache:** share source reads and attach Chronos risk ([c5f027b](https://github.com/longsizhuo/openInvest/commit/c5f027b7605a2d1e0fc054ad5a46b2f427624113))
+
+
+### Bug Fixes
+
+* **market-cache:** retain Chronos history and validate Equibles closes ([baa431d](https://github.com/longsizhuo/openInvest/commit/baa431d4b712955ba1ddf05132893120622cffb9))
+
 ## [0.70.1](https://github.com/longsizhuo/openInvest/compare/v0.70.0...v0.70.1) (2026-12-08)
 
 
