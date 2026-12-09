@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.0](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.35.0...invest-skill-v0.36.0) (2026-12-09)
+
+
+### Features
+
+* **market-cache:** share source reads and attach Chronos risk ([c5f027b](https://github.com/longsizhuo/openInvest/commit/c5f027b7605a2d1e0fc054ad5a46b2f427624113))
+
 ## [0.35.0](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.34.5...invest-skill-v0.35.0) (2026-12-08)
 
 
