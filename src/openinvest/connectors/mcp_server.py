@@ -155,7 +155,14 @@ def status() -> Dict[str, Any]:
         each carries `alerts`, the user's per-asset alert lines with the
         distance still to go, e.g. "距 price_below 还有 3.2%" — a tracked asset
         with alert lines but no holding row appears as an is_tracking_only row),
-        `total_assets_cny`, `fx` (rate to CNY per non-CNY currency in use), an
+        `total_assets_cny`, `total_assets_valuation_status` (per holding / cash
+        currency / pending_fund:<currency>: ok, cost_fallback, missing_price,
+        missing_fx, excluded, tracking_only or zero_units), and optional
+        `total_assets_excludes` / `total_assets_warning` for omitted assets or
+        unavailable quotes valued at cost. Check these before treating the total
+        as a complete market valuation; ok describes inclusion, not quote freshness
+        (see each holding's is_stale / source_observation).
+        `fx` (rate to CNY per non-CNY currency in use), an
         optional `gold` summary when a gold-per-gram holding exists, and
         `performance` (real-account TWR 30d / YTD / since inception, XIRR, max
         drawdown with peak/trough dates, annualised volatility, return vs the

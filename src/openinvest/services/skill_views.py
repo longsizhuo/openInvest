@@ -98,6 +98,7 @@ def build_status_view() -> Dict[str, Any]:
 
     不认 symbol 名：黄金克价口径按 proxy_kind / kind=metal 判断（_is_gold_gram），AUD 等外币段按
     现金/持仓的币种出现与否判断。没持有的东西不拉数、不输出（也不把它的行情回填进行情库）。
+    total_assets_valuation_status 披露逐项估值结果；缺价/汇率及成本价回退另附 total_assets_warning。
     """
     from openinvest.core.portfolio_manager import PortfolioManager
     from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
@@ -326,6 +327,14 @@ def build_status_view() -> Dict[str, Any]:
     if paper:
         notices["account_label"] = "纸面/模拟账户；以下金额、成本和盈亏为模拟数据，不表示用户真实资金或实盘采纳。"
     total_excludes = sorted({*unvalued(_value_status), *unvalued_bank})
+    cost_fallbacks = sorted(sym for sym, reason in _value_status.items() if reason == "cost_fallback")
+    valuation_warnings = []
+    if total_excludes:
+        valuation_warnings.append(f"未计入 {'、'.join(total_excludes)}：缺少可用价格或汇率，总额仅含已计入部分")
+    if cost_fallbacks:
+        valuation_warnings.append(f"{'、'.join(cost_fallbacks)}：行情不可用，按成本价计入，非当前市值")
+    if valuation_warnings:
+        notices["total_assets_warning"] = "；".join(valuation_warnings) + "。"
 
     return {
         **notices,
@@ -347,6 +356,7 @@ def build_status_view() -> Dict[str, Any]:
         # v2 新增：完整 holdings 数组（其他 yfinance symbol 也能被 agent 看到）
         "all_holdings": holding_views,
         "total_assets_cny": total_cny if total_qualified else None,
+        "total_assets_valuation_status": _value_status,
         **({"tracking_projection": {"total_assets_cny": None if unvalued_bank else total_cny,
                                      "cash": pm.cash}} if not total_qualified else {}),
         # 真实账户业绩：twr_30d / twr_ytd / twr_all / xirr / max_drawdown / volatility_annual /
