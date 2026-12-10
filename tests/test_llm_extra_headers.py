@@ -96,7 +96,7 @@ class TestPropagation:
                 captured.update(kwargs)
 
         with patch("openai.OpenAI", _FakeOpenAI):
-            SDKAgent(role_name="macro", system_prompt="hi")
+            SDKAgent(system_prompt="hi")
 
         assert captured["api_key"] == "sk-test"
         assert captured["base_url"] == "https://opencode.ai/zen/go/v1"
@@ -104,7 +104,7 @@ class TestPropagation:
         assert captured["default_headers"] == {"x-opencode-session": "sdk-sess"}
 
     def test_event_normalizer_passes_extra_headers(self, monkeypatch):
-        from openinvest.services.event_normalizer import _normalize_batch
+        from openinvest.services.event_normalizer import _call_flash_batch
         from openinvest.utils.news_fetcher import RawNewsItem
 
         monkeypatch.setenv("LLM_EXTRA_HEADERS", '{"x-opencode-session": "ev-sess"}')
@@ -125,7 +125,7 @@ class TestPropagation:
             fetched_at="2026-01-01T00:00:00Z",
         )
         with patch("openai.OpenAI", return_value=fake_client) as mock_cls:
-            _normalize_batch(
+            _call_flash_batch(
                 [item],
                 start_idx=0,
                 api_key="sk-test",

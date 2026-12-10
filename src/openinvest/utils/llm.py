@@ -107,10 +107,9 @@ def get_llm_extra_headers(raw: Optional[str] = None) -> Dict[str, str]:
             raise ValueError("LLM_EXTRA_HEADERS 的 header 名必须是非空字符串")
         if not isinstance(v, str):
             raise ValueError(f"LLM_EXTRA_HEADERS 中 header {k!r} 的值必须是字符串")
-        key = k.strip()
-        if "\r" in key or "\n" in key or "\r" in v or "\n" in v:
-            raise ValueError(f"LLM_EXTRA_HEADERS 中 header {key!r} 不能包含换行符")
-        headers[key] = v
+        if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
+            raise ValueError(f"LLM_EXTRA_HEADERS 中 header {k.strip()!r} 不能包含换行符")
+        headers[k.strip()] = v
     return headers
 
 
