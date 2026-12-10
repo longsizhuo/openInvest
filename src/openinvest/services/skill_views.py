@@ -824,28 +824,34 @@ def build_doctor_view(root: Path) -> Dict[str, Any]:
     if has_llm_key:
         try:
             import requests
-            from openinvest.utils.llm import get_llm_config_safe
+            from openinvest.utils.llm import get_llm_config_safe, get_llm_extra_headers
             _llm_key, _llm_base, _llm_model, _llm_provider = get_llm_config_safe()
+            _llm_headers = {**get_llm_extra_headers(), "Authorization": f"Bearer {_llm_key}"}
             # base_url 可能已含 /v1（如 MiMo Token Plan），也可能不含（如 DeepSeek 默认）
             _base_clean = _llm_base.rstrip("/")
             _models_path = "/models" if _base_clean.endswith("/v1") else "/v1/models"
             r = requests.get(
                 f"{_base_clean}{_models_path}",
-                headers={"Authorization": f"Bearer {_llm_key}"},
+                headers=_llm_headers,
                 timeout=8,
+                allow_redirects=False,
             )
             if r.status_code == 200:
                 llm_reachable = "ok"
-                llm_detail = f"LLM API ({_llm_base}) 响应 200，key 有效"
+                llm_detail = "LLM API 响应 200，key 有效"
             elif r.status_code == 401:
                 llm_reachable = "auth_failed"
-                llm_detail = f"LLM API ({_llm_base}) 返回 401，key 无效或已过期"
+                llm_detail = "LLM API 返回 401，key 无效或已过期"
             else:
                 llm_reachable = "unreachable"
-                llm_detail = f"LLM API ({_llm_base}) 返回 HTTP {r.status_code}"
+                llm_detail = f"LLM API 返回 HTTP {r.status_code}"
+        except ValueError:
+            llm_reachable = "network_error"
+            llm_detail = "LLM API 配置无效，请检查 LLM_BASE_URL、API key 和 LLM_EXTRA_HEADERS"
         except Exception as e:
             llm_reachable = "network_error"
-            llm_detail = f"无法连接 LLM API: {type(e).__name__}: {e}"
+            # requests 的异常文本可能包含请求头、凭据或完整 URL。
+            llm_detail = f"无法连接 LLM API（{type(e).__name__}）"
     checks.append({
         "name": "llm_reachable",
         "status": llm_reachable if llm_reachable in ("ok", "skipped") else "optional_for_coordinator",

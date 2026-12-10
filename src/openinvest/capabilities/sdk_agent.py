@@ -127,7 +127,8 @@ class SDKAgent:
                     "（Claude Code）或 references/committee-protocol-hermes.md"
                     "（Hermes / 其他支持子任务委派的 agent）。"
                 )
-            self.client = OpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+            from openinvest.utils.llm import openai_client_kwargs
+            self.client = OpenAI(**openai_client_kwargs(api_key, base_url, max_retries=0))
         else:
             raise ValueError(f"未支持的 provider: {provider}（目前 openai / deepseek，均走 OpenAI 兼容协议）")
 

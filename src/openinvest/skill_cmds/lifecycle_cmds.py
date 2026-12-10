@@ -361,10 +361,16 @@ def cmd_init(args: argparse.Namespace) -> None:
                     or env_data.get("DEEPSEEK_BASE_URL")
                     or "https://api.deepseek.com"
                 )
+                from openinvest.utils.llm import get_llm_extra_headers
+                extra_headers = get_llm_extra_headers(
+                    env_data.get("LLM_EXTRA_HEADERS") or os.getenv("LLM_EXTRA_HEADERS")
+                )
+                parse_kwargs = {"extra_headers": extra_headers} if extra_headers else {}
                 holdings_v2 = _parse_holdings_with_llm(
                     holdings_text,
                     api_key=api_key,
                     base_url=base_url,
+                    **parse_kwargs,
                 )
                 holdings_parse_note = "parsed via LLM"
             except Exception as exc:  # noqa: BLE001 LLM 失败不阻塞 onboarding
