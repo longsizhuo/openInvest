@@ -6,6 +6,9 @@ RSI/MA120/MA250/regime 全 N/A、REGIME=unknown（510500.SS / SPY 复现）。
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pandas as pd
 import pytest
 
@@ -101,3 +104,71 @@ def test_half_formed_nan_bar_is_not_stored(monkeypatch):
     monkeypatch.setattr(ef._STORE, "save_generic_price", lambda sym, d, close, **kw: saved.append((d, close)))
     ef.get_history_data("NANBAR.SS")
     assert saved == [("2020-01-02", 4.389)]
+
+
+@pytest.fixture
+def legacy_class_share(tmp_path, monkeypatch):
+    from openinvest.db import market_store
+
+    monkeypatch.setattr(market_store, "DB_PATH", str(tmp_path / "market.db"))
+    store = market_store.MarketStore()
+    monkeypatch.setattr(ef, "_STORE", store)
+    index = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=1)
+    prices = {"BRK-B": 500.0, "AUDCNY=X": 4.7}
+    requested = []
+
+    def ticker(symbol):
+        requested.append(symbol)
+        price = prices.get(symbol)
+        frame = pd.DataFrame({"Close": [price]}, index=index) if price is not None else pd.DataFrame()
+        return SimpleNamespace(history=lambda **kw: frame)
+
+    monkeypatch.setattr(ef.yf, "Ticker", ticker)
+    monkeypatch.setattr("openinvest.utils.fx.get_fx_rate", lambda q, b="CNY", **kw: 1.0 if q == b else 7.0)
+    pm = SimpleNamespace(
+        cash={"CNY": 1000.0},
+        holdings=[{"symbol": "BRK.B", "units": 2.0, "avg_cost": 300.0, "cost_currency": "USD"}],
+    )
+    yield pm, requested
+    store.conn.close()
+
+
+def test_committee_values_legacy_class_share(legacy_class_share, monkeypatch):
+    from openinvest.core.runner.loaders import _build_default_portfolio_summary
+
+    pm, requested = legacy_class_share
+    summary = Mock(return_value="summary")
+    monkeypatch.setattr("openinvest.utils.portfolio_summary.portfolio_summary_text", summary)
+
+    assert _build_default_portfolio_summary(pm) == "summary"
+    assert requested == ["BRK-B"]
+    summary.assert_called_once_with(pm, 8000.0, {"BRK.B": 500.0}, excluded=[])
+
+
+@pytest.mark.parametrize("target", ["BRK.B", "BRK-B"])
+def test_daily_report_values_legacy_class_share(legacy_class_share, monkeypatch, target):
+    from openinvest.core import committee_runner
+    from openinvest.jobs import daily_report
+
+    pm, requested = legacy_class_share
+    pm.strategy = {"target_assets": [{"symbol": target, "kind": "equity", "currency": "USD"}]}
+    pm.store = Mock()
+    pm.get_user_status = Mock(return_value=SimpleNamespace(cash_cny=1000.0, max_single_invest_cny=0.0))
+    monkeypatch.setattr(daily_report, "PortfolioManager", lambda: pm)
+    monkeypatch.setattr(daily_report, "_MARKET_STORE", ef._STORE)
+    summary = Mock(return_value="summary")
+    monkeypatch.setattr(daily_report, "_portfolio_summary", summary)
+
+    class ReachedCommittee(Exception):
+        pass
+
+    session = Mock(side_effect=ReachedCommittee)
+    monkeypatch.setattr(committee_runner, "run_committee_session", session)
+    with pytest.raises(ReachedCommittee):
+        daily_report.run(send_email=False, optional_model_reviews=False)
+
+    assert requested == ["BRK-B", "AUDCNY=X"]
+    assert session.call_args.kwargs["symbols"] == [target]
+    _, total, current_prices = summary.call_args.args
+    assert total == 8000.0
+    assert current_prices["BRK.B"] == 500.0

@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 from openinvest.db.market_store import MarketStore
+from openinvest.services.symbol_map import normalize_symbol
 from openinvest.utils.eastmoney_fund import fetch_fund_nav_history
 
 # 纯计算核已迁 calc 层（ADR-026）——导回保持历史导出面；本文件只剩 IO shell。
@@ -399,7 +400,8 @@ def adjusted_with_raw(df: pd.DataFrame) -> pd.DataFrame:
 def _save_completed_native_closes(symbol, frame, metadata, received_at):
     from openinvest.utils.market_observation import history_observation, utc_time
 
-    if (metadata.get("symbol") != symbol or metadata.get("instrumentType") not in ("EQUITY", "ETF", "CRYPTOCURRENCY")
+    if (metadata.get("symbol") != normalize_symbol(symbol)
+            or metadata.get("instrumentType") not in ("EQUITY", "ETF", "CRYPTOCURRENCY")
             or not metadata.get("currency") or not {"CloseRaw", "Stock Splits", "Dividends", "Volume"}.issubset(frame)):
         return
     evidence = history_observation(frame, metadata=metadata, now=received_at, received_at=received_at)
@@ -531,7 +533,8 @@ def get_history_data(
         _STORE.mark_fetched('ATTEMPT:yfinance:'+symbol)
         try:
             print(f"🔄 [yfinance] Refreshing {symbol} (period={fetch_period})...")
-            ticker = yf.Ticker(symbol)
+            # Keep the requested cache key for existing history and freshness lookups.
+            ticker = yf.Ticker(normalize_symbol(symbol))
             df_yf = history_with_raw(ticker, period=fetch_period)
             selected_received_at = datetime.now(timezone.utc).isoformat()
             # 复权拼接哨兵（见 _splice_mismatch_days）：≥2 个重叠日差 >1% 才判定复权基准

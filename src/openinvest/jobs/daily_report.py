@@ -38,6 +38,7 @@ from openinvest.jobs.daily_report_builder import (
     portfolio_summary_text,
 )
 from openinvest.services.notifier import EmailDeliveryError, send_gmail_notification
+from openinvest.services.symbol_map import normalize_symbol
 from openinvest.utils.exchange_fee import (
     analyze_multi_timeframe,
     get_cost_report,
@@ -427,12 +428,18 @@ def run(send_email: bool = True, include_report: bool = False, *, max_debate_rou
     # gold_now 仍是 GC=F 黄金的"含点差克价"，单独传进 current_prices
     if "GC=F" not in skipped_assets and gold_now > 0:
         current_prices["GC=F"] = gold_now
-    # 场外基金（FUND:xxxxxx）yfinance 没有：不在 target_assets 里的基金持仓走 quote 层的
-    # 东方财富净值估值，与 status / committee 路径同口径（否则下方循环把它当缺价剔除）
+    prices_by_normalized_symbol = {normalize_symbol(sym): price for sym, price in current_prices.items()}
     for h in pm.holdings:
         sym = str(h.get("symbol", ""))
-        if (h.get("is_tracking_only") or sym in current_prices
-                or sym in skipped_assets or not is_eastmoney_fund(h)):
+        if h.get("is_tracking_only") or sym in current_prices or sym in skipped_assets:
+            continue
+        # The strategy and ledger can use different spellings for the same listing.
+        price = prices_by_normalized_symbol.get(normalize_symbol(sym))
+        if price is not None:
+            current_prices[sym] = price
+            continue
+        # 场外基金走 quote 层的东方财富净值，与 status / committee 路径同口径。
+        if not is_eastmoney_fund(h):
             continue
         quote = get_quote(h)
         if quote is not None:

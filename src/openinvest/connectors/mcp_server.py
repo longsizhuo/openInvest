@@ -1326,9 +1326,11 @@ def track_asset(
 def untrack_asset(
     symbol: Annotated[str, Field(description="yfinance ticker currently in the tracked list.")],
 ) -> Dict[str, Any]:
-    """Remove a symbol from the tracked-asset list — the committee and DCA
-    jobs stop covering it. Holdings and trade history are untouched; allows
-    empty tracked asset list if all assets are untracked.
+    """Remove a symbol from committee coverage. The tracked-asset list can be empty.
+
+    DCA uses ``auto_dca_symbols``. To stop DCA for the symbol, also remove it
+    from that list if configured there. This tool preserves holdings and trade
+    history.
 
     Args:
         symbol: yfinance ticker currently in the tracked list.
