@@ -532,11 +532,11 @@ def test_two_aliases_in_one_followup_commit_one_canonical_claim(context):
 def test_slow_legacy_receipt_preparation_does_not_block_unrelated_notification_writer(context, monkeypatch):
     import sqlite3
     store, box, database, calls = context
-    old = enqueue(box, 'legacy-other-symbol', ('b',), symbol='SYNTH_B')
+    old = enqueue(box, 'legacy-same-symbol', ('b',))
     version = database.get_event('b')['_version_id']
     with box.connection() as db:
         db.execute("UPDATE followups SET status='queued',submitted=?,submitted_causes=? WHERE notification_id=?",
-            (json.dumps({'SYNTH_B':'historical-task'}),json.dumps({'SYNTH_B':{'b':version}}),old))
+            (json.dumps({'SYNTH_A':'historical-task'}),json.dumps({'SYNTH_A':{'b':version}}),old))
     current = enqueue(box, 'fresh-current-input')
     entered, release = Event(), Event()
     original = EventStore.get_event
@@ -581,3 +581,68 @@ def test_revocation_between_legacy_preparation_and_claim_still_blocks_reuse(cont
     assert len(calls) == 1
     assert state(box, follower)['status'] == 'verification_required'
     assert state(box, follower)['error'] == 'shared_dispatch_source_unqualified'
+
+
+def test_large_legacy_receipt_batch_parses_one_governance_view_and_preserves_single_dispatch(context,monkeypatch):
+    from openinvest.services.source_reporting import ReportingPolicy
+    store,box,database,calls=context
+    first=enqueue(box,'original-for-batch')
+    dispatch.dispatch_followups(box,now=NOW,only_id=first,event_store=database)
+    path=store.data_root/'integrity/eligibility.json'
+    value=json.loads(path.read_text())
+    value['artifacts'].update({f'audit-filler:{i}':{'parents':[],'allowed_uses':['audit'],'origin':'unverified'}
+                               for i in range(2000)})
+    path.write_text(json.dumps(value))
+    followers=[enqueue(box,f'legacy-copy-{i}') for i in range(12)]
+    count=[];original=ReportingPolicy.__init__
+    def counted(self,root):count.append(root);original(self,root)
+    monkeypatch.setattr(ReportingPolicy,'__init__',counted)
+    dispatch.dispatch_followups(box,now=NOW+timedelta(minutes=1),event_store=database)
+    assert len(count)==1
+    assert len(calls)==1 and all(state(box,ident)['status']=='queued' for ident in followers)
+    # The view is batch-local. A later real withdrawal must immediately apply.
+    Eligibility(store.data_root).revoke('event:a','withdrawn after the previous batch')
+    revoked=enqueue(box,'after-withdrawal')
+    dispatch.dispatch_followups(box,now=NOW+timedelta(minutes=2),only_id=revoked,event_store=database)
+    assert len(calls)==1 and state(box,revoked)['status']=='revoked'
+
+def test_known_cause_rechecks_original_source_without_legacy_migration(context, monkeypatch):
+    _, box, database, calls = context
+    first = enqueue(box, "original")
+    dispatch.dispatch_followups(box, now=NOW, only_id=first, event_store=database)
+    follower = enqueue(box, "same-reported-content")
+
+    def unexpected_scan(*args, **kwargs):
+        pytest.fail("lookup of a recorded cause scanned the legacy receipts")
+
+    monkeypatch.setattr(dispatch, "_prepare_confirmed_causes", unexpected_scan)
+    checks = []
+    qualify = dispatch._receipt_source_qualified
+
+    def record_check(index, receipt, **kwargs):
+        checks.append(receipt["source_event_id"])
+        return qualify(index, receipt, **kwargs)
+
+    monkeypatch.setattr(dispatch, "_receipt_source_qualified", record_check)
+    dispatch.dispatch_followups(box, now=NOW, only_id=follower, event_store=database)
+    assert checks == ["a"]
+    assert len(calls) == 1 and state(box, follower)["status"] == "queued"
+
+
+def test_fresh_claim_skips_legacy_sources_for_other_symbols(context, monkeypatch):
+    _, box, database, calls = context
+    old = enqueue(box, "old-b", ("b",), symbol="SYNTH_B")
+    version = database.get_event("b")["_version_id"]
+    with box.connection() as db:
+        db.execute("UPDATE followups SET status='queued',submitted=?,submitted_causes=? WHERE notification_id=?",
+                   (json.dumps({"SYNTH_B": "historic-task"}), json.dumps({"SYNTH_B": {"b": version}}), old))
+    current = enqueue(box, "new-a")
+    original = database.get_event_with_sources
+
+    def read_source(eid, **kwargs):
+        assert eid != "b", "A new claim consulted a different symbol's historical source"
+        return original(eid, **kwargs)
+
+    monkeypatch.setattr(database, "get_event_with_sources", read_source)
+    dispatch.dispatch_followups(box, now=NOW, only_id=current, event_store=database)
+    assert len(calls) == 1 and state(box, current)["status"] == "queued"

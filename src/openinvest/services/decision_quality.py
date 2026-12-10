@@ -122,6 +122,11 @@ def findings(memory_root: Path, *, hold_window: int = 20) -> list[dict]:
             out.append({"key": f"quality:untrusted:{symbol}:{rows[-1][0].date()}", "since": rows[-1][0],
                         "text": f"[QUALITY_ALERT] {symbol} 输入或版本未通过核验，当前无可执行建议，不能当作普通 HOLD。"})
         elif health.get("decision_status")=="REVIEW_REQUIRED":
+            scenario=health.get('scenario_validation') or {}
+            if any('plan' in str(item.get('path','')) for item in scenario.get('errors',[])):
+                out.append({'key':f"quality:proposal_plan_schema:{symbol}:{scenario.get('memo_sha256','unknown')}",
+                            'since':rows[-1][0],'one_shot':True,
+                            'text':f"[QUALITY_ALERT] {symbol} 原提案的计划结构未通过校验，未登记为可执行复核条件；完整原文保留审计，需修复后再使用。"})
             review=health.get("reasoning_review") or {}
             ident=review.get("request_sha256") or rows[-1][0].date().isoformat()
             failed=review.get('status')=='failed'
@@ -135,22 +140,37 @@ def findings(memory_root: Path, *, hold_window: int = 20) -> list[dict]:
             p = json.loads(path.read_text())
             if p == {}:
                 continue  # Historical no-plan placeholders are not corrupt records.
-            from openinvest.services.review_plans import plan_qualification
+            from openinvest.services.review_plans import _BANK_GOLD_SYMBOL, plan_qualification
             from openinvest.core.memory_store import MemoryStore
             plan_audit['nodes']=0
             qualification=plan_qualification(MemoryStore(root),p.get('symbol',''),p,purpose=p.get('purpose','review'),_audit=plan_audit)
             if not qualification['allowed'] and p.get('state')!='retired_audit_only':
                 out.append({'key':f"quality:plan_parent:{p.get('plan_id',path.stem)}",'since':datetime.fromisoformat(p['changed_at']),
                             'one_shot':True,'text':f"[QUALITY_ALERT] {p.get('symbol',path.stem)} 旧生成计划的父决策、来源或条件绑定尚未通过核对，旧目标仅供审计，不能当作用户限制或继续等待的依据。"})
-            if p.get("state") == "active" and datetime.fromisoformat(p["spec"]["expires_at"]) <= datetime.now(timezone.utc):
-                out.append({"key": f"quality:plan_expiry:{p['plan_id']}", "since": datetime.fromisoformat(p["spec"]["expires_at"]),
+            state = p.get("state")
+            spec = p.get("spec") or {}
+            expiry = datetime.fromisoformat(spec["expires_at"]) if state in ("active", "expired") else None
+            deadline_passed = expiry is not None and expiry <= datetime.now(timezone.utc)
+            next_posting = p.get("symbol") == _BANK_GOLD_SYMBOL and spec.get("next_bank_posting") is True
+            expired_without_posting = next_posting and deadline_passed and not p.get("trigger_observation")
+            if expired_without_posting and qualification['allowed']:
+                key = f"quality:next_bank_posting_expiry:{p['plan_id']}"
+                if key + "#once" not in delivered:
+                    out.append({"key": key, "since": expiry, "one_shot": True,
+                                "resolution_state": "expired_without_recorded_posting_review",
+                                "text": f"[QUALITY_ALERT] {p['symbol']} 首笔挂牌复核计划已到期。"
+                                        "有效期内未记录用于该复核的核准双边挂牌，计划没有生成新判断。"})
+            elif state == "active" and deadline_passed and not next_posting:
+                out.append({"key": f"quality:plan_expiry:{p['plan_id']}", "since": expiry,
                             "text": f"[QUALITY_ALERT] {p.get('symbol',path.stem)} 等待计划已到期；报价不可用也必须复核。"})
             for event in p.get("alerts", []):
+                if expired_without_posting and event['kind'] == 'expired' and event.get('plan_id') == p.get('plan_id'):
+                    continue
                 key = f"quality:plan_event:{event['id']}"
                 if key + "#once" not in delivered:
                     out.append({"key": key, "since": datetime.fromisoformat(event["at"]), "one_shot": True,
                                 "text": f"[QUALITY_ALERT] {event['symbol']} 等待计划发生 {event['kind']}（计划 {event.get('plan_id')}）。旧条件及变更记录已保存，需要复核；不自动下单。"})
-            if p.get("state") in ("triggered", "expired") or p.get("last_error"):
+            if state == "triggered" or (state == "expired" and not expired_without_posting) or p.get("last_error"):
                 out.append({"key": f"quality:plan:{p.get('plan_id', path.stem)}:{p.get('state')}:{p.get('last_error','')}",
                             "since": datetime.fromisoformat(p.get("first_error_at") or p["changed_at"]),
                             "text": f"[QUALITY_ALERT] {p.get('symbol',path.stem)} 等待计划需要复核：{p.get('last_error') or p.get('state')}；不得静默把门槛移到下一价位。"})

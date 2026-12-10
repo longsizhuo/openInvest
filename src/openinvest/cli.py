@@ -42,7 +42,7 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, get_args
 
 from openinvest.paths import INVEST_ROOT  # noqa: E402
 
@@ -102,13 +102,16 @@ def main() -> None:
     # _print_json 用 sys.__stdout__ 写真正的 JSON。
     sys.stdout = sys.stderr
 
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
 
     # 远端模式（hub-and-spoke）：INVEST_API_BASE 设置时子命令转发给远端 hub。
     # 必须在 args.func（任何 MemoryStore()/PortfolioManager() 实例化）之前分发——
     # MemoryStore.__init__ 会 mkdir memory/，客户端机器不应产生这个目录。
     import os
     if os.getenv("INVEST_API_BASE", "").strip():
+        if args.cmd == "prepare_committee" and args.jawz_as_of is not None:
+            parser.error("--jawz-as-of requires local prepare_committee; the remote hub API does not accept it")
         from openinvest.remote_dispatch import maybe_dispatch_remote
         if maybe_dispatch_remote(args):
             return
@@ -131,8 +134,16 @@ def _add_idempotency_key(p: argparse.ArgumentParser) -> None:
                         "远端模式不传会自动生成 uuid4，出错时回显供重试")
 
 
+def _trade_ids(value: str) -> list[int | str]:
+    refs = (item.strip() for item in value.split(","))
+    return [ref if ref.startswith("history:") else int(ref) for ref in refs]
+
+
 def build_parser() -> argparse.ArgumentParser:
     """全部子命令的 argparse 定义（tests/test_mcp_server.py 的 CLI↔MCP 对等测试也读它）。"""
+    from openinvest.calc.research_evaluation import PRICE_MODELS
+    from openinvest.core.decision_calc import FeedbackReason, FeedbackStatus, FillStatus
+
     parser = _JsonArgumentParser(prog="skill")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -146,6 +157,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_brief)
     sub.add_parser("live_prices").set_defaults(func=cmd_live_prices)
     sub.add_parser("discipline", help="委员会纪律台账(不作为率+拦冲动+反事实损益)").set_defaults(func=cmd_discipline)
+    p = sub.add_parser("user_action_plan", help="查看当前建议、整手数量、费用、交易前后风险和阻塞原因")
+    p.add_argument("--research-bundle-ref", type=Path, help="本机 research_bundle get 输出的 JSON 引用文件")
+    p.set_defaults(func=cmd_user_action_plan)
+    p = sub.add_parser("user_alpha_scoreboard", help="按执行证据比较系统方案、用户操作与持有的净结果")
+    p.add_argument("--days", type=int, default=90, help="回看决策的天数（1–3650）")
+    p.add_argument("--window-days", type=int, choices=(1, 7, 30), default=30, help="比较窗口的日历天数")
+    p.set_defaults(func=cmd_user_alpha_scoreboard)
+    p = sub.add_parser("confirm_position_limits", help="记录券商显示的实际持仓数量、可卖数量和每手数量")
+    p.add_argument("symbol")
+    p.add_argument("--held-units", required=True, type=float)
+    p.add_argument("--sellable-units", required=True, type=float)
+    p.add_argument("--lot-size", required=True, type=int)
+    p.add_argument("--currency", required=True)
+    p.add_argument("--kind", required=True, choices=("equity", "etf"))
+    p.add_argument("--observed-at", required=True, type=datetime.fromisoformat, help="观察这些券商数据的时间（含时区）")
+    p.set_defaults(func=cmd_confirm_position_limits)
 
     p = sub.add_parser("decisions",
         help="统一决策视图：决议↔干预↔执行↔结果 join + 采纳率（等价 GET /api/decisions）")
@@ -158,16 +185,30 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("explain_decision",
         help="单条决议完整回放：4 角色辩论全文 + CIO memo + path snapshot（等价 MCP explain_decision）")
-    p.add_argument("decision_id", help='形如 "2026-07-03/GC=F"（decisions 输出里的 decision_id）')
+    p.add_argument("decision_id", help='decisions 返回的 UUID，也接受能唯一定位的旧日期/标的键')
     p.set_defaults(func=cmd_explain_decision)
 
     p = sub.add_parser("record_execution",
-        help="记录你对某条决议的执行/拒绝 + 原因（等价 POST /api/decisions/execution）")
-    p.add_argument("decision_id", help='形如 "2026-07-03/GC=F"（decisions 输出里的 decision_id）')
-    p.add_argument("--rejected", action="store_true", help="标记为未执行（默认=已执行）")
+        help="记录某条决议的实际执行声明和原因（等价 POST /api/decisions/execution）")
+    p.add_argument("decision_id", help='decisions 返回的 UUID，也接受能唯一定位的旧日期/标的键')
+    p.add_argument("--rejected", action="store_true", help="确认本决策未发生交易、维持原仓。只表态拒绝请用 record_feedback")
     p.add_argument("--reason", help="原因（估值过高/资金不足/不同意委员会/...），宿主 Agent 采集")
-    p.add_argument("--trade-ids", dest="trade_ids", help="关联 trades.db id，逗号分隔（可选）")
+    p.add_argument("--trade-ids", type=_trade_ids, help="逗号分隔的 trades.db 整数 ID 或 history:<序号>")
+    p.add_argument("--reported-fills", type=json.loads, help="自报成交的 JSON 数组，每笔含 side、units、price、currency、fee 和带时区的 executed_at")
+    p.add_argument("--fill-status", choices=get_args(FillStatus))
+    p.add_argument("--plan-ref", help="用户看到的 user_action_plan 行引用")
+    p.add_argument("--context-id")
+    p.add_argument("--idempotency-key")
     p.set_defaults(func=cmd_record_execution)
+    p = sub.add_parser("record_feedback", help="记录用户对建议的反馈")
+    p.add_argument("decision_id", help="decisions 返回的决议 ID")
+    p.add_argument("feedback_status", choices=get_args(FeedbackStatus))
+    p.add_argument("--reason", choices=get_args(FeedbackReason))
+    p.add_argument("--display-confirmed", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--plan-ref", help="用户看到的 user_action_plan 行引用")
+    p.add_argument("--context-id")
+    p.add_argument("--idempotency-key")
+    p.set_defaults(func=cmd_record_feedback)
     sub.add_parser("doctor").set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("init")
@@ -207,10 +248,44 @@ def build_parser() -> argparse.ArgumentParser:
                    help="可选：调 DeepSeek 给一句话中文总结（需要 DEEPSEEK_API_KEY）")
     p.set_defaults(func=cmd_correlate)
 
+    p = sub.add_parser("research_bundle", help="发布公共研究整包，或获取已签名的版本并预览账户方案")
+    bundle = p.add_subparsers(dest="operation", required=True)
+    publish = bundle.add_parser("publish", help="从本地带可得时间的收盘行情归档构建并签名，写入静态发布目录")
+    publish.add_argument("archive", type=Path, help="公共资产池与逐条收盘行情的 JSON 归档")
+    publish.add_argument("--version", required=True, help="资产池内唯一的不可变发布版本")
+    publish.add_argument("--author", required=True, help="研究包作者标识")
+    publish.add_argument("--expires-at", required=True, help="含时区的 ISO 8601 失效时刻")
+    publish.add_argument("--signing-key", type=Path, required=True, help="本地未加密的 Ed25519 PKCS#8 PEM 私钥文件")
+    publish.add_argument("--output-dir", type=Path, required=True, help="静态发布目录，写入 <资产池>/<版本>.json")
+    publish.add_argument("--model", action="append", choices=PRICE_MODELS,
+                         help="可重复指定价格模型，第一个模型提供签名包的 return_distribution 字段")
+    fetch = bundle.add_parser("get", help="下载指定投资范围和版本的整包，输出不可变引用")
+    fetch.add_argument("universe_id")
+    fetch.add_argument("version")
+    resolve = bundle.add_parser("resolve", help="按用途解析已缓存的签名包")
+    resolve.add_argument("bundle_ref", type=Path, help="get 输出的 JSON 引用文件")
+    resolve.add_argument("--use", choices=["audit", "evaluate", "advice"], required=True)
+    preview = bundle.add_parser("preview", help="使用 advice 视图、本地账户快照和用户约束生成只读方案")
+    preview.add_argument("bundle_ref", type=Path)
+    preview.add_argument("account_snapshot", type=Path)
+    preview.add_argument("user_policy", type=Path)
+    for operation in (publish, fetch, resolve, preview):
+        operation.add_argument("--as-of", required=True, type=datetime.fromisoformat,
+                               help="含时区的 ISO 8601 研究时点")
+        operation.set_defaults(func=cmd_research_bundle)
+
+    p = sub.add_parser("research-cache", help="预热服务端共享的只读研究缓存")
+    warm = p.add_subparsers(dest="operation", required=True).add_parser("warm", help="按最新已收盘日线填充 Chronos-Bolt 区间")
+    warm.add_argument("--symbols", nargs="+", required=True, metavar="SYMBOL", help="空格分隔的标的代码")
+    warm.set_defaults(func=cmd_warm_research_cache)
+
     p = sub.add_parser("prepare_committee")
     p.add_argument("symbol")
     p.add_argument("--provider", default="agent")
     p.add_argument("--model", default="")
+    p.add_argument("--research-bundle-ref", type=Path, help="本机 research_bundle get 输出的 JSON 引用文件")
+    p.add_argument("--jawz-as-of", metavar="YYYY-MM-DD",
+                   help="本地准备委员会时附上指定日期的 Jawz 宏观状态。委员会行情仍取当前原生数据源")
     p.set_defaults(func=cmd_prepare_committee)
 
     p = sub.add_parser("save_committee")
@@ -235,6 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
              "不依赖 Claude Code 的 Agent 工具）。需要 DEEPSEEK_API_KEY。",
     )
     p.add_argument("symbol")
+    p.add_argument("--research-bundle-ref", type=Path, help="本机 research_bundle get 输出的 JSON 引用文件")
     p.add_argument(
         "--force", action="store_true",
         help="即使今天已经跑过也重新跑（默认会读 cache 不重复消耗 token）",
@@ -417,6 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ---- strategy 写操作（issue #179：读写对等，与 MCP 工具同名同语义）----
     p = sub.add_parser("set_allocations", help="改股票/现金目标配比（两者和必须 ≈1）和/或按标的的目标权重 --target-pct、报警线 --alert")
     p.add_argument("--stock", type=float, default=None, help="股票目标比例 0~1（与 --cash 一起传）")
+    p.add_argument("--action-plan-policy", type=Path, help="替换方案约束与已确认的券商比例费用（JSON 文件）")
     p.add_argument("--cash", type=float, default=None, help="现金目标比例 0~1（与 --stock 一起传）")
     p.add_argument("--target-pct", action="append", metavar="SYMBOL=PCT", default=None,
                    help="按标的设目标权重（占总资产的 0~1 小数，可重复，如 --target-pct 510300.SS=0.3；"
@@ -464,6 +541,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "sell_to_rebalance 超配一律卖回目标")
     p.add_argument("--band-pct", dest="band_pct", type=float, default=5.0,
                    help="漂移带（百分点，默认 5）：偏离目标不超过它就不动")
+    p.add_argument("--target-vol", type=float, default=argparse.SUPPRESS,
+                   help="按当前组合缩放至目标年化波动率（如 0.10），需传 --fee-bps")
+    p.add_argument("--fee-bps", type=float, default=argparse.SUPPRESS,
+                   help="每笔买卖的估计费率（基点，10 表示 0.1%%），已知免佣可填 0")
+    p.add_argument("--frequency", choices=["daily", "weekly"], default=argparse.SUPPRESS,
+                   help="组合风险收益区间，默认日频")
+    p.add_argument("--shrinkage", type=float, default=argparse.SUPPRESS,
+                   help="协方差向对角线收缩的比例，默认 0（样本协方差）")
     p.set_defaults(func=cmd_rebalance_plan)
 
     p = sub.add_parser(
@@ -494,6 +579,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--symbols", help="受影响的 ticker，逗号分隔（如 GC=F,NDQ.AX）")
     p.add_argument("--entities", help="关键实体，逗号分隔")
     p.add_argument("--source-snapshot-id",help="绑定 pending_news 的原始来源快照，不改写原文")
+    p.add_argument("--release-comparison", type=json.loads, metavar="JSON",
+                   help="随 --claim 提交同口径实际值、发布前预期及逐字引文，可另附发行人指引对照")
     p.set_defaults(func=cmd_ingest_event)
 
     p = sub.add_parser("pending_news",

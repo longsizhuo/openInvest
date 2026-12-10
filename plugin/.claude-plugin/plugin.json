@@ -1,11 +1,11 @@
 {
   "name": "invest",
-  "description": "Self-hosted multi-asset AI investment committee. View portfolio + live prices, track any yfinance symbol (A-share / HK / US / ETF / crypto / commodity), and run a 4-role LLM committee for buy/sell verdicts. Ships an MCP server (incl. decision accounting: decisions / explain_decision / record_execution) + the committee-workflow skills. Backend installs from PyPI via uvx on first call — no clone, no venv. Never places real orders.",
+  "description": "Hosted MCP investment committee, portfolio ledger, and market data for AI agents (https://openinvest.involutionhell.com/mcp via 1-minute OAuth; optional local self-hosting available).",
   "author": {
     "name": "longsizhuo",
     "url": "https://github.com/longsizhuo"
   },
-  "homepage": "https://github.com/longsizhuo/openInvest",
+  "homepage": "https://openinvest.involutionhell.com",
   "repository": "https://github.com/longsizhuo/openInvest",
   "license": "MIT",
   "keywords": [

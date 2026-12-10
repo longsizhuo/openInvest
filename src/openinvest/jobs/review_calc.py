@@ -148,20 +148,20 @@ def _flat_band(atr_pct: float, window_days: int) -> float:
     return band_pct / 100.0
 
 
-def _is_hit(verdict: str, return_pct: float, flat_threshold: float = 0.03) -> bool:
+def _is_hit(verdict: str, return_pct: float, flat_threshold: float = 0.03) -> Optional[bool]:
     """verdict 方向是否被事后行情验证。
 
     flat_threshold: HOLD "没动" 的阈值（小数）。默认 0.03 仅作回退；正常由
     review_one 按资产波动率传入 _flat_band 的结果。
     """
-    direction = EXPECTED_DIRECTION.get(verdict, "flat")
+    direction = EXPECTED_DIRECTION.get(verdict)
     if direction == "up":
         return return_pct > 0
     elif direction == "down":
         return return_pct < 0
     elif direction == "flat":
         return abs(return_pct) < flat_threshold  # |涨跌| < 该资产窗口波动 = HOLD 命中
-    return False
+    return None
 
 
 def wilson_ci(k: int, n: int, z: float = 1.96) -> Optional[List[float]]:

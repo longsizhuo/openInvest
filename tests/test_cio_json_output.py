@@ -2,11 +2,14 @@
 负 alloc 保号（治 TRIM 被吞那类 regex bug），sanity checks 照旧生效，
 worker_brief backstop 在 JSON 模式（CIO 输出不回显哨兵）下仍能强制 HOLD。
 + supports_json_output 门控（默认尝试 + env 优雅覆盖，非 provider==）。"""
+import json
 import os
 
 import pytest
 
-from openinvest.core.committee.cio_parse import parse_cio_memo
+from openinvest.core.committee.cio_parse import parse_cio_memo, strict_cio_json
+from openinvest.core.committee.reasoning_quality import alternative_contract
+from openinvest.core.committee.scenarios import apply_scenario_validation, narrative_schema_errors, validate_scenarios
 from openinvest.utils.llm import supports_json_output
 
 
@@ -31,21 +34,29 @@ def test_fields_preserve_negative_alloc():
     assert r["reentry_price"] == 950.0
 
 
-def test_fields_sanity_buy_overdrive_downgrade():
-    # Sanity 1 仍生效：高置信 BUY → 降级 ACCUMULATE
+def test_fields_confidence_shadow_does_not_rewrite_action():
+    # Confidence is not a calibrated event probability or a directional veto.
     r = parse_cio_memo("(json)", fields={"verdict": "BUY", "confidence": 0.99,
                                          "suggested_alloc_cny": 3000})
-    assert r["verdict"] == "ACCUMULATE"
-    assert r["_original_verdict"] == "BUY"
+    assert r["verdict"] == "BUY"
+    assert r["alloc_cny"] == 3000
+    assert r["_legacy_confidence_rule_shadow"]["applied"] is False
 
 
 def test_fields_worker_unavailable_backstop_via_brief():
-    # JSON 模式 CIO 输出是纯 JSON、不回显哨兵 → 靠 worker_brief 查到 worker 失败 → 强制 HOLD
+    # JSON 输出可不回显失败标记，解析仍检查原始角色简报。
     fields = {"verdict": "BUY", "confidence": 0.9, "suggested_alloc_cny": 8000}
     brief = "QUANT: ...\nRISK: [WORKER_UNAVAILABLE] reason=retry_exhausted\n"
     r = parse_cio_memo("(json, 无哨兵)", fields=fields, worker_brief=brief)
-    assert r["verdict"] == "HOLD"
-    assert r["alloc_cny"] == 0
+    assert r["verdict"] == "UNCLEAR" and r["decision_status"] == "DATA_UNTRUSTED"
+    assert r["_raw_proposal"]["verdict"] == "BUY"
+    assert r["confidence"] == 0 and r["alloc_cny"] == 0
+
+
+def test_fields_accept_explicit_unclear_without_creating_an_action():
+    result = parse_cio_memo("(json)", fields={"verdict": "UNCLEAR", "confidence": 0, "suggested_alloc_cny": 8000})
+    assert result["verdict"] == result["_raw_proposal"]["verdict"] == "UNCLEAR"
+    assert result["alloc_cny"] == 0 and result["decision_status"] == "REVIEW_REQUIRED"
 
 
 def test_fields_garbage_degrades_not_crash():
@@ -55,10 +66,72 @@ def test_fields_garbage_degrades_not_crash():
     assert r["verdict"] == "UNCLEAR"
     assert r["confidence"] == 0.0
     assert r["alloc_cny"] == 0
+    assert {"code": "proposal_schema_invalid", "path": "confidence"} in narrative_schema_errors(r["_raw_proposal"])
+
+
+@pytest.mark.parametrize(("field", "invalid", "output_field", "safe_value"), [
+    ("suggested_alloc_cny", [1200], "alloc_cny", 0),
+    ("suggested_alloc_cny", {"amount": 1200}, "alloc_cny", 0),
+    ("suggested_alloc_cny", True, "alloc_cny", 0),
+    ("suggested_alloc_cny", False, "alloc_cny", 0),
+    ("suggested_alloc_cny", None, "alloc_cny", 0),
+    ("suggested_alloc_cny", "约 1200，尚未核定", "alloc_cny", 0),
+    ("suggested_alloc_cny", 1200.9, "alloc_cny", 0),
+    ("suggested_alloc_cny", "1200.9", "alloc_cny", 0),
+    ("suggested_alloc_cny", "12,00", "alloc_cny", 0),
+    ("confidence", [], "confidence", 0.0),
+    ("confidence", {}, "confidence", 0.0),
+    ("confidence", True, "confidence", 0.0),
+    ("confidence", None, "confidence", 0.0),
+    ("reentry_price", True, "reentry_price", None),
+    ("reentry_price", [950], "reentry_price", None),
+])
+def test_invalid_json_numeric_fields_reach_proposal_validation(field, invalid, output_field, safe_value):
+    wire = {"verdict": "BUY", "suggested_alloc_cny": 1200, "confidence": 0.7, field: invalid}
+    proposal = parse_cio_memo("Fixture", fields=strict_cio_json(json.dumps(wire)))
+    raw = proposal["_raw_proposal"]
+    assert raw[output_field] == safe_value
+    assert raw["_invalid_json_fields"] == [field]
+
+    validation = validate_scenarios(None, [], fields=raw)
+    assert validation["errors"] == [{"code": "proposal_schema_invalid", "path": field}]
+    apply_scenario_validation(proposal, validation)
+    assert proposal["decision_status"] == "REVIEW_REQUIRED"
+    assert proposal["alloc_cny"] == 0
+
+
+def test_explicit_numeric_strings_are_accepted():
+    proposal = parse_cio_memo("Fixture", fields={
+        "verdict": "BUY", "suggested_alloc_cny": "1,200", "confidence": "0.7", "reentry_price": "950",
+    })
+    assert (proposal["alloc_cny"], proposal["confidence"], proposal["reentry_price"]) == (1200, 0.7, 950)
+    assert "_invalid_json_fields" not in proposal["_raw_proposal"]
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+def test_json_prompt_has_one_parseable_wire_example(monkeypatch, lang):
+    from openinvest.capabilities.committee.cio import build_cio_prompt
+
+    monkeypatch.setenv("INVEST_LANG", lang)
+    prompt = build_cio_prompt({"symbol": "SYNTHETIC"}, json_mode=True)
+    assert "VERDICT:" not in prompt and "ALTERNATIVES_JSON:" not in prompt and "EXECUTION_PLAN:" not in prompt
+    example = strict_cio_json(prompt[prompt.index('\n{\n'):prompt.index('\n}\n') + 2])
+    assert all("reentry_condition" not in option for option in example["alternatives"])
+    raw = parse_cio_memo(example["memo"], fields=example)["_raw_proposal"]
+    assert alternative_contract(raw) == {"valid": True}
+    assert not validate_scenarios(None, example["scenario_analysis"], memo=example["memo"], fields=raw)["errors"]
+
+
+def test_json_allocation_aliases_cannot_pick_a_value_by_key_order():
+    proposal = parse_cio_memo("Fixture", fields={
+        "verdict": "BUY", "confidence": 0.7, "suggested_alloc_cny": 2000, "suggested_alloc_usd": 100,
+    })
+    assert proposal["alloc_cny"] == 0
+    assert proposal["_raw_proposal"]["_duplicate_protocol_fields"] == ["suggested_alloc_cny", "suggested_alloc_usd"]
 
 
 def test_fields_verdict_restricted_to_enum():
-    # JSON verdict 与 regex 路径同口径：只认 5 个合法值，其余 → UNCLEAR（不再原样进邮件标题/正文）
+    # JSON 和文本路径均拒绝未声明的方向。
     base = {"confidence": 0.7, "suggested_alloc_cny": 5000}
     for v in ("STRONG_BUY", "BUY|ACCUMULATE|HOLD|TRIM|SELL", "买入"):
         assert parse_cio_memo("(json)", fields={**base, "verdict": v})["verdict"] == "UNCLEAR"

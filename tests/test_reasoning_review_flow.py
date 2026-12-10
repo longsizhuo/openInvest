@@ -5,16 +5,16 @@ import json
 from openinvest.core.committee.reasoning_quality import CHECKS
 from openinvest.core.decision_evidence import prepare_context
 from openinvest.core.memory_store import MemoryStore
+from tests.integrity_helpers import exit_alternatives
 from openinvest.core.runner.coordinator import save_committee_transcript
 
 
-def transcript():
-    alternatives=[{"kind":kind,"applicability":"unknown","exit_intent":{
-        "REDUCE_RISK":"risk_reduction","TACTICAL_REENTRY":"tactical_reentry"}.get(kind)}
-        for kind in ["HOLD_EXISTING","ADD","REDUCE_RISK","TACTICAL_REENTRY"]]
+def transcript(alternatives=None):
+    if alternatives is None:
+        alternatives = exit_alternatives()
     roles={"MACRO":"SIGNAL: neutral\nSTRENGTH: 4","QUANT_R1":"SIGNAL: neutral\nSTRENGTH: 4",
-           "QUANT_R2":"ADJUSTED_SIGNAL: neutral\nSTRENGTH: 4","RISK_R1":"SIGNAL: concerned\nSTRENGTH: 4",
-           "RISK_R2":"ADJUSTED_SIGNAL: concerned\nSTRENGTH: 4","CIO":"VERDICT: HOLD\nCONFIDENCE: 0.6\nDOMINANT_VIEW: risk\nSUGGESTED_ALLOC_CNY: 0\nALTERNATIVES_JSON: "+json.dumps(alternatives)}
+           "QUANT_R2":"ADJUSTED_SIGNAL: neutral\nSTRENGTH: 4","RISK_R1":"SIGNAL: concerned\nSTRENGTH: 4\nMARKET_RISK: elevated\nLIQUIDITY: available",
+           "RISK_R2":"ADJUSTED_SIGNAL: concerned\nSTRENGTH: 4\nMARKET_RISK: elevated\nLIQUIDITY: available","CIO":"VERDICT: HOLD\nCONFIDENCE: 0.6\nDOMINANT_VIEW: risk\nSUGGESTED_ALLOC_CNY: 0\nMARKET_ASSESSMENT_JSON: "+json.dumps({"event": "terminal_return", "direction": "unknown", "horizon": "unknown"})+"\nALTERNATIVES_JSON: "+json.dumps(alternatives)}
     return "\n\n".join("=== "+name+" ===\n"+body for name,body in roles.items())
 
 
@@ -115,3 +115,92 @@ def test_direct_failed_review_marks_bound_risk_cause_waiting(tmp_path,monkeypatc
     assert pending[0]["review_requests"][0]["request_sha256"]=="synthetic-review"
     from openinvest.services.decision_quality import findings
     assert any(row.get('resolution_state')=='rejected_proposal' and '被否决' in row['text'] for row in findings(store.root))
+
+
+def test_direct_verifier_receives_every_analyst_reply_with_its_actual_round(monkeypatch):
+    from openinvest.core.committee import debate
+
+    market = "CURRENT BANK POSTING\n" + "verified row\n" * 800 + "fixed one-posting delay, original fifth bank bid"
+    replies = {}
+    inputs = {}
+    captured = {}
+
+    class Agent:
+        def __init__(self, role, round_label):
+            self.role = role
+            self.round_label = round_label
+
+        def run(self, prompt):
+            inputs[(self.role, self.round_label)] = prompt
+            if self.role == "cio":
+                return "VERDICT: HOLD\nCONFIDENCE: 0.6\nDOMINANT_VIEW: risk\nSUGGESTED_ALLOC_CNY: 0"
+            round_number = 1 if self.round_label == "opening" else int(self.round_label.rsplit("_", 1)[1])
+            signal = "SIGNAL" if round_number == 1 else "ADJUSTED_SIGNAL"
+            text = (f"{signal}: unknown\nSTRENGTH: {round_number}\nMARKET_RISK: unknown\nLIQUIDITY: unknown\n"
+                    f"{self.role} evidence from round {round_number}")
+            replies[f"analyst_{self.role.upper()}_R{round_number}"] = text
+            return text
+
+    def review(request, **kwargs):
+        captured.update(request["sources"])
+        return {"status": "passed"}
+
+    monkeypatch.setattr(debate, "_create_agent", lambda _prompt, **kw: Agent(kw["role"], kw["round_label"]))
+    monkeypatch.setattr(debate, "_check_convergence", lambda *args: False)
+    monkeypatch.setattr("openinvest.utils.llm.supports_json_output", lambda: False)
+    monkeypatch.setattr("openinvest.services.reasoning_review.review_once", review)
+
+    debate.run_committee({"symbol": "BOT-CNY-GOLD"}, market, "Macro view", "Synthetic account",
+                         max_debate_rounds=4, persist_to_memory=False)
+
+    assert len(replies) == 8 and all(market in prompt for prompt in inputs.values())
+    assert captured["market"]["text"] == market
+    assert {name: captured[name]["text"] for name in replies if name in captured} == replies
+
+
+def test_billed_empty_verifier_does_not_automatically_charge_same_request_again(tmp_path,monkeypatch):
+    from openinvest.core.committee.reasoning_quality import make_request
+    from openinvest.services.reasoning_review import review_once
+    monkeypatch.setattr('openinvest.paths.INVEST_ROOT',tmp_path)
+    req=make_request(sources={},proposal={'fields':{'verdict':'HOLD','alternatives':exit_alternatives(),
+        'market_assessment':{'event':'terminal_return','direction':'unknown','horizon':'unknown'}},
+        'memo':'synthetic qualitative judgment'})
+    called=[]
+    def ask(*args):called.append(1);return ''
+    first=review_once(req,memory_root=tmp_path/'memory',agent_factory=lambda *a,**kw:object(),ask=ask,asset='TEST')
+    second=review_once(req,memory_root=tmp_path/'memory',agent_factory=lambda *a,**kw:object(),ask=ask,asset='TEST')
+    assert first['status']=='unavailable' and first['retryable'] is False
+    assert second['replayed'] and called==[1]
+
+
+def test_coordinator_resumes_only_the_issued_v4_request_after_the_v5_upgrade(tmp_path, monkeypatch):
+    from openinvest.core.committee import reasoning_quality
+    from openinvest.services import reasoning_review
+    from tests.integrity_helpers import context_id
+
+    monkeypatch.setattr("openinvest.core.memory_store.MEMORY_ROOT", tmp_path / "memory")
+    monkeypatch.setattr("openinvest.paths.INVEST_ROOT", tmp_path)
+    monkeypatch.setenv("INVEST_REASONING_BY", "agent")
+    ctx = context_id("SYNTHETIC", current_price=100)
+    rows = exit_alternatives()
+    del rows[0]["support"]  # Accepted under the v4 contract actually issued to the host.
+    raw = transcript(rows)
+    args = {"provider": "unit", "model": "fixture", "context_id": ctx}
+    with monkeypatch.context() as v4:
+        for module in (reasoning_quality, reasoning_review):
+            v4.setattr(module, "REVIEW_SCHEMA_VERSION", 4)
+            v4.setattr(module, "SYSTEM_PROMPT", "Original v4 verification instructions.")
+        issued = save_committee_transcript("SYNTHETIC", raw, **args)
+    assert issued["status"] == "verification_required"
+    assert json.loads(issued["user_prompt"])["verifier_contract"]["schema_version"] == 4
+    assert reasoning_review.submitted_review(tmp_path / "memory", ctx)["resume_allowed"]
+
+    retry = save_committee_transcript("SYNTHETIC", raw, reasoning_review_json="{}", **args)
+    assert retry["reasoning_review"]["status"] == "invalid_response"
+    assert retry["user_prompt"] == issued["user_prompt"] and retry["system_prompt"] == issued["system_prompt"]
+    response = json.dumps({"request_sha256": issued["request_sha256"], "checks": dict.fromkeys(CHECKS, "passed"),
+                           "issues": []})
+    done = save_committee_transcript("SYNTHETIC", raw, reasoning_review_json=response, **args)
+    assert done["verdict"]["reasoning_review"]["status"] == "passed"
+    assert done["verdict"]["reasoning_review"]["request_sha256"] == issued["request_sha256"]
+    assert len(list((tmp_path / "memory/.evidence/reasoning/drafts").glob("*.json"))) == 1

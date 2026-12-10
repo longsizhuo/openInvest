@@ -1,9 +1,13 @@
 """Pydantic 请求/响应模型 — 从 web_api.py 拆分（定义不变）。"""
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
+
+from openinvest.core.decision_calc import ExecutionEvidence, FeedbackReason, FeedbackStatus, FillStatus
+from openinvest.core.schemas import ActionPlanPolicy, ReportedFill
 
 
 
@@ -23,15 +27,15 @@ class CashSummary(BaseModel):
 
 
 class GoldHolding(BaseModel):
-    """黄金持仓 + 实时估值"""
+    """黄金持仓与期货汇率参考估值。"""
     grams: float = Field(..., description="持仓克数")
     avg_cost_cny_per_gram: float = Field(..., description="加权均价 CNY/g")
-    spot_cny_per_gram: Optional[float] = Field(None, description="实时现货价 CNY/g（yfinance）")
-    bank_cny_per_gram: Optional[float] = Field(None, description="渠道参考克价（含点差，渠道由 strategy.target_assets[GC=F] 决定）")
-    offset_pct: float = Field(0.0, description="渠道点差（spot → 实际买入克价的溢价）")
-    market_value_cny: Optional[float] = Field(None, description="持仓现值 CNY")
-    pnl_cny: Optional[float] = Field(None, description="浮盈 CNY")
-    is_stale: bool = Field(False, description="价格来自 DB 兜底（yfinance 不可用）")
+    spot_cny_per_gram: Optional[float] = Field(None, description="COMEX 黄金期货 (GC=F) × USD/CNY ÷ 31.1035 的人民币克价参考 (CNY/g)")
+    bank_cny_per_gram: Optional[float] = Field(None, description="换算参考 × (1 + 配置偏移) 的渠道估值 (CNY/g)。银行双边挂牌和账户实际成交价未知")
+    offset_pct: float = Field(0.0, description="渠道估值配置偏移的小数值")
+    market_value_cny: Optional[float] = Field(None, description="期货汇率换算参考 × 持仓克数 (CNY)")
+    pnl_cny: Optional[float] = Field(None, description="按期货汇率换算参考与账面均价计算的估算损益 (CNY)")
+    is_stale: bool = Field(False, description="行情来源陈旧或时点未核验，包括 DB 缓存兜底")
 
 
 class NDQHolding(BaseModel):
@@ -285,6 +289,10 @@ class CommitteeRunRequest(BaseModel):
             "解析逻辑。其他 caller 不需要传。"
         ),
     )
+    source_request_id: Optional[str] = Field(
+        default=None, pattern=r"^[0-9a-f]{24}$",
+        description="Internal pending request ID for a Bank of Taiwan next-posting review.",
+    )
 
 
 class CommitteeRunResponse(BaseModel):
@@ -348,8 +356,11 @@ class EventCheckResponse(BaseModel):
 
 class AllocationsRequest(BaseModel):
     """PUT /api/strategy/allocations body"""
-    target_allocation_stock: float = Field(..., ge=0, le=1)
-    target_allocation_cash: float = Field(..., ge=0, le=1)
+    target_allocation_stock: float | None = Field(None, ge=0, le=1)
+    target_allocation_cash: float | None = Field(None, ge=0, le=1)
+    target_pcts: dict[str, float | None] | None = None
+    alerts: dict[str, dict[str, float | None] | None] | None = None
+    action_plan_policy: ActionPlanPolicy | None = None
 
 
 class TargetAssetCreate(BaseModel):
@@ -724,9 +735,7 @@ class RecordTradeRequest(BaseModel):
     cost_currency: str = Field("CNY", pattern=r"^[A-Za-z]{3,5}$",
                                description="计价货币，默认 CNY")
     verdict_id: Optional[str] = Field(None, max_length=256,
-                                      description='关联决议 decision_id："<date>/<symbol>" 如 '
-                                                  '"2026-07-03/GC=F"（可选；历史 transcript '
-                                                  '路径写法仍兼容）')
+                                      description="决议 UUID 或唯一的历史日期/标的键")
     note: Optional[str] = Field(None, max_length=512, description="备注（可选）")
     intended_date: Optional[str] = Field(
         None,
@@ -769,9 +778,9 @@ class DecisionIntervention(BaseModel):
 
 
 class DecisionMatchedTrade(BaseModel):
-    """自动匹配到的成交（源 trades.db 的整数 id，或 portfolio_history.jsonl 的 "history:<行号>"）"""
+    """显式关联的成交（源 trades.db 的整数 id，或 portfolio_history.jsonl 的 "history:<行号>"）"""
     id: Union[int, str]
-    ts: str
+    ts: Optional[str] = None
     direction: str
     units: float
     price: Optional[float] = None
@@ -786,17 +795,26 @@ class DecisionOutcome(BaseModel):
 
 
 class DecisionExecution(BaseModel):
-    """用户执行/拒绝声明（源 executions.jsonl）"""
+    """用户执行声明（源 executions.jsonl）"""
     decision_id: str
-    executed: bool
+    context_id: Optional[str] = None
+    execution_evidence: Optional[ExecutionEvidence] = None
+    fill_status: Optional[FillStatus] = None
+    executed: Optional[bool]
     reason: Optional[str] = None
-    trade_ids: Optional[List[int]] = None
+    trade_ids: Optional[List[StrictInt | StrictStr]] = None
     recorded_at: Optional[str] = None
+    plan_ref: str | None = None
 
 
 class DecisionRecord(BaseModel):
     """统一决策视图单条（issue #133 Decision 9，读时 join 五份账本）"""
-    decision_id: str                 # "<date>/<symbol>"，同 trades.verdict_id 口径
+    decision_id: Optional[str]
+    context_id: Optional[str]
+    feedback_status: FeedbackStatus
+    feedback: Optional[dict]
+    display_confirmed: Optional[bool]
+    execution_evidence: ExecutionEvidence
     date: str
     symbol: str
     verdict: str
@@ -818,6 +836,9 @@ class DecisionsSummary(BaseModel):
     unknown: int
     overridden_by_rule: int
     with_reason: int
+    feedback_counts: Dict[FeedbackStatus, int]
+    execution_evidence_counts: Dict[ExecutionEvidence, int]
+    adoption_denominator: int
     adoption_rate: Optional[float] = None
 
 
@@ -830,11 +851,36 @@ class DecisionsResponse(BaseModel):
 
 class RecordExecutionRequest(BaseModel):
     """POST /api/decisions/execution body —— 宿主 Agent 回写执行/拒绝"""
-    decision_id: str = Field(..., max_length=256, description='"<date>/<symbol>"')
+    decision_id: str = Field(..., max_length=256, description="决议 UUID 或唯一的历史日期/标的键")
     executed: bool
     reason: Optional[str] = Field(None, max_length=2000,
                                   description="未执行原因 / 执行备注（宿主 Agent 采集）")
-    trade_ids: Optional[List[int]] = None
+    trade_ids: Optional[List[StrictInt | StrictStr]] = None
+    reported_fills: list[ReportedFill] | None = None
+    fill_status: FillStatus | None = None
+    plan_ref: str | None = None
+    context_id: str | None = None
+    idempotency_key: str | None = None
+
+
+class RecordFeedbackRequest(BaseModel):
+    decision_id: str = Field(max_length=256)
+    feedback_status: FeedbackStatus
+    reason: FeedbackReason | None = None
+    display_confirmed: StrictBool | None = None
+    plan_ref: str | None = None
+    context_id: str | None = None
+    idempotency_key: str | None = None
+
+
+class PositionLimitsRequest(BaseModel):
+    symbol: str
+    kind: Literal["equity", "etf"]
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    held_units: float = Field(ge=0, allow_inf_nan=False)
+    sellable_units: float = Field(ge=0, allow_inf_nan=False)
+    lot_size: StrictInt = Field(gt=0)
+    observed_at: datetime
 
 
 class SkillWhatIfRequest(BaseModel):

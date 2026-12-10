@@ -19,7 +19,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from openinvest.skill_cmds._helpers import _print_json, _safe_close
+from openinvest.skill_cmds._helpers import _print_json, _read_json_object, _safe_close
 from openinvest.paths import INVEST_ROOT
 
 # 本模块需自有 ROOT 以承接 test_onboarding 对 cmd_status 的 ROOT patch（no-op 但需符号存在）
@@ -45,8 +45,11 @@ __all__ = [
     "cmd_pending_committees",
     "cmd_news_sources",
     "cmd_decisions",
+    "cmd_user_action_plan",
+    "cmd_user_alpha_scoreboard",
     "cmd_explain_decision",
     "cmd_record_execution",
+    "cmd_record_feedback",
 ]
 
 
@@ -309,6 +312,18 @@ def cmd_discipline(_: argparse.Namespace) -> None:
     _print_json({"summary": s, "markdown": render_discipline_md(s)})
 
 
+def cmd_user_action_plan(args: argparse.Namespace) -> None:
+    from openinvest.services.action_plan import build_action_plan
+
+    path = getattr(args, "research_bundle_ref", None)
+    _print_json(build_action_plan(research_bundle_ref=_read_json_object(path) if path else None))
+
+
+def cmd_user_alpha_scoreboard(args: argparse.Namespace) -> None:
+    from openinvest.services.user_alpha import user_alpha_scorecard
+    _print_json(user_alpha_scorecard(days=args.days, window_days=args.window_days))
+
+
 def cmd_decisions(args: argparse.Namespace) -> None:
     """统一决策视图(只读,零 LLM)：决议 ↔ 规则干预 ↔ 用户执行 ↔ 事后结果 读时 join。
     等价 GET /api/decisions。issue #133 Decision 9。"""
@@ -331,16 +346,27 @@ def cmd_record_execution(args: argparse.Namespace) -> None:
     等价 POST /api/decisions/execution。"""
     from openinvest.core.decision_ledger import record_execution
     try:
-        trade_ids = ([int(t) for t in args.trade_ids.split(",")]
-                     if args.trade_ids else None)
         rec = record_execution(
             decision_id=args.decision_id,
             executed=not args.rejected,
             reason=args.reason,
-            trade_ids=trade_ids,
+            trade_ids=args.trade_ids, reported_fills=args.reported_fills, context_id=args.context_id, fill_status=args.fill_status,
+            idempotency_key=args.idempotency_key, plan_ref=args.plan_ref,
         )
     except ValueError as e:
         # 与其它子命令同契约：错误也走 stdout 结构化 JSON，不吐 traceback
+        _print_json({"status": "error", "error": str(e)})
+        sys.exit(1)
+    _print_json(rec)
+
+
+def cmd_record_feedback(args: argparse.Namespace) -> None:
+    from openinvest.core.decision_ledger import record_feedback
+    try:
+        rec = record_feedback(args.decision_id, args.feedback_status, reason=args.reason,
+                              display_confirmed=args.display_confirmed, context_id=args.context_id,
+                              idempotency_key=args.idempotency_key, plan_ref=args.plan_ref)
+    except ValueError as e:
         _print_json({"status": "error", "error": str(e)})
         sys.exit(1)
     _print_json(rec)
@@ -360,6 +386,7 @@ def cmd_ingest_event(args) -> None:
         "affected_symbols": _csv(getattr(args, "symbols", None)),
         "entities": _csv(getattr(args, "entities", None)),
         "source_snapshot_id":getattr(args,"source_snapshot_id",None),
+        "release_comparison": args.release_comparison,
     }], ingested_by=getattr(args, "ingested_by", "host-agent") or "host-agent")
     _print_json(result)
     if result.get("status") == "error":

@@ -17,9 +17,9 @@ from openinvest.core.decision_ledger import parse_committee_text
 from openinvest.core.runner import coordinator as co
 from tests.integrity_helpers import context_id
 
-CIO = "VERDICT: ACCUMULATE\nCONFIDENCE: 0.7\nDOMINANT_VIEW: quant\nSUGGESTED_ALLOC_CNY: 800\n首笔 ¥800。"
+CIO = "VERDICT: ACCUMULATE\nCONFIDENCE: 0.7\nDOMINANT_VIEW: quant\nSUGGESTED_ALLOC_CNY: 800\n首笔金额见结构化字段。"
 RAW = (f"=== MACRO ===\n宏观中性\n\n=== QUANT_R1 ===\nSIGNAL: bullish\n\n"
-       f"=== RISK_R1 ===\nSIGNAL: ok\n\n=== CIO ===\n{CIO}\n")   # 故意不抄任何确定性行
+       f"=== RISK_R1 ===\nSIGNAL: ok\nMARKET_RISK: ordinary\nLIQUIDITY: available\n\n=== CIO ===\n{CIO}\n")   # 故意不抄任何确定性行
 REGIME_BRIEF = "REGIME: downtrend\nINPUTS: atr_spike_ratio=1.0"
 SENTIMENT_BRIEF = "INDEP_DEFENSE_FLAG: on"
 
@@ -93,7 +93,9 @@ def test_mcp_submit_committee(env):
     assert not res.isError
     out = res.structuredContent
     out = out.get("result", out)
-    assert out["facts_source"] == "prepare" and out["decision_id"].endswith("/TESTSYM")
+    from uuid import UUID
+    assert out["facts_source"] == "prepare" and UUID(out["decision_id"]).version == 4
+    assert out["evidence_id"] == out["decision_id"] and out["context_id"] == cid
     # 传入的模型名落进存档 Input Health（复盘 model_era = provider:model）；没传记 unknown，不猜
     from pathlib import Path
 
@@ -107,6 +109,34 @@ def test_mcp_submit_committee(env):
     assert h2["model"] == "unknown" and model_era_of(h2, "2026-10-20") == "hermes:unknown"
     bad = _call_mcp("submit_committee", {"symbol": "TESTSYM", "transcript": "=== CIO ===\n还行\n", "context_id": cid})
     assert bad.isError and "different content" in bad.content[0].text
+
+
+def test_mcp_feedback_and_execution_bind_to_one_same_day_submission(env):
+    def call(name, **args):
+        result = _call_mcp(name, args)
+        assert not result.isError, result.content
+        payload = result.structuredContent
+        return payload.get("result", payload)
+
+    first, second = [
+        call("submit_committee", symbol="TESTSYM", transcript=RAW, context_id=context_id("TESTSYM"))
+        for _ in range(2)
+    ]
+    assert first.get("decision_id") and first["decision_id"] != second["decision_id"], first
+    target = {"decision_id": first["decision_id"], "context_id": first["context_id"]}
+    call("record_feedback", **target, feedback_status="partially_accepted", display_confirmed=True)
+    call("record_execution", **target, executed=True, fill_status="partial")
+    rows = {d["decision_id"]: d for d in call("decisions", symbol="TESTSYM")["decisions"]}
+    assert rows[first["decision_id"]]["feedback_status"] == "partially_accepted"
+    assert rows[first["decision_id"]]["execution_evidence"] == "self_reported"
+    assert rows[first["decision_id"]]["execution"]["fill_status"] == "partial"
+    assert rows[second["decision_id"]]["feedback_status"] == "no_response"
+    assert rows[second["decision_id"]]["executed"] is None
+    wrong = _call_mcp("record_feedback", {**target, "context_id": second["context_id"], "feedback_status": "declined"})
+    assert wrong.isError
+    legacy = f"{rows[first['decision_id']]['date']}/TESTSYM"
+    ambiguous = _call_mcp("record_execution", {"decision_id": legacy, "executed": False})
+    assert ambiguous.isError and "ambiguous" in ambiguous.content[0].text
 
 
 def test_invalid_resubmit_preserves_existing_evidence(env):

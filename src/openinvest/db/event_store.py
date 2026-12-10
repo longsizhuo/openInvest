@@ -208,6 +208,8 @@ class EventStore:
                     cur.execute(f"ALTER TABLE sources ADD COLUMN {column} TEXT")
             if "ingested_by" not in existing_cols:
                 cur.execute("ALTER TABLE events ADD COLUMN ingested_by TEXT")
+            if "release_comparison_json" not in existing_cols:
+                cur.execute("ALTER TABLE events ADD COLUMN release_comparison_json TEXT")
             if "updated_at" not in existing_cols:
                 cur.execute("ALTER TABLE events ADD COLUMN updated_at TEXT")
                 cur.execute("UPDATE events SET updated_at=created_at WHERE updated_at IS NULL")
@@ -370,6 +372,10 @@ class EventStore:
                     json.dumps(merged_entities, ensure_ascii=False),
                     eid,
                 ))
+            release = event.get("release_comparison")
+            if was_new or revision or release is not None:
+                cur.execute("UPDATE events SET release_comparison_json=? WHERE event_id=?",
+                            (json.dumps(release, ensure_ascii=False) if release is not None else None, eid))
             cur.execute("UPDATE events SET updated_at=? WHERE event_id=?",(created_at,eid))
             if not was_new:
                 cur.execute("UPDATE events SET last_revision_at=? WHERE event_id=?",(created_at,eid))
@@ -519,6 +525,13 @@ class EventStore:
                     return parsed
                 if acquired(raw_item.fetched_at) < acquired(previous_source["fetched_at"]):
                     return qualify({"event":previous,"inserted":False,"changed":False,"previous":previous,"ignored":"older_source_observation"})
+            if value.get("release_comparison") is not None:
+                from openinvest.calc.news_reaction import ReleaseComparison
+                if raw_item is None:
+                    raise ValueError("release comparison requires a bound source")
+                value["release_comparison"] = ReleaseComparison.from_source(
+                    value["release_comparison"], value["affected_symbols"], raw_item.title, raw_item.snippet,
+                ).model_dump(exclude_none=True)
             if raw_item:
                 value["published_at"]=getattr(raw_item,"published_at",None)
             # A changed article stays attached to its story when its subjects overlap.
@@ -562,7 +575,7 @@ class EventStore:
                         "blocked_event_id":eid,"source_conflict":True,"previous":old}
             def signature(v):
                 return (v.get("one_line_claim"),v.get("stance"),_SEVERITY_INT.get(v.get("severity"),v.get("severity")),v.get("event_type"),
-                        sorted(set(v.get("affected_symbols") or [])),sorted(set(v.get("entities") or [])))
+                        sorted(set(v.get("affected_symbols") or [])),sorted(set(v.get("entities") or [])), v.get("release_comparison"))
             older_different_observation=False
             if old and raw_item and not related and signature(old)!=signature(value):
                 def observed_time(value):
@@ -602,7 +615,9 @@ class EventStore:
                                     raw_text=getattr(raw_item,"text",""),provenance=getattr(raw_item,"raw_meta",{}),_commit=False,_version=False)
                     from openinvest.core.evidence_eligibility import Eligibility,source_artifact_ids
                     parents=source_artifact_ids(getattr(raw_item,"raw_meta",{}) or {})
-                    if parents:Eligibility(self.data_root).record_audit_lineage("event:"+eid,value,parents)
+                    if parents:
+                        stored_event=_row_to_event(self.conn.execute("SELECT * FROM events WHERE event_id=?",(eid,)).fetchone())
+                        Eligibility(self.data_root).record_audit_lineage("event:"+eid,event_payload(stored_event),parents)
                     if incoming_allowed:
                         current_row=_row_to_event(self.conn.execute("SELECT * FROM events WHERE event_id=?",(eid,)).fetchone())
                         stored_source=dict(self.conn.execute("SELECT * FROM sources WHERE event_id=? AND url=?",(eid,raw_item.url)).fetchone())
@@ -677,8 +692,7 @@ class EventStore:
     @_locked_read
     def get_event(self, event_id: str, *, purpose: str = "advice") -> Optional[Dict[str, Any]]:
         if purpose != "audit":
-            from openinvest.core.evidence_eligibility import Eligibility
-            if self._source_excluded(event_id,Eligibility(self.data_root).excluded_ids()):
+            if self._source_excluded(event_id,self._policy().excluded_ids()):
                 return None
         cur = self.conn.cursor()
         cur.execute("SELECT *, (SELECT MAX(v.id) FROM event_versions v WHERE v.event_id=events.event_id) AS source_version FROM events WHERE event_id = ?", (event_id,))
@@ -716,7 +730,12 @@ class EventStore:
         return allowed
 
     @_locked_read
-    def get_event_with_sources(self,event_id):
+    def get_event_with_sources(self,event_id,*,policy=None):
+        if policy is not None:
+            from openinvest.services.source_reporting import ReportingPolicy
+            if not isinstance(policy,ReportingPolicy) or policy.root.resolve()!=self.data_root.resolve():
+                raise ValueError('reporting policy belongs to another data root')
+            self._reporting_policy=policy
         event=self.get_event(event_id)
         return {**event,"sources":self.get_sources(event_id)} if event is not None else None
 
@@ -966,14 +985,15 @@ class EventStore:
         cutoff = anchor - timedelta(days=days)
         symbols = {str(s).lower() for s in [symbol, *aliases]}
         wanted_tags = {str(t).lower() for t in tags}
-        rows = self.conn.execute("""SELECT payload_json FROM (
-            SELECT payload_json, ROW_NUMBER() OVER
+        rows = self.conn.execute("""SELECT payload_json, id FROM (
+            SELECT payload_json, id, ROW_NUMBER() OVER
               (PARTITION BY event_id ORDER BY observed_at DESC,id DESC) AS rn
             FROM event_versions WHERE observed_at<=?
         ) WHERE rn=1""", (anchor.astimezone(timezone.utc).isoformat(timespec="microseconds"),)).fetchall()
         out = []
         for row in rows:
             event = json.loads(row[0])
+            event["_version_id"] = row["id"]
             if self._source_excluded(event["event_id"],exclusions,sources=event.get("sources",[])):
                 continue
             if not self._reporting_allowed(event,sources=event.get("sources",[]),support=event.get("reporting_support"),as_of=anchor):continue
@@ -1009,6 +1029,8 @@ def _row_to_event(row: sqlite3.Row) -> Dict[str, Any]:
         "_id": row["id"],
         "event_id": row["event_id"],
         "one_line_claim": row["one_line_claim"],
+        **({"release_comparison": json.loads(row["release_comparison_json"])}
+           if "release_comparison_json" in row.keys() and row["release_comparison_json"] else {}),
         "event_type": row["event_type"],
         "stance": row["stance"],
         "severity": _SEVERITY_STR.get(row["severity"], "low"),

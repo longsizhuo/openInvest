@@ -8,13 +8,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Mapping
+from datetime import datetime
+from typing import Any, Collection, Iterable, Mapping
 
 USES = frozenset({"advice", "learn", "evaluate", "publish"})
 _MODEL_SCOPE = ContextVar("evidence_model_scope", default=None)
+
+
+class EvidenceUnavailable(ValueError):
+    """An expected eligibility rejection: evidence is absent, revoked, superseded or stale."""
 
 
 class EvidenceIntegrityError(ValueError):
@@ -42,6 +49,25 @@ def runtime_scope() -> dict:
 def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def read_sealed_record(path: Path, *, payload_key: str = "payload", id_field: str | None = None) -> dict:
+    """Read a stored hash envelope. Missing files and OS failures retain their original exceptions."""
+    try:
+        record = json.loads(path.read_bytes())
+    except (ValueError, RecursionError) as exc:
+        raise EvidenceIntegrityError(f"invalid sealed evidence encoding: {path.name}") from exc
+    if not isinstance(record, dict) or not isinstance(record.get(payload_key), dict):
+        raise EvidenceIntegrityError(f"invalid sealed evidence envelope: {path.name}")
+    try:
+        actual = digest(record[payload_key])
+    except (ValueError, RecursionError) as exc:
+        raise EvidenceIntegrityError(f"invalid sealed evidence payload: {path.name}") from exc
+    if actual != record.get("sha256"):
+        raise EvidenceIntegrityError(f"evidence integrity check failed: {path.name}")
+    if id_field is not None and record[payload_key].get(id_field) != path.stem:
+        raise EvidenceIntegrityError(f"sealed evidence identity mismatch: {path.name}")
+    return record
 
 
 def insight_payload(slug: str, metadata: Mapping[str, Any], body: str) -> dict:
@@ -93,6 +119,7 @@ class Eligibility:
             if not isinstance(registry,dict) or registry.get("schema") != 1 or not isinstance(registry.get("artifacts"),dict):
                 raise ValueError("invalid eligibility registry structure")
             artifacts = registry["artifacts"]
+            children = {}
             for key, value in artifacts.items():
                 if (not isinstance(key,str) or not key or not isinstance(value,dict)
                         or not isinstance(value.get("parents",[]),list)
@@ -100,12 +127,14 @@ class Eligibility:
                     raise ValueError("invalid parent lineage structure")
                 if value.get("deleted") is True or value.get("research_participation")=="revoked":
                     excluded.add(key)
-            changed = True
-            while changed:
-                additions = {key for key, value in artifacts.items()
-                             if key not in excluded and any(p in excluded for p in value.get("parents", []))}
-                changed = bool(additions)
-                excluded |= additions
+                for parent in value.get('parents',[]):
+                    children.setdefault(parent,[]).append(key)
+            pending = deque(excluded)
+            while pending:
+                for child in children.get(pending.popleft(),()):
+                    if child not in excluded:
+                        excluded.add(child)
+                        pending.append(child)
             return excluded
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             raise EvidenceIntegrityError("DATA_UNTRUSTED: exclusion ledger unavailable") from e
@@ -132,13 +161,33 @@ class Eligibility:
     def allows(self, artifact_id: str, payload: Any, use: str) -> bool:
         if use == "audit":
             return True
+        try:
+            expected_hash = digest(payload)
+        except (ValueError, TypeError, RecursionError):
+            return False
+        return self.allows_digests([(artifact_id, expected_hash)], use)
+
+    def allows_digest(self, artifact_id: str, content_sha256: str, use: str) -> bool:
+        """Validate a previously sealed source hash with the same rules as a batch."""
+        if use == "audit":
+            return True
+        if not isinstance(content_sha256, str) or len(content_sha256) != 64:
+            return False
+        return self.allows_digests([(artifact_id, content_sha256)], use)
+
+    def allows_digests(self, references: Iterable[tuple[str, str]], use: str, *, as_of: datetime | None = None,
+                       excluded_hashes: Collection[str] = (), excluded_ids: Collection[str] = ()) -> bool:
+        """Qualify content references and ancestors against the same current registry and exclusions."""
+        if use == "audit":
+            return True
         if use not in USES:
             return False
         try:
             artifacts, revoked = self._state()
+            revoked.update(excluded_ids)
 
-            def check(key: str, expected_hash: str | None, visiting: set[str]) -> bool:
-                if key in revoked or key in visiting:
+            def check(key: str, expected_hash: str, visiting: set[str]) -> bool:
+                if key in revoked or expected_hash in revoked or key in visiting or expected_hash in excluded_hashes:
                     return False
                 record = artifacts.get(key)
                 if not isinstance(record, dict):
@@ -158,7 +207,9 @@ class Eligibility:
                     return False
                 if record.get("hosted") and (self.consent_checker is None or not self.consent_checker(record)):
                     return False
-                if expected_hash is not None and record["sha256"] != expected_hash:
+                if as_of is not None and datetime.fromisoformat(record["reviewed_at"]) > as_of:
+                    return False
+                if record["sha256"] != expected_hash:
                     return False
                 if use == "advice" and (key.startswith("insight:") or key == "derived:confidence_lookup" or record.get("scope")):
                     current_scope=runtime_scope()
@@ -180,7 +231,7 @@ class Eligibility:
                 return all(isinstance(parent, str) and check(parent, hashes.get(parent), visiting | {key})
                            for parent in parents)
 
-            return check(artifact_id, digest(payload), set())
+            return all(check(key, expected_hash, set()) for key, expected_hash in references)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             return False
 
@@ -242,3 +293,89 @@ class Eligibility:
             if scopes and scopes[0] and all(scope == scopes[0] for scope in scopes):
                 artifacts[artifact_id]["scope"] = scopes[0]
             _atomic_write_text(path, json.dumps({"schema": 1, "artifacts": artifacts}, ensure_ascii=False, indent=2))
+
+
+_AUTO_AUDIT_PREFIXES = ('event:', 'source_snapshot:', 'backend_observation:')
+_AUTO_AUDIT_KEYS = {'sha256', 'parents', 'origin', 'source_validity', 'allowed_uses'}
+
+
+def _inert_auto_audit(key, record):
+    return (key.startswith(_AUTO_AUDIT_PREFIXES) and set(record) == _AUTO_AUDIT_KEYS
+            and record.get('origin') == 'unverified' and record.get('source_validity') == 'pending_review'
+            and record.get('allowed_uses') == ['audit']
+            and isinstance(record.get('sha256'), str) and len(record['sha256']) == 64
+            and all(c in '0123456789abcdef' for c in record['sha256']))
+
+
+def context_authority_snapshot(root: Path) -> dict:
+    """Version effective rights, not routine acquisition/audit activity.
+
+    Compute the negative closure on the complete graph before omitting inert
+    auto-audit records. Other artifact schemas and all permission-bearing or
+    withdrawn records remain fully versioned. Learning publication continues
+    to use its separate, unchanged consent/version contract.
+    """
+    from openinvest.core.memory_store import _file_lock
+    root = Path(root); gate = Eligibility(root)
+    registry = gate.directory / 'eligibility.json'; exclusions = gate.directory / 'exclusions.jsonl'
+    if not registry.exists() and not exclusions.exists():
+        return {'schema': 'context_authority_v1', 'artifacts': {}, 'denied': []}
+    with _file_lock(gate.directory / 'governance'):
+        denied = gate.excluded_ids()  # validates the complete graph, including audit parents
+        state = json.loads(registry.read_text()) if registry.exists() else {'artifacts': {}}
+        artifacts = {key: value for key, value in state['artifacts'].items()
+                     if key in denied or not _inert_auto_audit(key, value)}
+    return {'schema': 'context_authority_v1', 'artifacts': artifacts, 'denied': sorted(denied)}
+
+
+
+def context_authority_compatible(root: Path, before: dict, after: dict, *,
+                                 native_bank_quote=None, referenced_ids=()) -> bool:
+    """Allow unrelated new local quote grants without masking authority changes."""
+    if before == after:
+        return True
+    if (not isinstance(native_bank_quote, dict)
+            or before.get("schema") != "context_authority_v1"
+            or after.get("schema") != before["schema"]
+            or before.get("denied") != after.get("denied")):
+        return False
+    from openinvest.services.review_plans import _BANK_GOLD_SOURCE, _BANK_GOLD_SYMBOL
+
+    if (native_bank_quote.get("source_id") != _BANK_GOLD_SOURCE
+            or native_bank_quote.get("symbol") != _BANK_GOLD_SYMBOL or native_bank_quote.get("origin") != "live"):
+        return False
+    current, previous = after["artifacts"], before["artifacts"]
+    quote_id = "native_bank_quote:" + digest(native_bank_quote)
+    if quote_id not in previous or any(current.get(key) != record for key, record in previous.items()):
+        return False
+    new_ids = current.keys() - previous.keys()
+    if not new_ids or new_ids & set(referenced_ids):
+        return False
+    gate = Eligibility(root)
+    for key in new_ids:
+        match = re.fullmatch(r"native_bank_quote:([a-f0-9]{64})", key)
+        record = current[key]
+        if (not match or record.get("origin") not in ("prospective", "verified_point_in_time")
+                or record.get("hosted") or record.get("parents") != [] or record.get("scope")
+                or not gate.allows_digest(key, match[1], "advice")):
+            return False
+    # A separately granted receipt may enter the live pointer during this
+    # interval. An actual new posting still warrants rereading the market.
+    path = gate.directory / "native-bank-quote.json"
+    try:
+        if not path.exists():
+            return True
+        from datetime import datetime, timezone
+        from openinvest.utils.market_observation import utc_time
+
+        live = json.loads(path.read_text())
+        if not isinstance(live, dict):
+            return False
+        recorded_posting = {key: value for key, value in native_bank_quote.items() if key != "received_at"}
+        current_posting = {key: value for key, value in live.items() if key != "received_at"}
+        observed, received = utc_time(live.get("observed_at")), utc_time(live.get("received_at"))
+        return (current_posting == recorded_posting and observed is not None and received is not None
+                and observed <= received <= datetime.now(timezone.utc)
+                and gate.allows("native_bank_quote:" + digest(live), live, "advice"))
+    except (OSError, ValueError, TypeError):
+        return False

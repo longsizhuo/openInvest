@@ -16,7 +16,7 @@ import logging
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from pydantic import ValidationError
@@ -347,6 +347,41 @@ class PortfolioManager:
                     ) from e
                 raise
             p.set_body(_render_portfolio_body_v2(p))
+
+    def confirm_position_limits(self, symbol: str, *, held_units: float, sellable_units: float,
+                                lot_size: int, currency: str, kind: str, observed_at: datetime) -> dict:
+        """Record user-confirmed dealing limits against the locked ledger quantity."""
+        if (not math.isfinite(held_units) or not 0 <= sellable_units <= held_units
+                or type(lot_size) is not int or lot_size < 1):
+            raise ValueError("可卖数量须在 0 与实际持仓数量之间，每手数量须为正整数")
+        if observed_at.utcoffset() is None or observed_at > datetime.now(timezone.utc):
+            raise ValueError("请提供带时区且不晚于现在的券商观察时间")
+        observation = {"observed_at": observed_at.astimezone(timezone.utc).isoformat(), "opening_units": held_units}
+        result = {"symbol": symbol, "lot_size": lot_size, "sellable_units": sellable_units, **observation}
+        try:
+            with self.with_portfolio_tx() as doc:
+                holdings = doc["holdings"]
+                position = next((h for h in holdings if h["symbol"] == symbol), None)
+                if position is None:
+                    if held_units or symbol not in {a["symbol"] for a in self.strategy.get("target_assets", [])}:
+                        raise ValueError("请先记录已有持仓；确认空仓时，标的须在跟踪列表内")
+                    position = {"symbol": symbol, "kind": kind, "units": 0., "unit_label": "share", "cost_currency": currency}
+                    holdings.append(position)
+                if (held_units != position["units"] or currency != position["cost_currency"] or kind != position["kind"]
+                        or (position.get("is_tracking_only") and held_units)):
+                    raise ValueError("券商数量、币种或品类与账本不一致，请先核对持仓")
+                previous = position.get("position_limits_observation")
+                if previous and datetime.fromisoformat(previous["observed_at"]) >= observed_at:
+                    if (previous != observation or position["lot_size"] != lot_size or position["sellable_units"] != sellable_units):
+                        raise ValueError("已有更新或同一时刻内容不同的交易限制记录")
+                    raise _DuplicateKey
+                position.update(is_tracking_only=False, sellable_units=sellable_units, lot_size=lot_size,
+                                position_limits_observation=observation)
+                doc["holdings"] = holdings
+        except _DuplicateKey:
+            return result
+        self._reload()
+        return result
 
     def update_after_invest(self, invest_cny: float) -> None:
         """daily_report 在用户实际买入后调用（手动操作时留接口）"""

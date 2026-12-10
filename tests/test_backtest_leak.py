@@ -56,7 +56,7 @@ def seeded_tmp_store(monkeypatch, tmp_path):
     monkeypatch.setattr(ef, "_STORE", store)
 
     def _no_network(*a, **kw):
-        raise RuntimeError("yfinance disabled in test")
+        raise ConnectionError("yfinance disabled in test")
 
     monkeypatch.setattr(ef.yf, "Ticker", _no_network)
     return store

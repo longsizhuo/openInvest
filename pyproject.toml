@@ -1,6 +1,6 @@
 [project]
 name = "openinvest"
-version = "0.68.9"
+version = "0.71.1"
 description = "Investment runtime built for AI agents — 4-role LLM investment committee, portfolio ledger, decision accounting, MCP server"
 readme = "PYPI_README.md"
 license = "MIT"
@@ -25,10 +25,15 @@ dependencies = [
     "pandas-stubs~=2.3.3",
     "markdown>=3.11,<4",  # 3.11 起兼容 CPython 3.13.16+ 的 html.parser
     "requests>=2.32.5,<3",
+    "cryptography>=46,<51",  # Ed25519 public research releases
+    "pydantic>=2,<3",  # strict research distribution schemas
     "urllib3>=2.2,<3",  # rss_feed 用 HTTPResponse.read1(decode_content=) 读 feed（2.2 起才有）
     "beautifulsoup4>=4.14.3,<5",
     "lxml>=6.0.2,<7",
     "pandas>=2.3.3,<3",
+    "scipy>=1.15,<2",  # research statistics and HiGHS quantile fitting
+    "scikit-learn>=1.6,<2",  # public research quantiles, probabilities and Ledoit-Wolf covariance
+    "statsmodels>=0.14.5,<1",  # Newey-West HAC for research eligibility
     "python-frontmatter>=1.1.0,<2",
     "apscheduler>=3.11.2,<4",
     "fastapi>=0.115,<1",
@@ -45,6 +50,20 @@ dependencies = [
 
 [project.optional-dependencies]
 ibkr = ["ib_async>=2.1.0,<3"]  # jobs/ibkr_autopilot 经本机 IB Gateway（TWS API）下真单；不开盈透 autopilot 的用户不用装
+research-models = [
+    "chronos-forecasting>=2.3.2,<3",
+    "torch>=2.9.1,<3",
+    "lightgbm>=4.7,<5",
+]
+finbert = ["transformers>=4.57,<5", "torch>=2.9.1,<3"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [project.urls]
 Homepage = "https://github.com/longsizhuo/openInvest"
@@ -121,6 +140,7 @@ ignore_imports = [
 [[tool.importlinter.contracts]]
 name = "计算层纯度：calc + 域绑定纯模块禁 import 内部 IO 模块（ADR-026；外部包 yfinance/requests + 时钟禁令走 CI AST 守卫）"
 type = "forbidden"
+# Research uses array-only SciPy, scikit-learn and statsmodels APIs under the same T0 rules.
 source_modules = [
     "openinvest.calc",
     "openinvest.jobs.daily_report_builder",

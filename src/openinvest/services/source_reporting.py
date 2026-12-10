@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime,timezone
+from datetime import datetime,timedelta,timezone
 import hashlib
 import importlib
 import json
+import math
+import sys
 from pathlib import Path
 import sqlite3
 
@@ -19,6 +21,7 @@ COLLECTORS={
     "openinvest.services.news_sources.akshare_news":"fetch_cn_wire",
 }
 FIELDS=("src_name","url","title","snippet","raw_text","published_at","fetched_at")
+NATIVE_BANK_WITNESS_KINDS = frozenset({'native_bank_return', 'native_bank_alert', 'native_bank_pullback'})
 
 
 class ReportingPolicy(Eligibility):
@@ -32,6 +35,49 @@ class ReportingPolicy(Eligibility):
     def _state(self):
         if self.snapshot is None:raise ValueError("no reviewed source registry")
         return self.snapshot
+
+
+class GovernanceViewChanged(EvidenceIntegrityError):
+    """The administrative snapshot changed while it was being checked."""
+
+
+class GovernanceReads:
+    """A batch's parsed views; file identity invalidates them without a TTL.
+
+    This caches administrative inputs, never an authorization result. Callers
+    recheck the identity before acting on a successful qualification.
+    """
+    def __init__(self):self.views={}
+
+    @staticmethod
+    def identity(root):
+        result=[]
+        for name in ('eligibility.json','exclusions.jsonl'):
+            path=Path(root)/'integrity'/name
+            try:
+                stat=path.stat()
+                identity=(stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns)
+                if sys.platform=='win32':identity+=(hashlib.sha256(path.read_bytes()).digest(),)
+                result.append(identity)
+            except FileNotFoundError:result.append(None)
+        return tuple(result)
+
+    def get(self,root):
+        root=Path(root).resolve();before=self.identity(root);cached=self.views.get(root)
+        if cached is not None and cached[0]==before:return cached[1]
+        policy=ReportingPolicy(root)
+        if self.identity(root) != before:
+            raise GovernanceViewChanged('DATA_UNTRUSTED: governance changed during source read')
+        self.views[root]=(before,policy)
+        return policy
+
+    def is_current(self,policy):
+        cached=self.views.get(policy.root)
+        return cached is not None and cached[1] is policy and self.identity(policy.root)==cached[0]
+
+    def require_current(self,*policies):
+        if any(not self.is_current(policy) for policy in policies):
+            raise GovernanceViewChanged('DATA_UNTRUSTED: governance changed before source use')
 
 
 def source_payload(source):
@@ -212,6 +258,8 @@ EVENT_FIELDS=("event_id","one_line_claim","event_type","stance","severity","ts",
 
 def event_payload(event):
     result={key:event.get(key) for key in EVENT_FIELDS}
+    if event.get("release_comparison") is not None:
+        result["release_comparison"] = event["release_comparison"]
     result["severity"]={1:"low",2:"mid",3:"high"}.get(result["severity"],result["severity"])
     for key in ("entities","affected_symbols"):result[key]=sorted(set(result[key] or []))
     return result
@@ -237,12 +285,22 @@ def record_backend_observation(data_root,event,*,producer,inputs):
         ident=digest({"scope":raw.scope,"content":content})
         packet={**content,"acquired_at":datetime.now(timezone.utc).isoformat()}
         with raw.db:raw.db.execute("INSERT OR IGNORE INTO backend_observations VALUES(?,?,?)",(ident,digest(packet),json.dumps(packet,ensure_ascii=False)))
-        Eligibility(data_root).record_audit_lineage("backend_observation:"+ident,content,{"collector_version:"+content["code_sha256"]})
+        parents = {'collector_version:' + content['code_sha256']}
+        witness = inputs.get('market_witness') or {}
+        from openinvest.services.gold_reference_returns import KIND as FX_REFERENCE_RETURN, source_ids as fx_return_source_ids
+
+        if witness.get('kind') == FX_REFERENCE_RETURN:
+            parents.update(fx_return_source_ids(witness))
+        if witness.get('kind') in NATIVE_BANK_WITNESS_KINDS:
+            parents.add('native_bank_quote:' + digest(witness['quote']))
+            if witness.get('tape_id'):
+                parents.add(witness['tape_id'])
+        Eligibility(data_root).record_audit_lineage('backend_observation:' + ident, content, parents)
         return ident
     finally:raw.db.close()
 
 
-def backend_observation_use(data_root,event,ident,*,as_of=None,policy=None):
+def backend_observation_use(data_root,event,ident,*,as_of=None,policy=None,expected_market_witness=None):
     path=Path(data_root)/"db/source_snapshots.sqlite"
     if not path.exists():return False
     gate=policy or ReportingPolicy(data_root)
@@ -253,6 +311,61 @@ def backend_observation_use(data_root,event,ident,*,as_of=None,policy=None):
     if row is None:return False
     packet=json.loads(row[1])
     if row[0]!=digest(packet):raise EvidenceIntegrityError("DATA_UNTRUSTED: backend observation digest mismatch")
+    witness=(packet.get('inputs') or {}).get('market_witness')
+    if expected_market_witness is not None and witness != expected_market_witness:
+        return False
+    kind = witness.get('kind') if isinstance(witness, dict) else None
+    event_type = packet.get('event', {}).get('event_type')
+    from openinvest.services.gold_reference_returns import KIND as FX_REFERENCE_RETURN, evaluate, source_ids as fx_return_source_ids
+
+    if kind == FX_REFERENCE_RETURN:
+        stance = event.get('stance')
+        result = evaluate(witness, packet['acquired_at'])
+        if (result is None or result['source_asof'] != witness.get('observation_asof') or event_type != 'price_action'
+                or event.get('affected_symbols') != ['GC=F'] or stance not in ('opportunity', 'risk')
+                or fx_return_source_ids(witness) & gate.excluded_ids()):
+            return False
+        rows = result['risk_observations']['observations']
+        if not any((row.get('upside', {}) if stance == 'opportunity' else row).get('breached') for row in rows):
+            return False
+    if kind == 'native_bank_alert':
+        from openinvest.calc.price_alerts import RULES
+        from openinvest.services.review_plans import _BANK_GOLD_SOURCE, _BANK_GOLD_SYMBOL
+
+        quote = witness.get('quote')
+        if (event_type != 'price_alert' or witness.get('rule') not in RULES
+                or witness.get('source_symbol') != _BANK_GOLD_SYMBOL
+                or packet['event'].get('affected_symbols') != [_BANK_GOLD_SYMBOL]
+                or not isinstance(quote, dict) or quote.get('source_id') != _BANK_GOLD_SOURCE
+                or quote.get('symbol') != _BANK_GOLD_SYMBOL or quote.get('currency') != 'CNY' or quote.get('unit') != 'g'):
+            return False
+        bid, ask = quote.get('bid'), quote.get('ask')
+        try:
+            if not (type(bid) in (int, float) and type(ask) in (int, float)
+                    and math.isfinite(ask) and 0 < bid <= ask):
+                return False
+        except OverflowError:
+            return False
+    elif event_type == 'price_alert':
+        # Older native-price alerts could be based on a failed refresh or a
+        # converted futures/FX reference with no quote timestamp. Ownership of
+        # that old packet does not establish a real current/native bank quote.
+        if not isinstance(witness,dict) or not _native_quote_witness_allowed(witness,packet['acquired_at']):
+            return False
+    if kind == 'native_bank_pullback' and not _bank_pullback_witness_allowed(
+            packet['event'], witness, packet['acquired_at']):
+        return False
+    if kind in NATIVE_BANK_WITNESS_KINDS:
+        quote = witness.get('quote') or {}
+        if not isinstance(quote, dict) or not gate.allows('native_bank_quote:' + digest(quote), quote, 'advice'):
+            return False
+        tape = witness.get('tape_id')
+        needs_tape = kind != 'native_bank_alert' or witness.get('rule') in ('day_drop_pct', 'day_rise_pct')
+        if needs_tape or tape is not None:
+            if (not isinstance(tape, str) or not tape.startswith('native_bank_tape:')
+                    or not gate.allows_digest(tape, tape.removeprefix('native_bank_tape:'), 'advice')):
+                return False
+    if witness is not None and not _market_witness_temporal(witness,packet['acquired_at']):return False
     return (packet.get("producer")=="openinvest.jobs.price_sentinel" and packet.get("event")==event_payload(event)
             and _moment(event["ts"])<=_moment(packet["acquired_at"])
             and "collector_version:"+packet["code_sha256"] not in gate.excluded_ids()
@@ -272,3 +385,97 @@ def event_reporting_use(data_root,event,sources,support,*,as_of=None,policy=None
         return backend_observation_use(data_root,event,support["observation_id"],as_of=as_of,policy=gate)
     return any(source_fingerprint(source)==support.get("source_id") and
         reporting_use(data_root,source,as_of=as_of,policy=gate)["allowed"] for source in sources)
+
+
+def event_version_binding(index, event_id, version):
+    """Validate the original quoted version and its still-qualified current view.
+
+    Acquisition metadata may advance, but a changed normalized fact, retained
+    source content or source permission cannot silently inherit the old input.
+    """
+    from openinvest.services.news_identity import analysis_identity
+    if type(version) is not int or version <= 0:
+        return {'allowed': False, 'reason': 'invalid_event_version'}
+    row = index.conn.execute('SELECT payload_json FROM event_versions WHERE event_id=? AND id=?',
+                             (event_id, version)).fetchone()
+    current = index.get_event(event_id)
+    if row is None or current is None:
+        return {'allowed': False, 'reason': 'source_missing_or_unqualified'}
+    original = json.loads(row[0]); original['_version_id'] = version
+    sources = original.get('sources', [])
+    if (original.get('event_id') != event_id
+            or index._source_excluded(event_id, Eligibility(index.data_root).excluded_ids(), sources=sources)
+            or not index._reporting_allowed(original, sources=sources, support=original.get('reporting_support'))):
+        return {'allowed': False, 'reason': 'original_source_unqualified'}
+    if event_payload(original) != event_payload(current):
+        return {'allowed': False, 'reason': 'referenced_event_fact_changed'}
+    if sources:
+        qualified = [s for s in sources if reporting_use(index.data_root, s, policy=index._policy())['allowed']]
+        identity = analysis_identity(original, qualified)
+        if identity != (current.get('_analysis_cause_id'), current.get('_analysis_version_id')):
+            return {'allowed': False, 'reason': 'referenced_source_content_changed'}
+    elif current.get('_version_id') != version:
+        return {'allowed': False, 'reason': 'backend_observation_version_changed'}
+    return {'allowed': True, 'reason': 'original_and_current_input_qualified', 'original': original}
+
+
+def _market_witness_temporal(witness, acquired_at):
+    try:
+        if not isinstance(witness,dict) or witness.get('schema')!='openinvest.market_witness.v1':return False
+        observed=_moment(witness['observation_asof']);captured=_moment(acquired_at)
+        if observed>captured:return False
+        source=witness.get('source_observation') or {}
+        received=source.get('received_at')
+        if received and _moment(received)>captured:return False
+        if witness.get('kind')=='completed_session_return':
+            reference=witness.get('return_reference') or {}
+            daily = reference.get('source_observation') or source
+            if daily.get('daily_alert_eligible') is not True or not daily.get('received_at'):
+                return False
+            received = _moment(daily['received_at'])
+            ends = daily.get('completion_ends') or {}
+            return (received <= captured and any(
+                _moment(end) == observed and observed <= received for end in ends.values()))
+        if witness.get('kind') in NATIVE_BANK_WITNESS_KINDS:
+            quote = witness['quote']
+            seen, received = _moment(quote['observed_at']), _moment(quote['received_at'])
+            return (quote.get('origin') == 'live' and seen == observed <= received <= captured
+                    and 0 <= (captured - seen).total_seconds() <= 25 * 60)
+        from openinvest.services.gold_reference_returns import KIND as FX_REFERENCE_RETURN
+
+        return witness.get('kind') in {'native_quote_alert','intraday_price_observation',FX_REFERENCE_RETURN}
+    except (ValueError,TypeError,KeyError):return False
+
+
+def _bank_pullback_witness_allowed(event, witness, acquired_at):
+    from openinvest.calc.bank_entry_evidence import bank_pullback_recovery
+    from openinvest.services.review_plans import _BANK_GOLD_SOURCE, _BANK_GOLD_SYMBOL
+
+    quote, prior = witness.get('quote'), witness.get('prior_completed')
+    if (event.get('event_type') != 'price_action' or event.get('stance') != 'opportunity'
+            or event.get('affected_symbols') != [_BANK_GOLD_SYMBOL] or witness.get('source_symbol') != _BANK_GOLD_SYMBOL
+            or not isinstance(quote, dict) or any(quote.get(key) != value for key, value in {
+                'source_id': _BANK_GOLD_SOURCE, 'symbol': _BANK_GOLD_SYMBOL, 'currency': 'CNY', 'unit': 'g',
+            }.items()) or not isinstance(prior, list) or bank_pullback_recovery(prior, quote) is None):
+        return False
+    try:
+        zone = timezone(timedelta(hours=8))
+        captured = _moment(acquired_at)
+        current_day = _moment(quote['observed_at']).astimezone(zone).date().isoformat()
+        for row in prior:
+            observed, received = _moment(row['observed_at']), _moment(row['received_at'])
+            if observed.astimezone(zone).date().isoformat() != row['date'] or not observed <= received <= captured:
+                return False
+        return prior[0]['date'] < prior[1]['date'] < current_day
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _native_quote_witness_allowed(witness, acquired_at):
+    if (witness.get('kind')!='native_quote_alert' or witness.get('quote_fresh') is not True
+            or witness.get('is_reference') is not False or not _market_witness_temporal(witness,acquired_at)):
+        return False
+    try:
+        age=(_moment(acquired_at)-_moment(witness['quote_asof'])).total_seconds()
+        return 0<=age<=25*60 and (witness.get('source_observation') or {}).get('quote_fresh') is True
+    except (ValueError,TypeError,KeyError):return False

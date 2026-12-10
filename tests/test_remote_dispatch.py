@@ -86,6 +86,37 @@ def test_status_routes_to_skill_status(recorder, capfd):
     assert _out_json(capfd) == payload
 
 
+@pytest.mark.parametrize("entry", ["cli", "handler"])
+def test_remote_action_plan_rejects_explicit_bundle_before_http(recorder, capfd, monkeypatch, tmp_path, entry):
+    from openinvest import cli
+
+    ref_path = tmp_path / "ref.json"
+    ref_path.write_text('{"universe_id":"public-us","version":"v1"}', encoding="utf-8")
+    command = ["user_action_plan", "--research-bundle-ref", str(ref_path)]
+    with pytest.raises(SystemExit) as exc:
+        if entry == "cli":
+            monkeypatch.setattr(sys, "stdout", sys.stdout)
+            monkeypatch.setattr(sys, "argv", ["openinvest", *command])
+            cli.main()
+        else:
+            rd._h_user_action_plan(cli.build_parser().parse_args(command))
+    assert exc.value.code == 1
+    assert recorder["calls"] == []
+    error = _out_json(capfd)
+    assert error["status"] == "error" and "--research-bundle-ref" in error["error"]
+    assert "user_action_plan" in error["hint"]
+
+
+def test_remote_action_plan_without_bundle_uses_existing_get(recorder, capfd):
+    url = f"{BASE}/api/user_action_plan"
+    payload = {"status": "blocked", "rows": []}
+    recorder["routes"][f"GET {url}"] = FakeResponse(200, payload)
+
+    assert rd.maybe_dispatch_remote(Namespace(cmd="user_action_plan")) is True
+    assert [(call["method"], call["url"]) for call in recorder["calls"]] == [("GET", url)]
+    assert _out_json(capfd) == payload
+
+
 def test_history_passes_n_param(recorder, capfd):
     recorder["routes"][f"GET {BASE}/api/skill/history"] = FakeResponse(
         200, {"recent_trades": [], "recent_debates": []})
@@ -297,13 +328,20 @@ def test_save_committee_empty_stdin_no_http(recorder, monkeypatch, capfd):
     assert _out_json(capfd) == {"error": "empty stdin"}
 
 
-def test_run_committee_full_flow(recorder, monkeypatch, capfd):
+@pytest.mark.parametrize("cached_health", [
+    None, '{"context_id":"bound","research_view":{"status":"unavailable","reason":"expired"}}', '{"research_view":',
+])
+def test_run_committee_full_flow(recorder, monkeypatch, capfd, cached_health):
     """触发 → 轮询(running→done) → 输出 verdict/cio_memo；日期取 hub 时间戳"""
     monkeypatch.setattr(rd.time, "sleep", lambda s: None)
     r = recorder["routes"]
     r[f"GET {BASE}/api/health"] = FakeResponse(
         200, {"ok": True, "timestamp": "2026-06-12T10:00:00+08:00"})
-    r[f"GET {BASE}/api/committee_sessions/2026-06-12/NDQ_AX"] = FakeResponse(404, {})
+    cached = FakeResponse(404, {})
+    if cached_health is not None:
+        cached = FakeResponse(200, {"content": "**Verdict**: HOLD (confidence 0.55)\n## Input Health\n"
+                                              f"```json\n{cached_health}\n```\n"})
+    r[f"GET {BASE}/api/committee_sessions/2026-06-12/NDQ_AX"] = cached
     r[f"POST {BASE}/api/committee/run"] = FakeResponse(
         200, {"task_id": "tsk123", "status": "queued", "started_at": "x",
               "poll_url": "/api/committee/tsk123"})

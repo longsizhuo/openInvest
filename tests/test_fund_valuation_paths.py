@@ -94,3 +94,23 @@ def test_daily_report_total_assets_includes_fund_holding(monkeypatch):
     dr.run()
     assert captured["prices"]["FUND:123456"] == 2.0
     assert captured["total"] == 200.0    # 100 份 × 净值 2.0，没被当缺价剔除
+
+def test_committee_summary_failure_does_not_increase_cash_authority(monkeypatch):
+    from types import SimpleNamespace
+
+    from openinvest.core.runner.loaders import _build_default_portfolio_summary
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("valuation unavailable")
+
+    def unverified_cash(currency):
+        raise AssertionError("the fallback should not read amounts without qualifying them")
+
+    account = SimpleNamespace(holdings=[], user={}, cash_amount=unverified_cash)
+    monkeypatch.setattr("openinvest.utils.fx.total_portfolio_value_cny", unavailable)
+
+    summary = _build_default_portfolio_summary(account)
+
+    assert "用户风险偏好: 未提供" in summary
+    assert "现金、可用资金、总资产和集中度均待核" in summary
+    assert "Balanced" not in summary

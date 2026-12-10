@@ -32,14 +32,14 @@ SUGGESTED_ALLOC_CNY: 0
     assert r["alloc_cny"] == 0
 
 
-def test_overconfident_buy_downgraded():
-    """audit security M3: confidence>=0.95 + BUY 必降级到 ACCUMULATE"""
+def test_self_confidence_does_not_rewrite_buy():
+    """Uncalibrated confidence is a diagnostic, not market or funding evidence."""
     text = "VERDICT: BUY\nCONFIDENCE: 0.99\nDOMINANT_VIEW: quant\nSUGGESTED_ALLOC_CNY: 5000"
     r = parse_cio_memo(text)
-    assert r["verdict"] == "ACCUMULATE"
-    assert r["confidence"] == 0.6
-    assert r["_original_verdict"] == "BUY"
-    assert r["_original_confidence"] == 0.99
+    assert r["verdict"] == "BUY"
+    assert r["confidence"] == 0.99
+    assert r["_legacy_confidence_rule_shadow"]["applied"] is False
+    assert r["alloc_cny"] == 5000
 
 
 def test_high_confidence_hold_not_downgraded():
@@ -89,8 +89,7 @@ def test_alloc_negative_clamped():
     assert r["alloc_cny"] == -100000
 
 
-def test_worker_unavailable_forces_hold():
-    """audit algo M4: brief 含 [WORKER_UNAVAILABLE] 时强制 HOLD + low confidence"""
+def test_worker_unavailable_makes_direction_unclear():
     text = f"""
 macro: {AGENT_UNAVAILABLE_MARKER} reason=retry_exhausted
 quant: bullish strength 8
@@ -99,17 +98,17 @@ CONFIDENCE: 0.85
 SUGGESTED_ALLOC_CNY: 8000
 """
     r = parse_cio_memo(text)
-    assert r["verdict"] == "HOLD"
-    assert r["confidence"] == 0.4
-    assert r["alloc_cny"] == 0  # force-HOLD 同时归零方向性信号（不留 SUGGESTED_ALLOC 8000）
+    assert r["verdict"] == "UNCLEAR" and r["decision_status"] == "DATA_UNTRUSTED"
+    assert r["_raw_proposal"]["verdict"] == "BUY"
+    assert r["confidence"] == 0.0 and r["alloc_cny"] == 0
 
 
 def test_multiple_sanity_checks_can_combine():
     """既 unavailable 又 overconfident BUY → 应该被 unavailable 检查接管"""
     text = f"{AGENT_UNAVAILABLE_MARKER} reason=agent_not_constructed\nVERDICT: BUY\nCONFIDENCE: 0.99\nSUGGESTED_ALLOC_CNY: 5000"
     r = parse_cio_memo(text)
-    assert r["verdict"] == "HOLD"
-    assert r["confidence"] == 0.4
+    assert r["verdict"] == "UNCLEAR"
+    assert r["confidence"] == 0.0
     assert r["alloc_cny"] == 0
 
 
@@ -133,20 +132,28 @@ def test_unclear_verdict_when_missing():
     assert r["confidence"] == 0.5
 
 
+def test_explicit_unclear_text_remains_non_actionable():
+    result = parse_cio_memo("VERDICT: UNCLEAR\nCONFIDENCE: 0\nSUGGESTED_ALLOC_CNY: 8000")
+    assert result["verdict"] == result["_raw_proposal"]["verdict"] == "UNCLEAR"
+    assert result["alloc_cny"] == 0 and result["decision_status"] == "REVIEW_REQUIRED"
+
+
 # ---------- config override 实时生效 ----------
 
-def test_config_override_changes_overdrive_threshold():
-    """set_config_override() 改变 buy_confidence_overdrive 阈值"""
+def test_config_override_changes_only_the_legacy_audit_comparison():
+    """Old configuration remains readable without regaining directional authority."""
     # 默认阈值 0.95，confidence=0.93 不触发降级
     text = "VERDICT: BUY\nCONFIDENCE: 0.93\nSUGGESTED_ALLOC_CNY: 5000"
     r1 = parse_cio_memo(text)
     assert r1["verdict"] == "BUY"
 
-    # 把阈值降到 0.90，0.93 现在触发降级
+    # 改变旧比较阈值只能改变诊断，不改变方向
     set_config_override({"verdict": {"buy_confidence_overdrive": 0.90}})
     r2 = parse_cio_memo(text)
-    assert r2["verdict"] == "ACCUMULATE"
-    assert r2["confidence"] == 0.6
+    assert r2["verdict"] == "BUY"
+    assert r2["confidence"] == 0.93
+    assert r2["_legacy_confidence_rule_shadow"]["threshold"] == .90
+    assert r2["_legacy_confidence_rule_shadow"]["applied"] is False
 
 
 def test_config_override_changes_alloc_ceiling():
@@ -180,12 +187,11 @@ def test_cio_prompt_trim_constraint_enabled_via_override():
     }})
     from openinvest.capabilities.committee.cio import build_cio_prompt
     prompt = build_cio_prompt({"symbol": "GC=F", "display_name": "黄金"})
-    assert "当前配置的旧择时减仓过滤" in prompt
-    assert "不是已核验的用户授权" in prompt
-    assert "风险减仓、投资依据失效、流动性需求不受此过滤影响" in prompt
+    assert "当前配置的旧择时减仓过滤" not in prompt
+    assert "浮亏 < 5.0% 时不建议择时" not in prompt
     assert "卖出坐实亏损" not in prompt
-    assert "5.0%" in prompt
-    assert "10.0%" in prompt
+    assert "5.0%" not in prompt
+    assert "10.0%" not in prompt
 
 
 # ---------- EVENT_STANCE 是构成计数、不是方向信号（#210 下游）----------
@@ -214,14 +220,15 @@ def test_cio_prompt_cash_opp_cost_directive_when_off_by_default():
     assert "现金仓位机会成本规则已被用户关闭" not in prompt
 
 
-def test_cio_prompt_no_cash_opp_cost_directive_when_enabled():
-    """显式开启 → directive 不出现，原硬编码规则照常生效"""
+def test_cash_preference_does_not_create_a_universal_buy_obligation():
+    """An opt-in preference does not turn a generic ratio into user authority."""
     set_config_override({"verdict": {"cash_opportunity_cost_rule_enabled": True}})
     from openinvest.capabilities.committee.cio import build_cio_prompt
     prompt = build_cio_prompt({"symbol": "GC=F", "display_name": "黄金"})
     assert "现金仓位机会成本规则已被用户关闭" not in prompt
     # 原规则文本仍在（占位符为空串，规则段保留）
-    assert "现金仓位机会成本规则" in prompt
+    assert "现金运用偏好当前启用" in prompt
+    assert "不允许给 HOLD" not in prompt
 
 
 # ---------- Sanity check 4: 集中度 lens 关 → concentration-TRIM 强制 HOLD ----------
@@ -354,9 +361,9 @@ def test_concentration_rules_removed_from_templates_when_lens_off():
         r2 = build_risk_officer_prompt(asset, round_label="rebuttal")
         cio = build_cio_prompt(asset)
         assert ("CONCENTRATION_PCT: <" in r1) == lens
-        assert ("PWM 行业标准" in r1) == lens and ("CONCENTRATION_PCT > 60%" in r1) == lens
-        assert ("集中度计算修正" in r2) == lens and ("重新评估集中度分母" in r2) == lens
-        assert ("CONCENTRATION_PCT > 60%**: 任何加仓" in cio) == lens
+        assert "PWM 行业标准" not in r1 and "CONCENTRATION_PCT > 60%" not in r1
+        assert ("集中度仅引用账户已给数据与真实用户约束" in r2) == lens
+        assert ("集中度仅按完整账户数据与明确用户上限评估" in cio) == lens
         assert "<!-- lens:" not in r1 + r2 + cio  # 标记本身从不进 prompt
 
 
@@ -422,7 +429,8 @@ def test_rebuttal_char_limit_survives_language_localization():
     assert "RISK_EVIDENCE:" in quant_rebuttal
 
     assert "必须中文回复" not in risk_rebuttal
-    assert "严格按下列格式" in risk_rebuttal
+    assert "CHANGE_BASIS:" in risk_rebuttal
+    assert "MARKET_RISK_BASELINE:" in risk_rebuttal
     assert "ADJUSTED_STRENGTH:" in risk_rebuttal
 
 
@@ -588,10 +596,10 @@ def test_single_invest_cap_is_last_clamp_so_forced_hold_wins():
     from openinvest.core.committee_runner import _intervention_record
     from openinvest.core.committee.cio_parse import single_invest_cap_note
     text = "VERDICT: ACCUMULATE\nCONFIDENCE: 0.8\nDOMINANT_VIEW: quant\nSUGGESTED_ALLOC_CNY: 30000"
-    # Sanity 3（worker 失败）→ HOLD/0：此前单独触发的 Sanity 3 不产生干预记录，现在也不该
+    # 必需角色失败使方向未知，不产生资金上限干预记录。
     r = parse_cio_memo(text, single_invest_cap=10000,
                        worker_brief=f"{AGENT_UNAVAILABLE_MARKER} reason=retry_exhausted")
-    assert r["verdict"] == "HOLD" and r["alloc_cny"] == 0
+    assert r["verdict"] == "UNCLEAR" and r["alloc_cny"] == 0
     assert "_single_invest_cap" not in r and single_invest_cap_note(r) == ""
     assert _intervention_record("GC=F", "uptrend", 100.0, r, atr_defense_on=False) is None
     # 快崩防御 ACCUMULATE→HOLD：干预归因是 defense，原值 30000 完整进账本，不是 cap
@@ -602,12 +610,13 @@ def test_single_invest_cap_is_last_clamp_so_forced_hold_wins():
 
 
 def test_cio_and_quant_prompts_no_longer_cite_unsourced_77pct_rule():
-    """全仓找不到来源的"77% 的 ACCUMULATE 判错发生在 uptrend"已删；怀疑清单本身保留"""
+    """CIO applies the same trend and risk checks to each exposure choice."""
     from pathlib import Path
     from openinvest.capabilities import committee as _c
     base = Path(_c.__file__).parent
     cio = (base / "cio" / "cio.md").read_text(encoding="utf-8")
     quant = (base / "quant" / "quant.md").read_text(encoding="utf-8")
     assert "77%" not in cio and "77%" not in quant
-    assert "uptrend 中的 ACCUMULATE 怀疑清单" in cio
-    assert "uptrend 衰竭检查" in quant
+    assert "uptrend 中的 ACCUMULATE 怀疑清单" not in cio
+    assert "对维持、增加和降低敞口，使用同一组当前趋势、波动和风险证据" in cio
+    assert "趋势延续与衰竭检查（上涨与下跌对称）" in quant

@@ -131,6 +131,21 @@ class MarketStore:
         """)
         self.conn.commit()
 
+    def save_completed_closes(self, rows):
+        """Keep the latest qualified native close for each session and its preceding session label."""
+        with self._lock, self.conn:
+            self.conn.execute("""CREATE TABLE IF NOT EXISTS completed_native_closes (
+                symbol TEXT, day TEXT, previous_day TEXT, currency TEXT, instrument_type TEXT,
+                timezone TEXT, close REAL, corporate_action INTEGER, end_at TEXT, received_at TEXT, previous_close REAL,
+                PRIMARY KEY(symbol, day))""")
+            self.conn.executemany("""INSERT INTO completed_native_closes VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(symbol, day) DO UPDATE SET previous_day=excluded.previous_day,
+                currency=excluded.currency, instrument_type=excluded.instrument_type, timezone=excluded.timezone,
+                close=excluded.close, corporate_action=excluded.corporate_action,
+                end_at=COALESCE(excluded.end_at, completed_native_closes.end_at), received_at=excluded.received_at,
+                previous_close=excluded.previous_close
+                WHERE excluded.received_at > completed_native_closes.received_at""", rows)
+
     def get_history_as_available(self, symbol, available_at):
         """Only observed vintages; no fallback to today's historical download."""
         from datetime import datetime

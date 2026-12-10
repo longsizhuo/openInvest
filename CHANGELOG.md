@@ -1,5 +1,124 @@
 # Changelog
 
+## [0.71.1](https://github.com/longsizhuo/openInvest/compare/v0.71.0...v0.71.1) (2026-12-10)
+
+
+### Docs
+
+* **readme:** add CLI vs Local MCP vs Hosted MCP comparison table ([12e8bbc](https://github.com/longsizhuo/openInvest/commit/12e8bbc3eb843428d0a06e0a5889885781382cd9))
+
+## [0.71.0](https://github.com/longsizhuo/openInvest/compare/v0.70.1...v0.71.0) (2026-12-09)
+
+
+### Features
+
+* **market-cache:** share source reads and attach Chronos risk ([c5f027b](https://github.com/longsizhuo/openInvest/commit/c5f027b7605a2d1e0fc054ad5a46b2f427624113))
+
+
+### Bug Fixes
+
+* **market-cache:** retain Chronos history and validate Equibles closes ([baa431d](https://github.com/longsizhuo/openInvest/commit/baa431d4b712955ba1ddf05132893120622cffb9))
+
+## [0.70.1](https://github.com/longsizhuo/openInvest/compare/v0.70.0...v0.70.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **registry:** shorten MCP server description ([18ce6bd](https://github.com/longsizhuo/openInvest/commit/18ce6bdd0b93203e979ae4b2e349e5b6969ebd01))
+
+## [0.70.0](https://github.com/longsizhuo/openInvest/compare/v0.69.2...v0.70.0) (2026-12-08)
+
+
+### Features
+
+* **plugin:** switch plugin .mcp.json and PyPI/marketplace manifests to Hosted MCP ([620d6bb](https://github.com/longsizhuo/openInvest/commit/620d6bbfca0f7ed385c1c6cc24dd50cf68ae5d32))
+
+## [0.69.2](https://github.com/longsizhuo/openInvest/compare/v0.69.1...v0.69.2) (2026-12-08)
+
+
+### Docs
+
+* prioritize Hosted MCP in README/llms-install and add server.json icon/websiteUrl ([8f47063](https://github.com/longsizhuo/openInvest/commit/8f4706391d421313685b76e9fe68c91b7db25550))
+
+## [0.69.1](https://github.com/longsizhuo/openInvest/compare/v0.69.0...v0.69.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **cio,research:** align CIO JSON schema contract and enable read-only Chronos risk display ([c8de814](https://github.com/longsizhuo/openInvest/commit/c8de8141604cf9a8edaeb95504e5155b37f0bd41))
+
+## [0.69.0](https://github.com/longsizhuo/openInvest/compare/v0.68.10...v0.69.0) (2026-12-07)
+
+
+### Features
+
+* **calc,committee:** unify per-leg cashflow math and six-stage decision clock ([e5959c3](https://github.com/longsizhuo/openInvest/commit/e5959c34d8d8231e56dd48c5b727a97e92307a8e))
+* **calc,research:** add multi-horizon counterfactual regret scorer and rescore archived traces ([6ca9016](https://github.com/longsizhuo/openInvest/commit/6ca9016c9882b0c406158b6de3e868392db2c260))
+* **calc,research:** derive endogenous friction and regime horizons for regret scoring ([9941caf](https://github.com/longsizhuo/openInvest/commit/9941cafad4d1a924f96ce4bf5fcb205afd4c53f3))
+* **calc,services:** add portfolio risk, risk budget, and target-vol rebalance ([1b16b51](https://github.com/longsizhuo/openInvest/commit/1b16b51b2156de915b8f908adec162146121db87))
+* **committee,calc:** add contrarian news-reaction evidence and symmetric regret calibration ([19b7420](https://github.com/longsizhuo/openInvest/commit/19b7420dc5e07248d42d6aa51757ed610032b035))
+* **committee:** bind decisions and review plans to verified evidence ([c657164](https://github.com/longsizhuo/openInvest/commit/c65716493295ea5d1bb0b3b2c11975cf4e5f5696))
+* **committee:** distinguish unknown account facts and scope claim citations ([fba919c](https://github.com/longsizhuo/openInvest/commit/fba919c3a8a3092dd1926708645828d27f5b9ec6))
+* **events,calc:** add bilingual FinBERT news sentiment scorer and contrarian replay benchmark ([c0075ef](https://github.com/longsizhuo/openInvest/commit/c0075efa424b28e8e8aaa1ef7676e0b2fb871a78))
+* **ledger,mcp:** separate decision feedback from execution evidence with immutable decision_id ([946e127](https://github.com/longsizhuo/openInvest/commit/946e12778299964ec3a30e7f9e9b6c3042d8e42c))
+* **market:** qualify price feeds and propagate source failures ([fc3659f](https://github.com/longsizhuo/openInvest/commit/fc3659f417d532802dbf5716e51601edb08bb906))
+* **research:** add Chronos-Bolt and Alpha158/LightGBM price models with OOS benchmark ([070ddbc](https://github.com/longsizhuo/openInvest/commit/070ddbcadf787d1d367b8af0a59a3334d7020ebd))
+* **research:** add point-in-time quant distribution publisher for signed research bundles ([0eb3536](https://github.com/longsizhuo/openInvest/commit/0eb35364b2b6c00f21688bfa3afc2d056046ba69))
+* **research:** add signed research bundle delivery, dual-entry resolver, and constrained plan ([b94d3fb](https://github.com/longsizhuo/openInvest/commit/b94d3fbd39b4ba77770b1dd7654c1a25f3e04356))
+* **research:** unify internal quant trio with external open-source models and statistical gates ([bf87749](https://github.com/longsizhuo/openInvest/commit/bf8774927762f05c08d956e9f9cd9c360fb5f367))
+* **services,committee:** add read-only Jawz macro/health committee sample ([b8bd254](https://github.com/longsizhuo/openInvest/commit/b8bd2549af7a62a44da711acec4c386c05ef87a1))
+* **user-alpha,action-plan:** add beginner action plan and behavior-gap scoreboard across CLI, MCP, and Web API ([f5c9582](https://github.com/longsizhuo/openInvest/commit/f5c95820ca5696f9c29c6ea9d88da19bb9bbefef))
+
+
+### Bug Fixes
+
+* **api:** expose qualified decisions across MCP and web clients ([51ffe30](https://github.com/longsizhuo/openInvest/commit/51ffe300c7346e25d9c25ff73138f7d12c7e32f1))
+* **ci:** update moved wiki links to openInvest-docs and run fresh-deps in isolation ([cfd90f0](https://github.com/longsizhuo/openInvest/commit/cfd90f0372f034e59bc6aacd9195fda949148f70))
+* **market:** preserve gold quote units and price observation windows ([af9f818](https://github.com/longsizhuo/openInvest/commit/af9f818898796c57dca0a6445503fbe1d0ded234))
+* **notifications:** preserve signal delivery state across failures and retries ([3578349](https://github.com/longsizhuo/openInvest/commit/3578349300f1a875f435177321b70aa71f6f2203))
+* **plugin:** isolate Hermes digest environment and require cron opt-in ([95a516d](https://github.com/longsizhuo/openInvest/commit/95a516deb294a67ff60942eb1768edbb105020db))
+* **plugin:** retain a private temp directory in Windows digest launches ([8083a1d](https://github.com/longsizhuo/openInvest/commit/8083a1d97e26c9c089fd931102a2ec2f226b5890))
+
+
+### Docs
+
+* mount openInvest-docs as optional git submodule ([#621](https://github.com/longsizhuo/openInvest/issues/621)) ([b67d4d9](https://github.com/longsizhuo/openInvest/commit/b67d4d9ed5aa3c9023c372b2dafbe2ea2485cc1b))
+* simplify READMEs and split heavy docs to openInvest-docs ([#620](https://github.com/longsizhuo/openInvest/issues/620)) ([7115c41](https://github.com/longsizhuo/openInvest/commit/7115c41b3eb35aa0f19dcc563fd9255a1a458525))
+* surface public website & docs repo in READMEs and sync submodule ([#622](https://github.com/longsizhuo/openInvest/issues/622)) ([d98ee17](https://github.com/longsizhuo/openInvest/commit/d98ee17afeb6721fa9ec03e429ed147fba616482))
+
+## [0.68.10](https://github.com/longsizhuo/openInvest/compare/v0.68.9...v0.68.10) (2026-11-09)
+
+
+### Bug Fixes
+
+* **alerts:** preserve independent market observations and material risk notices ([38fb2ce](https://github.com/longsizhuo/openInvest/commit/38fb2cef37369a40f5dd192f0115634da2e31341))
+* **cli:** keep review-required proposals out of order guidance ([cfabce8](https://github.com/longsizhuo/openInvest/commit/cfabce80ef66b7445a596b84e58164b7cdc79fb5))
+* **committee:** accept emphasized risk fields without changing source text ([3823904](https://github.com/longsizhuo/openInvest/commit/38239042e8d3e396e954c631bd2cf0ce0142d81b))
+* **committee:** avoid reading compound noun dates as currency amounts ([f9b4533](https://github.com/longsizhuo/openInvest/commit/f9b4533687954ae3a182d20fe1fc52e04d754f34))
+* **committee:** bind market citations without granting account authority ([f7ec6fb](https://github.com/longsizhuo/openInvest/commit/f7ec6fb848c01eb05dff2856fc330483b1c48a6d))
+* **committee:** bind market references and distinguish non-defect review notes ([8f9adcb](https://github.com/longsizhuo/openInvest/commit/8f9adcbd5a4d942cf7eb8ee4c4b245911a31ed13))
+* **committee:** compute scenario amounts and reject ambiguous financial output ([79ecfd4](https://github.com/longsizhuo/openInvest/commit/79ecfd43fce0b6c79a946efe2a375547eda7eb86))
+* **committee:** distinguish qualitative nonzero costs from account amounts ([9f81619](https://github.com/longsizhuo/openInvest/commit/9f816191753bc0ae322703f8f1f4e174599f8b0a))
+* **committee:** preserve citation value relationships across narrative layouts ([75c7572](https://github.com/longsizhuo/openInvest/commit/75c7572e4083a004025ce933d665ffc38f00778b))
+* **committee:** scan citation value links without exponential backtracking ([78c1e78](https://github.com/longsizhuo/openInvest/commit/78c1e7836106a492e012d28f6a0285c88c627356))
+* **committee:** separate comparative market risk from account uncertainty ([0a99ca1](https://github.com/longsizhuo/openInvest/commit/0a99ca17dea1c933509767f73ef8733759fba434))
+* **data:** preserve macro tool measurement types and observation times ([034317c](https://github.com/longsizhuo/openInvest/commit/034317c9c0b3de83369a4f64441ee11ff0f37325))
+* **evidence:** bind future event audit hashes to canonical stored facts ([29b69e4](https://github.com/longsizhuo/openInvest/commit/29b69e4f3b769135ccaee57bdb2a4aa2039e73b8))
+* **evidence:** seal typed position facts before committee analysis ([cb614e9](https://github.com/longsizhuo/openInvest/commit/cb614e942bea8b148d7fb574f5b30c157b8e66ad))
+* **integrity:** bind advice to source authority and role output qualification ([b9b889f](https://github.com/longsizhuo/openInvest/commit/b9b889f2c30c8304645c5b7f0246e0cca6c0273f))
+* **llm:** bind verifier limits and stop paid output failures from retrying ([d269ba1](https://github.com/longsizhuo/openInvest/commit/d269ba18c7dc06a4c2640f4595b23743efbc0771))
+* **llm:** retain billed output failures without implicit synthesis retries ([439e322](https://github.com/longsizhuo/openInvest/commit/439e32294d27c2e842bbf7bd2e0a395a22584098))
+* **market-data:** bind native quotes to provider observations across processes ([2d3096c](https://github.com/longsizhuo/openInvest/commit/2d3096c22fd77f39a290b7148905cf1ddb3d35d4))
+* **performance:** reuse current permission snapshots and serialize public sync ([31100d7](https://github.com/longsizhuo/openInvest/commit/31100d7f32865208617bf13e736e197c814ec456))
+* **review:** require factual witnesses and separate investment judgments ([86a9e8a](https://github.com/longsizhuo/openInvest/commit/86a9e8ae69b1700e275d60a011efea9ea4d37b97))
+* **scheduler:** reuse current governance views across source batches ([d126d23](https://github.com/longsizhuo/openInvest/commit/d126d230e365907c7abc69cc8db0c1edb44d0298))
+* 分离市场风险与账户约束，修复报价及通知盲区 ([4a7f1b9](https://github.com/longsizhuo/openInvest/commit/4a7f1b93a68071409e3484d37d2f51ee17ad749f))
+
+
+### Docs
+
+* **integrity:** document report citations and legacy audit hash scope ([3f1dd15](https://github.com/longsizhuo/openInvest/commit/3f1dd15cfab1691d62ae4c44d2341961ea5e38bb))
+
 ## [0.68.9](https://github.com/longsizhuo/openInvest/compare/v0.68.8...v0.68.9) (2026-11-08)
 
 

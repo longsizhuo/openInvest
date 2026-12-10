@@ -29,7 +29,7 @@ from openinvest.utils.symbols import safe_symbol
 
 # 纯本地命令：远端模式下照常本地跑。live_prices / correlate 不碰 memory/；
 # maintenance 是 operator 清理本机数据目录（不实例化 MemoryStore，目录不存在就报 0、不创建）
-LOCAL_WHITELIST = {"live_prices", "correlate", "maintenance"}
+LOCAL_WHITELIST = {"live_prices", "correlate", "maintenance", "research_bundle", "research-cache"}
 
 # 远端禁用命令 → (error, hint)
 DISABLED = {
@@ -187,6 +187,57 @@ def _h_strategy(_: argparse.Namespace) -> None:
     _print_response_or_die(_request("GET", "/api/skill/strategy"))
 
 
+def _reject_remote_research_ref(args: argparse.Namespace, tool: str) -> None:
+    if getattr(args, "research_bundle_ref", None) is not None:
+        _die({"status": "error", "error": f"旧版 REST 的 {tool} 不支持 --research-bundle-ref",
+              "hint": f"在缓存研究包的实例运行 CLI，或将该引用传给该实例的 MCP {tool} 工具。"})
+
+
+def _h_user_action_plan(args: argparse.Namespace) -> None:
+    _reject_remote_research_ref(args, "user_action_plan")
+    _print_response_or_die(_request("GET", "/api/user_action_plan", timeout=120))
+
+
+def _h_user_alpha_scoreboard(args: argparse.Namespace) -> None:
+    _print_response_or_die(_request("GET", "/api/user_alpha_scoreboard", params={
+        "days": args.days, "window_days": args.window_days,
+    }))
+
+
+def _h_record_execution(args: argparse.Namespace) -> None:
+    _print_response_or_die(_request("POST", "/api/decisions/execution", json_body={
+        "decision_id": args.decision_id, "executed": not args.rejected, "reason": args.reason,
+        "trade_ids": args.trade_ids, "reported_fills": args.reported_fills, "fill_status": args.fill_status, "context_id": args.context_id,
+        "plan_ref": args.plan_ref, "idempotency_key": args.idempotency_key,
+    }, idempotency_key=args.idempotency_key))
+
+
+def _h_record_feedback(args: argparse.Namespace) -> None:
+    _print_response_or_die(_request("POST", "/api/decisions/feedback", json_body={
+        "decision_id": args.decision_id, "feedback_status": args.feedback_status, "reason": args.reason,
+        "display_confirmed": args.display_confirmed, "context_id": args.context_id,
+        "plan_ref": args.plan_ref, "idempotency_key": args.idempotency_key,
+    }, idempotency_key=args.idempotency_key))
+
+
+def _h_set_allocations(args: argparse.Namespace) -> None:
+    from openinvest.skill_cmds.strategy_cmds import allocation_changes
+    try:
+        body = allocation_changes(args)
+    except (OSError, ValueError) as exc:
+        _die({"status": "error", "error": str(exc)})
+    if body["action_plan_policy"] is not None:
+        body["action_plan_policy"] = body["action_plan_policy"].model_dump()
+    _print_response_or_die(_request("PUT", "/api/strategy/allocations", json_body=body))
+
+
+def _h_confirm_position_limits(args: argparse.Namespace) -> None:
+    _print_response_or_die(_request("PUT", "/api/position_limits", json_body={
+        "symbol": args.symbol, "held_units": args.held_units, "sellable_units": args.sellable_units,
+        "currency": args.currency, "lot_size": args.lot_size, "kind": args.kind, "observed_at": args.observed_at.isoformat(),
+    }))
+
+
 def _h_history(args: argparse.Namespace) -> None:
     _print_response_or_die(_request("GET", "/api/skill/history", params={"n": args.n}))
 
@@ -277,6 +328,7 @@ def _h_delete_holding(args: argparse.Namespace) -> None:
 
 
 def _h_prepare_committee(args: argparse.Namespace) -> None:
+    _reject_remote_research_ref(args, "prepare_committee")
     # prepare 在 hub 拉 2y 行情 + 事实块，秒级到几十秒
     _print_response_or_die(_request(
         "POST", "/api/committee/prepare",
@@ -320,6 +372,9 @@ def _h_explain_decision(args: argparse.Namespace) -> None:
     该端点不带 path snapshot（web API 不再新增端点）→ path_snapshot 恒为 None；
     要 snapshot 用 hub 的 remote MCP explain_decision。"""
     from openinvest.core.decision_ledger import parse_committee_text, parse_decision_id
+    if "/" not in args.decision_id:
+        _die({"status": "error", "error": "The legacy REST hub only serves day/symbol transcripts.",
+              "hint": "Use explain_decision on the hub's remote MCP for a decision UUID."})
     try:
         date, symbol = parse_decision_id(args.decision_id)
     except ValueError as e:
@@ -359,6 +414,7 @@ def _h_run_committee(args: argparse.Namespace) -> None:
 
     LLM key 只在 hub 的 .env；进度打 stderr，最终 JSON 打 stdout。
     """
+    _reject_remote_research_ref(args, "run_committee")
     symbol = args.symbol
     safe_sym = safe_symbol(symbol)
 
@@ -370,19 +426,25 @@ def _h_run_committee(args: argparse.Namespace) -> None:
             timeout=15, ok_404=True,
         )
         if r.status_code == 200:
-            from openinvest.capabilities.committee.i18n import bilingual
-            _print_json({
-                "status": "cached",
-                "reason": bilingual(
-                    "今天已经跑过这个资产了；用 --force 重跑",
-                    "This asset already ran today; pass --force to rerun.",
-                ),
-                "transcript_path": f"(hub) memory/.committee/{today}/{safe_sym}.md",
-                "transcript_md": r.json().get("content", ""),
-                # 与 fresh 路径 / 本地 CLI 同款；旧 hub 没这个字段 → None
-                "confidence_lookup": r.json().get("confidence_lookup"),
-            })
-            return
+            from openinvest.core.decision_ledger import parse_input_health
+
+            body = r.json()
+            text = body.get("content", "")
+            health = parse_input_health(text)
+            if "## Input Health" not in text or (health and health.get("research_view") is None):
+                from openinvest.capabilities.committee.i18n import bilingual
+                _print_json({
+                    "status": "cached",
+                    "reason": bilingual(
+                        "今天已经跑过这个资产了；用 --force 重跑",
+                        "This asset already ran today; pass --force to rerun.",
+                    ),
+                    "transcript_path": f"(hub) memory/.committee/{today}/{safe_sym}.md",
+                    "transcript_md": text,
+                    # 与 fresh 路径 / 本地 CLI 同款；旧 hub 没这个字段 → None
+                    "confidence_lookup": body.get("confidence_lookup"),
+                })
+                return
 
     # 触发
     r = _request("POST", "/api/committee/run", json_body={
@@ -483,6 +545,12 @@ def _h_run_committee(args: argparse.Namespace) -> None:
 _HANDLERS: Dict[str, Callable[[argparse.Namespace], None]] = {
     "status": _h_status,
     "strategy": _h_strategy,
+    "user_action_plan": _h_user_action_plan,
+    "user_alpha_scoreboard": _h_user_alpha_scoreboard,
+    "record_execution": _h_record_execution,
+    "record_feedback": _h_record_feedback,
+    "confirm_position_limits": _h_confirm_position_limits,
+    "set_allocations": _h_set_allocations,
     "history": _h_history,
     "what_if": _h_what_if,
     "doctor": _h_doctor,

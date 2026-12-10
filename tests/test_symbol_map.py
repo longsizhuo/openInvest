@@ -246,3 +246,122 @@ import pytest
 
 # These tests exercise storage/ranking/dispatch with explicitly reviewed fixtures.
 pytestmark = pytest.mark.usefixtures("reviewed_event_storage")
+
+
+# ---------- 裸 6 位中国代码补全（群聊 / 顾问里常只说"110011""603083"）----------
+
+from openinvest.services.symbol_map import cn_code_candidates, find_target_asset, resolve_cn_code
+
+
+def _must_not_lookup(code):
+    pytest.fail(f"不该联网查 {code}")
+
+
+@pytest.mark.parametrize("raw,is_fund,expected", [
+    ("110011", True, "FUND:110011"),
+    ("603083", False, "603083.SS"),
+    ("300750", False, "300750.SZ"),
+    ("000001", False, "000001.SZ"),
+    ("000001", True, "FUND:000001"),   # 撞号：基金优先，想要股票写 000001.SZ
+    ("159915", False, "159915.SZ"),     # 深市 ETF
+    ("430047", False, "430047"),        # 未覆盖的首位（北交所等）原样
+])
+def test_resolve_bare_cn_code(raw, is_fund, expected):
+    assert resolve_cn_code(raw, is_fund=lambda code: is_fund) == expected
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("600519.SH", "600519.SS"),
+    ("FUND:110011", "FUND:110011"),
+    ("000001.SZ", "000001.SZ"),
+    ("700.hk", "0700.HK"),
+    (" aapl ", "AAPL"),
+])
+def test_resolve_leaves_complete_symbols_alone(raw, expected):
+    assert resolve_cn_code(raw, is_fund=_must_not_lookup) == expected
+
+
+def test_cn_code_candidates_offline():
+    assert cn_code_candidates("510300") == ["FUND:510300", "510300.SS"]
+    assert cn_code_candidates("110011") == ["FUND:110011", "110011.SS"]
+    assert cn_code_candidates("430047") == ["FUND:430047"]
+    assert cn_code_candidates("600519.sh") == ["600519.SS"]
+    assert cn_code_candidates("0700.HK") == ["0700.HK"]
+
+
+def test_find_target_exact_match_wins():
+    """已配置的用户行为不变：原样命中就用原样。"""
+    assert find_target_asset([{"symbol": "110011"}], "110011") == ({"symbol": "110011"}, "110011")
+
+
+def test_find_target_uses_whichever_form_the_user_configured():
+    assets = [{"symbol": "FUND:110011"}, {"symbol": "510300.SS"}, {"symbol": "603083.SS"}]
+    assert find_target_asset(assets, "110011") == ({"symbol": "FUND:110011"}, "FUND:110011")
+    assert find_target_asset(assets, "510300") == ({"symbol": "510300.SS"}, "510300.SS")   # ETF 配的是场内写法
+    assert find_target_asset(assets, "603083") == ({"symbol": "603083.SS"}, "603083.SS")
+    assert find_target_asset(assets, "600000") == (None, "600000")
+
+
+def test_advisory_committee_resolves_bare_fund_code(tmp_path, monkeypatch):
+    """顾问模式（群聊）传裸 110011：行情层拿到的必须是 FUND:110011。"""
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    import requests
+
+    from openinvest.core.memory_store import MemoryStore
+    from openinvest.core.runner import session
+    from openinvest.services import symbol_map
+
+    seen = []
+    monkeypatch.setattr(session, "is_advisory_mode", lambda: True)
+    monkeypatch.setattr(session, "PortfolioManager", lambda: SimpleNamespace(store=MemoryStore()))
+    monkeypatch.setattr(symbol_map, "_eastmoney_fund_exists", lambda code: code == "110011")
+
+    def fake_history(symbol, period):
+        seen.append(symbol)
+        raise requests.ConnectionError("test provider offline")
+
+    monkeypatch.setattr(session, "get_history_data", fake_history)
+    out = session.run_committee_for_symbol("110011")
+    assert seen == ["FUND:110011"] and "行情拉取失败" in out["error"]
+
+    # The identical entry point must expose a local database fault rather
+    # than returning the external provider's unavailable status.
+    database = tmp_path / "malformed.sqlite"
+    database.write_bytes(b"not a SQLite database")
+
+    def broken_storage(symbol, period):
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("SELECT name FROM sqlite_master").fetchall()
+
+    monkeypatch.setattr(session, "get_history_data", broken_storage)
+    with pytest.raises(sqlite3.DatabaseError):
+        session.run_committee_for_symbol("110011")
+
+
+def test_fund_profile_http_outage_never_reclassifies_fund_as_stock(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from requests import HTTPError
+    from openinvest.services.symbol_map import resolve_cn_code
+    from openinvest.utils import eastmoney_fund
+
+    class Outage(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_error(503)
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Outage) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            monkeypatch.setattr(eastmoney_fund, "_JBGK_URL", f"http://127.0.0.1:{server.server_port}/{{code}}")
+            with pytest.raises(HTTPError):
+                resolve_cn_code("110011")
+        finally:
+            server.shutdown()
+            thread.join()

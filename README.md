@@ -1,111 +1,90 @@
 <div align="center">
-  
+
 <img width="120" height="120" alt="owl-02-lineart-gold" src="https://github.com/user-attachments/assets/e4c1efa0-026a-4777-ae62-48b9b0be435c" />
 
 # openInvest
 
-**A self-hosted investment decision engine built for modern AI agents. Multi-agent information isolation and cross-challenge protocol, providing an auditable decision trail (Audit Trail).**
+**An investment decision engine for AI agents — connect in 1 minute via Hosted MCP, with strict information isolation, cross-challenge debate, and an auditable decision trail.**
 
 [![Python](https://img.shields.io/badge/Python-3.13+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20Hermes%20%7C%20OpenClaw-informational)](docs/wiki/20-agent-usage-tutorial.md)
+[![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20Hermes%20%7C%20OpenClaw-informational)](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/20-agent-usage-tutorial.md)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/longsizhuo/openInvest?style=social)](https://github.com/longsizhuo/openInvest)
 [![Glama MCP server](https://glama.ai/mcp/servers/longsizhuo/openInvest/badges/score.svg)](https://glama.ai/mcp/servers/longsizhuo/openInvest)
 
-[📚 Full Architecture Wiki](docs/wiki/README.md) · [🇨🇳 中文版](README_zh.md)
+[Website](https://openinvest.involutionhell.com/) · [Architecture Wiki](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/README.md) · [Docs Repo](https://github.com/longsizhuo/openInvest-docs) · [Quick Start](docs/QUICK_START.md) · [中文版](README_zh.md)
 
 </div>
 
 ---
 
-## What is OpenInvest?
-
-OpenInvest is a self-hosted investment decision engine built for modern AI agents.
-
-It provides a verifiable investment committee, evidence-based reasoning, long-horizon backtesting, and auditable decision records. Instead of replacing Claude Code, Codex, Hermes, or OpenClaw, OpenInvest is designed to power them.
+openInvest powers existing personal agents (Claude Code, Codex, Hermes, OpenClaw) rather than replacing them. Your agent handles conversation, memory, and user context; openInvest provides a verifiable investment committee, long-horizon backtesting, and Git-backed audit records.
 
 ---
 
-## Account Performance & PnL
+## Quick Start — Hosted MCP (Recommended)
 
-<div align="center">
-  <img src="https://raw.githubusercontent.com/longsizhuo/openInvest/pnl-data/docs/pnl_chart.svg" alt="PnL chart" width="100%"/>
-  <sub>Client-recorded account calculations, subject to source reconciliation and publication checks. Original records are preserved for audit; this chart does not establish forecasting performance. See the <a href="https://github.com/longsizhuo/openInvest/tree/pnl-data">pnl-data branch</a>.</sub>
-  <br/>
-  <sub>When qualified data is available, the chart shows the account's time-weighted return and same-window benchmarks. Source validity, decision quality and economic value are assessed separately; see <a href="docs/wiki/adr/028-evidence-integrity-and-decision-objective.md">ADR-028</a>.</sub>
-  <br/>
-  <sub>Self-hosted instances use their own ledger. Publishing requires at least two distinct qualified calculation receipts and a matching artifact manifest. Estimated, simulated and unverified historical records remain available for audit; the public SVG contains no holdings or quantities.</sub>
-</div>
+Zero local Python, `uv`, or API keys required. Connect over **Streamable HTTP** with 1-minute OAuth sign-in (Google or GitHub) and share your portfolio ledger and decision trail across devices:
 
-*   **Benchmark Portfolio**: The system introduces 8 standard control benchmarks across 4 quadrants (AI advisors / Mutual funds / Wealth management / Broad market index). For details on the comparison methodology and data cleaning logic, see [docs/wiki/README.md](docs/wiki/README.md).
-
----
-
-## Research & Falsification
-
-**System Self-Disclosure**: This system is an **auditing tool to eliminate human investment cognitive biases and enforce reasoning transparency**, not a return-amplifying black box. Latest automated audit (`docs/verdict_accuracy.md`): Directional verdicts (excluding HOLD) have a true hit rate of **42.2%** (n=56, **below random**); `HOLD` accounts for **56%** of all decisions. The system's value lies in transparency and discipline (mostly staying inactive, low turnover), **not directional prediction**. Detailed log stream can be found in [docs/verdict_accuracy.md](docs/verdict_accuracy.md).
-
-This project systematically attempts to falsify its own edge and publishes negative results as-is. The deterministic features the committee reads, and the timing signals around them, were tested against pre-registered statistical gates — none survived as tradable alpha.
-
-| Test | Result | Verdict |
-|---|---|---|
-| Q1 cross-sectional stock picking | 6 features, mean-IC 0.025–0.067, Holm-corrected **p=0.397** | No significant stock-picking signal |
-| M1 multivariate GBM (out-of-sample) | mean OOS IC **+0.003**, p=0.925 | Feature combination doesn't help either — no signal |
-| Q2 gold MA200 trend | **p_holm=0.016**, significant — but `trend_dca` shows it is **beta, not tradable alpha**: timing terminal value **3.07 vs 15.10** buy-and-hold, Sharpe **+0.36 vs +0.68**, max drawdown deeper (**−57% vs −44%**) | Statistically significant, economically untradable |
-| Per-asset multi-signal families | 3 assets × 4 signal families × parameter grid = 24 variants per asset; after costs + DSR deflation, **none passes DSR > 0.95** | No tradable signal in any family |
-| Positive control | A cheating perfect-foresight timing signal scores **DSR = 1.00** | The harness can detect a real signal |
-
-Methodology: Newey-West HAC t-statistics, Deflated Sharpe Ratio (Bailey & López de Prado 2014, re-derived equation by equation), Holm correction, zero lookahead, and LLM training-cutoff probes.
-
-Details: [experiments/signal-eval/README.md](experiments/signal-eval/README.md) · [docs/verdict_accuracy.md](docs/verdict_accuracy.md) · [ADR-022](docs/wiki/adr/022-backtest-memory-contamination-and-holdout-discipline.md) · [ADR-023](docs/wiki/adr/023-honest-positioning-not-alpha.md)
-
----
-
-## Product Philosophy
-
-Most AI investment assistants try to become better chatbots. OpenInvest instead builds a transparent, verifiable, and auditable decision engine that plugs into personal agents such as Claude Code, Codex, Hermes, and OpenClaw — every improvement in those agents automatically makes OpenInvest more capable.
-
-The division of labor is deliberate: your agent handles long-term memory, natural conversation, and user understanding; OpenInvest handles the verifiable investment committee, evidence-based reasoning, long-horizon backtesting, and auditable decision records.
-
-```
-                   User
-                     │
-         ┌───────────┴───────────┐
-         ▼                       ▼
-    Your Agent             OpenInvest
-(User Understanding)   (Market Understanding)
-         │                       │
-         └───────────┬───────────┘
-                     ▼
-            Better Investment Decisions
+```text
+https://openinvest.involutionhell.com/mcp
 ```
 
-> **Your agent knows you. OpenInvest knows investing.**
+**1. Add the endpoint to your AI client**
 
-### Avoiding User Ownership
-OpenInvest intentionally avoids "owning" the user. Most AI products try to own everything—memory, persona, chat history, and workspaces. OpenInvest takes a back seat. It exposes clean APIs, CLI commands, and agent skills (Claude Code / Codex / Hermes / OpenClaw), letting your primary agent manage the conversation and context while OpenInvest powers the underlying investment intelligence.
+```bash
+# Claude Code (then run /mcp to complete OAuth sign-in)
+claude mcp add --transport http openinvest https://openinvest.involutionhell.com/mcp
 
----
+# Codex (complete browser OAuth when prompted)
+codex mcp add openinvest --url https://openinvest.involutionhell.com/mcp
+```
 
-## Features
+<details>
+<summary>Cursor, ChatGPT, Hermes &amp; Bearer-token clients</summary>
 
-*   **Multi-Agent Investment Committee**: Isolated analysis and round-rebuttal debate.
-*   **Coordinator-Worker Architecture**: Prevents context contamination and role hallucination.
-*   **Information Isolation**: Rigidly blocks quant and risk analysts from out-of-boundary contexts.
-*   **Auditable Decision Trail**: Clean logs showing exactly "why" each decision was made.
-*   **Markdown-as-a-Database**: Frontmatter (YAML) + Markdown (Body) as the single source of truth.
-*   **Long-Horizon Backtesting**: Built-in test harness with lookahead bias protections.
-*   **Dreaming-Based Memory Consolidation**: Nightly memory distillation to prevent context drift.
-*   **Self-Hosted / Zero-Cost**: Powered directly by your local agent's reasoning resources.
-*   **Agent Skill**: Lightweight plugin for Claude Code / Codex / Hermes / OpenClaw, with interactive bootstrap wizard.
-*   **Automated Deployment**: GitHub Actions workflow to run the committee and email reports daily.
+**Cursor / Generic Streamable HTTP MCP JSON**
 
----
+```json
+{
+  "mcpServers": {
+    "openinvest": {
+      "url": "https://openinvest.involutionhell.com/mcp"
+    }
+  }
+}
+```
 
-## Quick Start
+**Hermes (`config.yaml`)**
 
-### 1. Integrate with your agent (Recommended)
-Add the lightweight skill from your agent's plugin registry. The host agent will automatically pull the core code and align dependencies on first run:
+```yaml
+mcp_servers:
+  openinvest:
+    url: https://openinvest.involutionhell.com/mcp
+    auth: oauth
+```
+
+**ChatGPT** — In ChatGPT Plugins, choose **Add → Add custom MCP server**, enter `https://openinvest.involutionhell.com/mcp`, select **OAuth**, and authorize.
+
+For clients without OAuth support, generate a personal access token in [Account Settings](https://openinvest.involutionhell.com/account/?view=settings). Full setup instructions: [Hosted MCP Guide](https://openinvest.involutionhell.com/docs/hosted-mcp).
+
+</details>
+
+**2. Sign in & initialize**
+
+1. Open [Connect MCP](https://openinvest.involutionhell.com/connect/) and sign in with Google or GitHub (or finish OAuth directly when your client opens the browser).
+2. Send your agent your first prompt:
+   > Check openInvest's setup state. If a ledger is needed, ask me which base currency to use.
+
+Your agent runs the reasoning; openInvest persists your ledger and auditable decision trail. Data retention, deletion, and research-recording preferences can be managed anytime in [Account Settings](https://openinvest.involutionhell.com/account/?view=settings) and the [Privacy Policy](https://openinvest.involutionhell.com/docs/privacy).
+
+<details>
+<summary>Advanced: Local Self-Hosting &amp; Serverless (GitHub Actions)</summary>
+
+Only needed if you want to keep the ledger fully on your own machine or run unattended via a private GitHub repository.
+
+**Local Plugin or stdio MCP**
+
 ```bash
 # Claude Code
 /plugin marketplace add longsizhuo/openInvest
@@ -115,126 +94,119 @@ Add the lightweight skill from your agent's plugin registry. The host agent will
 codex plugin marketplace add longsizhuo/openInvest
 codex plugin add invest@openinvest
 
-# Hermes Agent (official plugin catalog)
+# Hermes
 hermes plugins install openinvest --enable
-# older Hermes without the catalog: hermes plugins install longsizhuo/openInvest/plugin --enable
 
 # OpenClaw
 openclaw plugins install clawhub:openinvest
-```
-Any other MCP client: register the MCP server from step 2 below (full walkthrough in the [agent tutorial](docs/wiki/20-agent-usage-tutorial.md)).
 
-### 2. Standalone — MCP server or CLI (no clone needed)
-The backend ships on [PyPI](https://pypi.org/project/openinvest/); `~/openInvest` holds only your data:
-```bash
-# MCP (any MCP client; add --http for a remote streamable-HTTP server — BETA)
+# Any local stdio MCP client
 claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest-mcp
-
-# or plain CLI
-INVEST_HOME=~/openInvest uvx openinvest status
 ```
-Send `set up invest` (or `帮我初始化 invest`) to any skill-enabled AI terminal. The system will trigger an interactive bootstrap wizard to guide you through:
-1. Detecting the `memory/` state storage path and `.env` configuration.
-2. 5-dimensional profiling (Legal name, Risk capacity, Debt structure, Initial holdings, and optional keys).
-3. Running static data migration to immediately generate your first asset exposure memo.
 
-> 💡 **Zero-Cost Execution**: In skill interactive mode, the committee's underlying reasoning relies entirely on the host agent's (e.g. Claude Code) reasoning pipeline. **No third-party API Key is consumed**. You only need to configure an API key when setting up automated crons or calling independent Web APIs.
+For full self-hosting setup and LLM provider configuration (DeepSeek by default, or any OpenAI-compatible API), see [docs/QUICK_START.md](docs/QUICK_START.md) and [docs/wiki/22-configuration.md](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/22-configuration.md).
 
-For self-hosting details, see [docs/QUICK_START.md](docs/QUICK_START.md). (The bundled Web GUI was retired on 2026-07-05 — all capabilities are exposed via CLI/MCP; a standalone frontend may return later.)
+**Serverless (GitHub Actions)**
 
-### 3. Serverless Self-Hosting (GitHub Actions)
-Run the committee automatically via GitHub Actions and receive daily digest emails.
-> ⚠️ **Fork must be set to Private**: State files (holdings, verdicts) will be committed back to your fork. Public forks will leak your private financial information.
+Fork this repository as **Private** (workflow commits holdings and verdicts back to the repo—a public fork will leak your financial data). Initialize `memory/` locally (`git add -f memory/`), add `LLM_API_KEY` (or `DEEPSEEK_API_KEY`), `EMAIL_SENDER`, `EMAIL_PASSWORD`, and `DIGEST_EMAIL_TO` to repository Secrets, then enable the `daily-report` workflow (runs daily at 10:00 CST).
 
-1. **Fork this repository** and change its visibility to **Private** (Settings -> Visibility).
-2. Run `set up invest` locally to generate the initial `memory/` folder, then commit and push it to your private fork:
-   ```bash
-   git add -f memory/ && git commit -m "chore: init memory state" && git push
-   ```
-3. In your fork's **Settings -> Secrets and variables -> Actions**, add the following Secrets:
-   *   `LLM_API_KEY` (or `DEEPSEEK_API_KEY`): API key to run the committee.
-   *   `EMAIL_SENDER` / `EMAIL_PASSWORD`: Gmail address + [App Password](https://support.google.com/accounts/answer/185833).
-   *   `DIGEST_EMAIL_TO`: Recipient email address.
-4. **Enable Workflows** under the **Actions** tab. The workflow runs automatically at 10:00 AM (Beijing time) daily; you can also manually trigger `daily-report` via **Run workflow**.
+</details>
+
+### Mode Comparison: CLI vs Local MCP vs Hosted MCP
+
+> **Why Hosted MCP?**
+> - **One ledger across multiple agents & devices**: Connect Claude Code, Codex, Cursor, ChatGPT, and desktop/web clients to the exact same live holdings, cash ledger, and decision audit trail—no manual file syncing.
+> - **Zero self-hosting overhead**: No Python/uv environment, local database maintenance, or backup scripts to manage; your ledger lives in an isolated volume with automated R2 backups.
+> - **Managed extras out of the box**: Built-in OAuth 2.1 login & web portal (revoke any client anytime), server-warmed read-only Chronos-Bolt risk ranges attached automatically with zero local PyTorch setup, and zero extra LLM API keys required (runs on your own agent's reasoning).
+
+| Capability | CLI | Local MCP | Hosted MCP | Notes |
+| --- | :---: | :---: | :---: | --- |
+| Multi-agent / multi-device shared ledger (zero self-hosting & auto backups) | ❌ | ❌ | ✅ | Hosted MCP exclusive: share one live ledger across all your agents |
+| Zero local install / OAuth 2.1 login / Web portal | ❌ | ❌ | ✅ | Google / GitHub sign-in, PAT support, one-click client revocation |
+| Ledger setup & strategy config (`setup_ledger`, `set_allocations`, `track_asset`) | ✅ | ✅ | ✅ | Hosted initializes via `/connect/` or `setup_ledger` in chat |
+| Bookkeeping & cashflows (buy/sell, deposits, dividends, fees, splits, fund orders) | ✅ | ✅ | ✅ | Hosted writes enforce idempotency keys against duplicate retries |
+| Portfolio status, quotes, what-if, discipline & rebalancing (`rebalance_plan`) | ✅ | ✅ | ✅ | Same deterministic calculation engine across all modes |
+| One-shot action plan & behavioral alpha (`user_action_plan`, `user_alpha_scoreboard`) | ✅ | ✅ | ✅ | Surfaces target drift and read-only risk ranges |
+| 4-stage committee & fact verification (`prepare_committee` + `submit_committee`) | ✅ | ✅ | ✅ | Hosted reuses your agent's LLM—no extra API key needed |
+| Chronos-Bolt read-only risk ranges (auto-attached, zero config) | ✅ | ✅ | ✅ | Hosted warms popular tickers after market close; zero local PyTorch |
+| Performance analytics, correlation & compact brief (`performance`, `correlate`, `brief`) | ✅ | 🚧 Planned | 🚧 Planned | P0 roadmap: returns/drawdown, correlation matrix & single-call brief |
+| Bulk import of external holdings & history (`import`) | ✅ | 🚧 Planned | 🚧 Planned | P0 roadmap: paste CSV / structured statement for fast onboarding |
+| Delete mis-entered holding row (`delete_holding`) | ✅ | 🚧 Planned | 🚧 Planned | P0 roadmap: fix entry mistakes without polluting returns or resetting |
+| News collection & local FinBERT scoring (`collect_news`, `ingest_event`) | ✅ | ✅ | ❌ | Hosted omits per-user scrapers (shared public news pool planned) |
+| Research bundle publishing & preview (`research_bundle publish/preview`) | ✅ | ❌ | ❌ | MCP consumes signed refs only (Hosted exposes `cache_research_bundle`) |
+| Paper / IBKR automated execution (`autopilot_daily`, `ibkr_autopilot`) | ✅ | ❌ | ❌ | Hosted MCP is decision-support only; never holds broker credentials |
+| System ops, config & background scheduler (`config`, `maintenance`, `service`) | ✅ | ❌ | ❌ | Host/operator responsibilities managed by the hosted control plane |
 
 ---
 
-## Architecture & Multi-Agent Orchestration
+## Architecture
 
-openInvest does not run a mock debate in a single LLM session. The system enforces an **Information Isolation Contract** at the `core/committee/` layer, orchestrating 4 independent LLM processes in a directed acyclic graph (DAG):
+Instead of simulating a debate in a single prompt, `core/committee/` enforces an **Information Isolation Contract** across four independent LLM stages:
 
 ```
                 [ Macro Data Injection ]
                            │
-                 ▼ 1. Macro Alignment Context
+                 ▼ 1. Macro Context
              ┌──────────────────────────┐
-             │    Macro Strategist      │ (VIX / Interest rate spread / Currency momentum)
+             │    Macro Strategist      │ (VIX, yield spread, FX)
              └─────────────┬────────────┘
                            │
-                 ▼ 2. Async Multi-Dimensional Scrutiny (Async DAG)
+                 ▼ 2. Parallel Isolated Analysis
              ┌─────────────┴────────────┐
              ▼                          ▼
    ┌──────────────────┐        ┌──────────────────┐
    │  Quant Analyst   │        │   Risk Officer   │
    │ (RSI / Momentum) │        │ (Concentration)  │
-   │                  │        │                  │
    │ 🛑 No Holdings   │        │ 🛑 No Indicators │
    └─────────┬────────┘        └─────────┬────────┘
-             │                           │
              └─────────────┬─────────────┘
-                           │
-             ▼ 3. Round 2 Rebuttal & Cross-Challenge
-             │ Mutual feedback loop for signal correction
-             ▼
+                           ▼
+                 3. Round 2 Cross-Challenge
+                           ▼
    ┌──────────────────────────────────────────────┐
    │         Chief Investment Officer (CIO)       │
    └───────────────────────┬──────────────────────┘
-                           │
-             ▼ 4. Deterministic State Persistence
-          [ BUY / ACCUMULATE / HOLD / TRIM / SELL ]
+                           ▼
+         [ BUY / ACCUMULATE / HOLD / TRIM / SELL ]
 ```
 
-1.  **Macro Strategist**: Assesses the global macro landscape (VIX, yield curve spread, core currency matrix) to establish the portfolio's risk threshold.
-2.  **Quant Analyst**: A pure mathematical momentum and technical indicator filter. **Strictly blocked from knowing portfolio holdings** to eliminate human attachment and loss-aversion biases.
-3.  **Risk Officer**: Focuses entirely on tail risks (drawdown buffers, concentration limits, solvency multipliers). **Strictly blocked from technical indicators** to make objective asset exposure rulings.
-4.  **Round 2 Rebuttal**: Quant and Risk analysts are fed each other's Round 1 reports in Round 2, challenging boundaries until signals converge or safety valves trigger.
-5.  **CIO (Chief Investment Officer)**: Synthesizes the audited reports and outputs a structured `Verdict` (BUY / ACCUMULATE / HOLD / TRIM / SELL) with a confidence level. **No auto-order execution occurs**; final action remains strictly up to the human auditor.
-
-Key trade-offs behind this design are recorded as ADRs in [docs/wiki/adr/](docs/wiki/adr/) (24 to date), including rulings that overturned our own earlier designs — [ADR-007](docs/wiki/adr/007-few-shot-retirement.md) retired the few-shot CIO route, and [ADR-009](docs/wiki/adr/009-no-ta-style-analyst-agents.md) rejected TA-style analyst agents after a pre-registered experiment.
+- **Strict Role Isolation**: Quant Analysts cannot see portfolio holdings (preventing loss-aversion bias); Risk Officers cannot see technical indicators. Both review each other's Round 1 output in Round 2 before the CIO issues a structured verdict.
+- **Opt-In Trade Execution**: Disabled by default. Supports automated paper ledger execution ([Paper Autopilot](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/23-paper-autopilot.md)) and live/paper Interactive Brokers limit orders with hard risk guards ([IBKR Autopilot](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/24-ibkr-autopilot.md)).
+- **Markdown-as-a-Database**: State lives in YAML frontmatter + Markdown files with atomic writes (`fcntl.flock`), giving you a Git-tracked audit trail.
+- **Dreaming Memory Consolidation**: Nightly consolidation compares past decisions against market outcomes to distill long-term insights and prevent context drift.
+- **Architecture Decision Records**: Key design trade-offs (including retired experiments like [ADR-007](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/adr/007-few-shot-retirement.md) and [ADR-009](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/adr/009-no-ta-style-analyst-agents.md)) are documented in [docs/wiki/adr/](https://github.com/longsizhuo/openInvest-docs/tree/main/wiki/adr/).
 
 ---
 
-## Core Design
+## Live Performance & Empirical Audit
 
-*   **Coordinator-Worker Pattern**: Workers operate in isolated namespaces. Boundary constraints are hardcoded at the framework layer in Python to prevent attention contamination in large multi-role prompts.
-*   **Markdown-as-a-Database**: The system uses Frontmatter (YAML) + Markdown (Body) as the single source of truth. Leveraging `fcntl.flock` process file locks and temporary atomic file replacement, it provides a tamper-proof investment audit trail natively tracked by Git.
-*   **Three-Phase Dreaming Consolidation**: Distills daily decisions against actual market outcomes nightly (Light Sleep $\rightarrow$ REM $\rightarrow$ Deep Sleep) to consolidate long-term insights, preventing Large Language Model (LLM) context drift over long execution spans.
+<div align="center">
+  <img src="https://raw.githubusercontent.com/longsizhuo/openInvest/pnl-data/docs/pnl_chart.svg" alt="PnL chart" width="100%"/>
+  <sub>Author's live account: 30-day time-weighted return vs. 8 benchmarks across 4 categories (updated on the <a href="https://github.com/longsizhuo/openInvest/tree/pnl-data">pnl-data branch</a>). No holdings or quantities are exposed; self-hosted instances plot their own ledger.</sub>
+</div>
+
+<br/>
+
+**Honest Positioning**: openInvest is an **auditing and discipline tool**, not an alpha generator.
+- **Verdict Audit** ([docs/verdict_accuracy.md](docs/verdict_accuracy.md)): Directional verdicts (excluding `HOLD`) have a **42.2%** hit rate (n=56); **56%** of all decisions are `HOLD`. The system's value is enforcing discipline and low turnover, not directional forecasting.
+- **Signal Falsification** ([experiments/signal-eval/README.md](experiments/signal-eval/README.md)): Pre-registered tests across cross-sectional features, multivariate GBM, and per-asset timing families (evaluated with Newey-West HAC, Holm correction, and Deflated Sharpe Ratio) found **no tradable alpha** after transaction costs. See [ADR-022](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/adr/022-backtest-memory-contamination-and-holdout-discipline.md) and [ADR-023](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/adr/023-honest-positioning-not-alpha.md).
 
 ---
 
-## Configuration
+## Disclaimers
 
-The system defaults to DeepSeek endpoints and supports any standard OpenAI-compatible API. LLM provider setup and all tunable runtime overrides ([ADR-017](docs/wiki/adr/017-config-via-api.md)) are documented in [docs/wiki/22-configuration.md](docs/wiki/22-configuration.md).
-
----
-
-## Disclaimers & Backtest Limitations
-
-1.  **No Financial Advice**: This system is a decision-support tool powered by LLMs. Output memos represent simulated reasoning based on deterministic data and do not constitute asset allocation advice.
-2.  **Backtest Time-Lock & Lookahead Guard**: The backtest engine (`scripts/backtest_runner.py`) has a hardcoded safety valve: **it rejects backtests for `decision_date > 2024-06-30` by default** (override with `--allow-lookahead`). Since mainstream foundation models have training cutoff dates around mid-2024, backtesting on later intervals introduces severe **Lookahead Bias** (model pre-training leakage). Parameter tuning, Optuna sweeps, and prompt optimization must run strictly on historical windows prior to June 30, 2024.
+- **Not Financial Advice**: Output memos are simulated reasoning over deterministic market data and do not constitute investment advice.
+- **Backtest Lookahead Guard**: `scripts/backtest_runner.py` rejects `decision_date > 2024-06-30` by default (override with `--allow-lookahead`) to prevent LLM pre-training data leakage during backtests and parameter sweeps.
 
 ---
 
 ## Acknowledgments
 
-*   **Jawz**: Thank you for supporting openInvest's continued development.
-*   **Tencent Cloud**: Thank you for supporting openInvest's continued development.
-*   [Equibles](https://equibles.com) — Optional data provider for A-share and Hong Kong financial statements, and a daily-price fallback when Yahoo Finance is unreachable. Yahoo Finance stays the default; set your own free `EQUIBLES_API_KEY` to turn it on ([setup](docs/wiki/22-configuration.md)).
-*   [Xiaomi MiMo](https://mimo.mi.com/) — Special thanks to MiMo Quantitative Lab for sponsoring production-grade high-performance LLM inference (powering `mimo-v2.5-pro` long-horizon sweeps).
-*   [OpenClaw Dreaming Guide](https://dev.to/czmilo/openclaw-dreaming-guide-2026-background-memory-consolidation-for-ai-agents-585e) — Theoretical foundation for the three-phase sleep-cycle memory distillation framework.
-
----
+- **Jawz** & **Tencent Cloud** — Supporting openInvest's continued development.
+- [Equibles](https://equibles.com) — Optional data provider for A-share/HK financial statements and daily price fallback (`EQUIBLES_API_KEY`).
+- [Xiaomi MiMo](https://mimo.mi.com/) — Sponsoring high-performance LLM inference (`mimo-v2.5-pro`) for long-horizon backtest sweeps.
+- [OpenClaw Dreaming Guide](https://dev.to/czmilo/openclaw-dreaming-guide-2026-background-memory-consolidation-for-ai-agents-585e) — Theoretical basis for the three-phase memory consolidation framework.
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+MIT License — see [LICENSE](LICENSE).

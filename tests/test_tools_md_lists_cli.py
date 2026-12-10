@@ -16,6 +16,6 @@ TOOLS_MD = Path(__file__).resolve().parents[1] / "plugin/skills/invest/reference
 
 def test_tools_md_table_lists_every_cli_subcommand():
     sub = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
-    documented = set(re.findall(r"^\| `([a-z_]+)", TOOLS_MD.read_text(encoding="utf-8"), re.M))
+    documented = set(re.findall(r"^\| `([a-z_-]+)", TOOLS_MD.read_text(encoding="utf-8"), re.M))
     missing = sorted(set(sub.choices) - documented)
     assert not missing, f"tools.md 的子命令表漏了：{missing}"

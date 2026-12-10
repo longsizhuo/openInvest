@@ -100,6 +100,7 @@ def build_status_view() -> Dict[str, Any]:
     现金/持仓的币种出现与否判断。没持有的东西不拉数、不输出（也不把它的行情回填进行情库）。
     """
     from openinvest.core.portfolio_manager import PortfolioManager
+    from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
     from openinvest.utils.fx import get_fx_rate, total_portfolio_value_cny, unvalued
     from openinvest.utils.quotes import get_quote
     pm = PortfolioManager()
@@ -112,6 +113,8 @@ def build_status_view() -> Dict[str, Any]:
     paper = ledger_evidence.get("ledger_domain") in {"paper_simulation", "broker_paper"}
     cash_cny = pm.cash_amount("CNY")
     held = [h for h in pm.holdings if h.get("symbol") and not h.get("is_tracking_only")]
+    unvalued_bank = tuple(str(h["symbol"]) for h in held if str(h["symbol"]).upper() == _BANK_GOLD_SYMBOL
+                          and float(h.get("units") or 0) != 0)
 
     # 外币段：现金或持仓用到的非 CNY 币种 → 汇率（拉不到就不出这个键，不编）
     ccys = ({str(c).upper() for c in pm.cash} | {str(h.get("cost_currency") or "").upper() for h in held}) - {"", "CNY"}
@@ -126,6 +129,8 @@ def build_status_view() -> Dict[str, Any]:
     gold_extra: Optional[Dict[str, Any]] = None   # 克价口径持仓的 quote.extra（金价 USD/oz、USDCNY）
     for h in held:
         sym = str(h["symbol"])
+        if sym.upper() == _BANK_GOLD_SYMBOL:
+            continue  # The public bank posting only supports the alert view below.
         gram = _is_gold_gram(h)
         quote = get_quote({**h, "proxy_kind": "gold_cny_per_gram"} if gram else h)
         if quote is not None and math.isfinite(quote.price) and quote.price > 0:
@@ -133,34 +138,50 @@ def build_status_view() -> Dict[str, Any]:
             quote_meta[sym] = {
                 "last_updated": quote.last_updated,
                 "is_stale": quote.is_stale,
+                "currency":quote.currency,"is_reference":getattr(quote,'is_reference',True),
+                "source_observation":getattr(quote,'source_observation',{}) or {},
                 "source": (quote.extra or {}).get("source", "yfinance"),
                 "extra": quote.extra or {},
             }
             if gram and gold_extra is None:
                 gold_extra = quote.extra or {}
-    total_cny, _value_status = total_portfolio_value_cny(pm, current_prices, base="CNY")
+    valuation_options = {"exclude": unvalued_bank} if unvalued_bank else {}
+    total_cny, _value_status = total_portfolio_value_cny(pm, current_prices, base="CNY", **valuation_options)
 
     # 账户业绩（TWR / XIRR / 回撤 / vs 基准）：账本重放 + 行情库估值，与 openinvest performance 同一函数。
     # 失败不阻断 status（持仓/现金是硬需求，业绩是附加块）。
     try:
         from openinvest.services.account_performance import build_account_performance
-        performance = (build_account_performance(pm) if source_available else {
-            "status": "unavailable", "reason": "account_source_history_unavailable",
-            "financial_performance_eligible": False,
-        })
+        if unvalued_bank or not source_available:
+            performance = {
+                "status": "unavailable", "financial_performance_eligible": False,
+                "reason": "native_bank_position_mark_unavailable" if unvalued_bank else "account_source_history_unavailable",
+            }
+        else:
+            performance = build_account_performance(pm)
     except Exception as e:  # noqa: BLE001
         performance = {"status": "error", "error": f"{type(e).__name__}: {e}"}
 
     # 每标的报警线（C8）：strategy.target_assets[].alerts → 阈值与离触发线的距离（求值与哨兵共用 services/price_alerts）
-    from openinvest.services.price_alerts import evaluate_symbol, fetch_quote
+    from openinvest.services.price_alerts import evaluate_bank_alerts, evaluate_symbol, fetch_quote
     alert_cfg = {a["symbol"]: a["alerts"] for a in (pm.strategy.get("target_assets") or [])
                  if a.get("symbol") and a.get("alerts")}
 
-    def _alerts_for(sym: str, h: Optional[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Optional[float]]:
-        """(该标的各线求值, 求值用的现价)。没设线 → ([], None)。"""
+    def _alerts_for(sym: str, h: Optional[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Optional[float], Optional[dict]]:
+        """Return evaluated rules, the alert price and an optional public bank posting."""
         if sym not in alert_cfg:
-            return [], None
+            return [], None, None
         try:
+            if sym.upper() == _BANK_GOLD_SYMBOL:
+                quote, raw, _, results = evaluate_bank_alerts(
+                    pm.store, alert_cfg[sym], h, cost_qualification=holding_source_grade(ledger_evidence, sym),
+                    ledger_domain=ledger_evidence.get("ledger_domain"))
+                if quote is None:
+                    return results, None, None
+                posting = {"midpoint": quote.price, "bank_bid": raw["bid"], "bank_ask": raw["ask"],
+                           "currency": quote.currency, "unit": quote.unit, "observed_at": quote.observed_at,
+                           "is_reference": True, "scope": "public_posting_for_alerts"}
+                return results, quote.price, posting
             price = current_prices.get(sym)
             meta = quote_meta.get(sym, {})
             extra, updated = meta.get("extra"), meta.get("last_updated")
@@ -169,10 +190,15 @@ def build_status_view() -> Dict[str, Any]:
                 q = fetch_quote(sym, h)
                 if q is not None and math.isfinite(q.price) and q.price > 0:
                     price, extra, updated = q.price, q.extra, q.last_updated
-            return evaluate_symbol(sym, alert_cfg[sym], h, price=price, extra=extra, last_updated=updated), price
+                    meta={'currency':q.currency,'is_stale':q.is_stale,'is_reference':getattr(q,'is_reference',True),
+                          'source_observation':getattr(q,'source_observation',{}) or {}}
+            return evaluate_symbol(sym, alert_cfg[sym], h, price=price, extra=extra, last_updated=updated,
+                cost_qualification=(ledger_evidence.get('holdings') or {}).get(sym,{}),quote_currency=meta.get('currency'),
+                native_quote_qualified=(not meta.get('is_stale',True) and not meta.get('is_reference',True)
+                    and (meta.get('source_observation') or {}).get('quote_fresh') is True)), price, None
         except Exception as e:  # noqa: BLE001  报警线只是附加信息，不拖垮 status
             log.warning("status alerts(%s) 求值失败: %s", sym, e)
-            return [], None
+            return [], None, None
 
     holding_views: List[Dict[str, Any]] = []
     for h in pm.holdings:
@@ -207,8 +233,14 @@ def build_status_view() -> Dict[str, Any]:
                 "pnl": None,
                 "pnl_pct": None,
             })
-        view["alerts"], alert_price = _alerts_for(sym, h)
-        if view.get("current_price") is None and alert_price is not None:  # 追踪仓：线是按哪个价算的要看得见
+        view["alerts"], alert_price, bank_posting = _alerts_for(sym, h)
+        native_bank = sym.upper() == _BANK_GOLD_SYMBOL
+        if bank_posting:
+            view["bank_alert_posting"] = bank_posting
+            if h.get("is_tracking_only"):
+                view.update(current_price=round(alert_price, 6), is_reference=True,
+                            price_basis="native_bank_bid_ask_midpoint")
+        elif not native_bank and view.get("current_price") is None and alert_price is not None:
             view["current_price"] = round(alert_price, 6)
         grade=holding_source_grade(ledger_evidence,sym)
         view['source_evidence']=grade
@@ -229,17 +261,21 @@ def build_status_view() -> Dict[str, Any]:
             view["market_value_basis"] = "paper_simulated" if paper else "reported_quantity_at_market_price"
         if not cost_qualified:
             view.update(avg_cost=None,actual_cost_basis=None)
+        if native_bank:
+            view.update(pnl_basis="unknown", market_value_basis="unknown")
         holding_views.append(view)
     # 设了报警线但没有持仓行的跟踪标的：也要让用户在 status 里看到线与距离（追踪仓行，无仓位）。
     # 键与普通行对齐（拉不到价 = null），外部脚本按 h["current_price"] 取值不会 KeyError
     held_syms = {str(h.get("symbol")) for h in pm.holdings}
     for sym in (x for x in alert_cfg if x not in held_syms):
-        alerts, alert_price = _alerts_for(sym, None)
+        alerts, alert_price, bank_posting = _alerts_for(sym, None)
         holding_views.append({
             "symbol": sym, "units": 0, "is_tracking_only": True,
             "current_price": round(alert_price, 6) if alert_price is not None else None,
             "market_value": None, "market_value_cny": None, "pnl": None, "pnl_pct": None,
             "alerts": alerts,
+            **({"bank_alert_posting": bank_posting, "is_reference": True,
+                "price_basis": "native_bank_bid_ask_midpoint"} if bank_posting else {}),
         })
 
     # 克价口径持仓（黄金）汇总块——兼容老 agent 读 status["gold"]；多个克价持仓合并，逐仓明细看 all_holdings
@@ -275,7 +311,7 @@ def build_status_view() -> Dict[str, Any]:
                                                 for h in gold_hs) / raw_grams) if raw_grams else None,
             }
 
-    total_qualified = cash_qualified and all(
+    total_qualified = not unvalued_bank and cash_qualified and all(
         balance_field_qualified(holding_source_grade(ledger_evidence, str(h["symbol"])), "current_quantity")
         and (_value_status.get(str(h["symbol"])) != "cost_fallback"
              or balance_field_qualified(holding_source_grade(ledger_evidence, str(h["symbol"])), "cost_basis"))
@@ -289,6 +325,7 @@ def build_status_view() -> Dict[str, Any]:
         notices["source_warning"] = "[QUALITY_ALERT] 数量、成本、账户域或费用仍有待核字段；未知字段不报告实际盈亏。"
     if paper:
         notices["account_label"] = "纸面/模拟账户；以下金额、成本和盈亏为模拟数据，不表示用户真实资金或实盘采纳。"
+    total_excludes = sorted({*unvalued(_value_status), *unvalued_bank})
 
     return {
         **notices,
@@ -310,7 +347,8 @@ def build_status_view() -> Dict[str, Any]:
         # v2 新增：完整 holdings 数组（其他 yfinance symbol 也能被 agent 看到）
         "all_holdings": holding_views,
         "total_assets_cny": total_cny if total_qualified else None,
-        **({"tracking_projection": {"total_assets_cny": total_cny, "cash": pm.cash}} if not total_qualified else {}),
+        **({"tracking_projection": {"total_assets_cny": None if unvalued_bank else total_cny,
+                                     "cash": pm.cash}} if not total_qualified else {}),
         # 真实账户业绩：twr_30d / twr_ytd / twr_all / xirr / max_drawdown / volatility_annual /
         # benchmark / data_quality（基准币种）；历史不足 → {"status": "insufficient_history"}
         "performance": performance,
@@ -319,7 +357,7 @@ def build_status_view() -> Dict[str, Any]:
         # 在途场外基金申购（ADR-027 D6）：现金已扣、份额待确认，total_assets_cny 已按面值含它；没有在途单就不出这两个键
         **(_pending_fund_fields(pm) if source_available else {}),
         # 拉不到汇率 / 价格、没算进 total 的条目——有就列出来，别让总资产悄悄偏小
-        **({"total_assets_excludes": unvalued(_value_status)} if unvalued(_value_status) else {}),
+        **({"total_assets_excludes": total_excludes} if total_excludes else {}),
         "fx": {f"{c.lower()}cny": round(r, 4) for c, r in fx_rates.items() if r},
         "live_prices": {
             "gold_usd_per_oz": (gold_extra or {}).get("gold_usd_per_oz"),

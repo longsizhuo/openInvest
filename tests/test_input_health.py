@@ -157,6 +157,7 @@ def test_build_input_health_facts_lists_empty_inputs_and_price_bar():
         reentry_reference="ref", prob_hint=None,
         portfolio_summary="⚠️ portfolio_summary 完整版构建失败，请勿据此做集中度判断",
     )
+    assert facts["has_df"] is True
     assert facts["price_last_bar"] == "2026-10-16" and facts["price_fetch_failed"] is True
     assert facts["empty_inputs"] == ["event_brief", "valuation_brief", "prior_insights",
                                      "prob_hint", "portfolio_summary"]
@@ -165,6 +166,16 @@ def test_build_input_health_facts_lists_empty_inputs_and_price_bar():
         reentry_reference="r", prob_hint={"n": 1}, portfolio_summary="总资产 ¥1",
     )
     assert ok["empty_inputs"] == []
+
+
+def test_build_input_health_facts_requires_available_market_data():
+    for frame in (None, pd.DataFrame()):
+        facts = build_input_health_facts(
+            frame, event_brief="", sentiment_brief="", valuation_brief="", prior_insights="",
+            reentry_reference="", prob_hint=None, portfolio_summary="",
+        )
+        assert facts["has_df"] is False
+        assert facts["price_last_bar"] is None
 
 
 # ---------- review_calc：Wilson / 降级判定 / UNCLEAR / 提升 ----------
@@ -307,16 +318,21 @@ def test_persist_failure_before_write_keeps_previous_transcript(mem_root, monkey
     assert not (date_dir / persist.RUNS_SUBDIR).exists()
 
 
-def test_archive_tolerates_concurrent_rename(tmp_path, monkeypatch):
-    """两个进程同时跑同一标的：后到的 replace 撞 FileNotFoundError → 当没有旧件（返回 None），
-    不抛、不让四个角色的 LLM 调用白跑。"""
-    md = tmp_path / "X.md"
+def test_seal_failure_keeps_previous_daily_transcript(tmp_path, monkeypatch):
+    from openinvest.core import decision_evidence
+
+    md = tmp_path / ".committee" / "2026-10-17" / "X.md"
+    md.parent.mkdir(parents=True)
     md.write_text("old", encoding="utf-8")
 
-    def gone(self, target):
-        raise FileNotFoundError(self)
-    monkeypatch.setattr(Path, "replace", gone)
-    assert persist._archive_previous_run(md) is None
+    def fail_seal(*args):
+        raise OSError("seal write failed")
+
+    monkeypatch.setattr(decision_evidence, "_write_once", fail_seal)
+    with pytest.raises(OSError, match="seal write failed"):
+        persist.save_decision_transcript(tmp_path, "f" * 32, md, "new", archive=True)
+    assert md.read_text(encoding="utf-8") == "old"
+    assert not (md.parent / "runs").exists()
 
 
 def test_archive_same_second_gets_numeric_suffix(tmp_path):
@@ -379,7 +395,7 @@ def test_coordinator_save_writes_health_block_and_archives(mem_root, monkeypatch
     assert h["worker_unavailable"] == ["risk"]
     # CIO 自己就说 HOLD，Sanity 3 只压了置信度/金额：有改写标记，但不算"被强制成 HOLD"
     assert "sanity3_worker_unavailable" in h["rewritten"] and h["forced_hold"] is False
-    assert parsed["verdict"] == "HOLD"
+    assert parsed["verdict"] == "UNCLEAR" and h["decision_status"] == "DATA_UNTRUSTED"
     # 同日重跑 → 归档
     time.sleep(0.01)
     save_committee_transcript("TESTSYM", _COORD_RAW, context_id=context_id("TESTSYM"))

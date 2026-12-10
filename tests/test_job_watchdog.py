@@ -288,29 +288,60 @@ def test_interrupted_run_with_finished_at_is_not_hung(db):
     assert not any(":hung:" in f["key"] for f in found)
 
 
-def test_email_failure_after_dm_delivered_does_not_repeat_dm(db, tmp_path, monkeypatch):
-    """DM 已送达、邮件抛错 → 不回滚 claim，下个小时不再重发 DM。"""
+@pytest.mark.parametrize(("failed_after_data", "email_state"), [(False, "failed"), (True, "unknown")])
+def test_email_failure_after_dm_delivered_does_not_repeat_dm(db, tmp_path, monkeypatch, failed_after_data, email_state):
+    from contextlib import contextmanager
+    import smtplib
+    from unittest.mock import Mock
+
+    from openinvest.core.config import set_config_override
+    from openinvest.services.notification_outbox import NotificationOutbox
+
     monkeypatch.setattr(runner, "_load_job_configs", lambda: [
         {"name": "event_watch", "schedule": EW_CRON, "timezone": "Asia/Shanghai", "enabled": True},
     ])
-    monkeypatch.setattr(runner, "_resolve_schedule", lambda name, s: s)
-    store = MemoryStore(root=tmp_path / "memory")
-    monkeypatch.setattr(job_watchdog, "MemoryStore", lambda: store)
-    dms = []
-    monkeypatch.setattr("openinvest.paths.INVEST_ROOT",tmp_path)
-    def delivery(channel,payload):
-        if channel=="discord":dms.append(payload["discord"]);return True
-        raise RuntimeError("synthetic smtp outage")
-    monkeypatch.setattr("openinvest.services.notification_outbox.send_channel",delivery)
+    monkeypatch.setattr("openinvest.core.memory_store.MEMORY_ROOT", tmp_path / "memory")
+    monkeypatch.setattr("openinvest.paths.INVEST_ROOT", tmp_path)
+    monkeypatch.setenv("EMAIL_SENDER", "sender@example.invalid")
+    monkeypatch.setenv("EMAIL_PASSWORD", "synthetic")
+    set_config_override({"event": {"email_enabled": True, "email_mode": "all"}})
 
-    def _boom(**kw):
-        raise RuntimeError("smtp down")
+    dms, connections = [], []
+    def accept_dm(message, *, notification_id):
+        dms.append(notification_id)
+        return {"accepted": True, "status": "accepted", "target": "synthetic"}
 
+    smtp_protocol = smtplib.SMTP
 
+    @contextmanager
+    def smtp(*args, **kwargs):
+        connections.append(args)
+        if not failed_after_data:
+            raise smtplib.SMTPConnectError(421, b"synthetic unavailable")
+        server = Mock(spec=smtp_protocol)
+        server.sendmail.side_effect = smtplib.SMTPServerDisconnected("synthetic DATA receipt lost")
+        yield server
+
+    monkeypatch.setattr("openinvest.services.discord_notify.send_discord_alert_receipt", accept_dm)
+    monkeypatch.setattr(smtplib, "SMTP", smtp)
     _seed_event_watch_until(db, _t("2026-07-30T17:30:00"))
     job_watchdog.run(now=_t("2026-07-30T19:07:00"))
     job_watchdog.run(now=_t("2026-07-30T20:07:00"))
-    assert len(dms) == 1
+    [ident] = dms
+    box = NotificationOutbox(MemoryStore())
+    receipt = box.receipt(ident)["channels"]
+    assert receipt["discord"]["status"] == "accepted"
+    assert receipt["email"]["status"] == email_state
+    assert len(connections) == 1
+
+    with box.connection() as conn:
+        (retry_at,) = conn.execute(
+            "SELECT retry_at FROM deliveries WHERE notification_id=? AND channel='email'", (ident,)
+        ).fetchone()
+    box.flush(only_id=ident, now=datetime.fromtimestamp(retry_at + 1).astimezone())
+    assert dms == [ident]
+    assert len(connections) == (1 if failed_after_data else 2)
+    assert box.receipt(ident)["channels"]["email"]["status"] == email_state
 
 
 def test_schedule_change_does_not_count_old_cron_misses_as_stale(db):

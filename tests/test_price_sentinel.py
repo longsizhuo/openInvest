@@ -8,14 +8,12 @@
 5. 数据停滞（闭市）跳过；disabled 短路
 """
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from openinvest.jobs import price_sentinel as ps
-from openinvest.services.event_notifier import send_event_alert as _REAL_SEND
 
 
 # ---------- 纯函数 ----------
@@ -50,38 +48,6 @@ class TestDetectMove:
         assert ps._detect_move([100.0, 101.0], atr_pct=1.0, mult=0.8) is None
 
 
-class TestCooldown:
-    NOW = datetime(2026, 7, 3, 2, 0, tzinfo=timezone.utc)
-
-    def test_blocks_same_direction_within_window(self):
-        state = {"GC=F:up": (self.NOW - timedelta(minutes=30)).isoformat()}
-        assert ps._cooldown_ok(state, "GC=F", "up", self.NOW, 120) is False
-
-    def test_allows_after_window(self):
-        state = {"GC=F:up": (self.NOW - timedelta(minutes=130)).isoformat()}
-        assert ps._cooldown_ok(state, "GC=F", "up", self.NOW, 120) is True
-
-    def test_opposite_direction_not_blocked(self):
-        """急涨后急跌是两回事，各自可报。"""
-        state = {"GC=F:up": (self.NOW - timedelta(minutes=5)).isoformat()}
-        assert ps._cooldown_ok(state, "GC=F", "down", self.NOW, 120) is True
-
-    def test_garbage_state_treated_as_ok(self):
-        assert ps._cooldown_ok({"GC=F:up": "not-a-date"}, "GC=F", "up", self.NOW, 120) is True
-
-
-class TestLatestVerdict:
-    def test_reads_newest_transcript(self, tmp_path):
-        d = tmp_path / "2026-07-02"
-        d.mkdir(parents=True)
-        (d / "GC_F.md").write_text("# Committee\n\n**Verdict**: HOLD (confidence 0.65)\n")
-        out = ps._latest_verdict("GC=F", committee_root=tmp_path)
-        assert "HOLD" in out and "2026-07-02" in out
-
-    def test_missing_transcript_graceful(self, tmp_path):
-        assert "无委员会" in ps._latest_verdict("GC=F", committee_root=tmp_path)
-
-
 # ---------- Producer -> durable outbox -> delivery -> analysis ----------
 
 @pytest.fixture
@@ -96,15 +62,33 @@ def pipeline(tmp_path,monkeypatch):
     monkeypatch.setenv("INVEST_EVENT_ALERT","1")
     set_config_override({"event":{"risk_alerts_enabled":True}})
     env=SimpleNamespace(store=MemoryStore(),now=datetime.now(timezone.utc),calls=[],symbols=["GC=F"],targets=["GC=F"],lines=[])
-    env.frames={"closes":[100.0,100.5,101.77],"price":101.77,"atr_pct":1.16,"last_bar_utc":env.now-timedelta(minutes=5)}
+    env.frames={"status":"observed","source_observation":{"quote_fresh":True},"closes":[100.0,100.5,101.77],"price":101.77,"atr_pct":1.16,"last_bar_utc":env.now-timedelta(minutes=5)}
     env.quote=None
     class Clock:
         @staticmethod
         def now(tz=None):return env.now
+    class SourceClock(datetime):
+        @classmethod
+        def now(cls,tz=None):return env.now
+    monkeypatch.setattr("openinvest.services.source_reporting.datetime", SourceClock)
+    monkeypatch.setattr("openinvest.db.event_store.datetime", SourceClock)
     monkeypatch.setattr(ps,"datetime",Clock)
-    monkeypatch.setattr(ps,"_fetch_frames",lambda symbol:env.frames)
-    monkeypatch.setattr(ps,"_alert_targets",lambda:env.lines)
-    monkeypatch.setattr("openinvest.services.price_alerts.fetch_quote",lambda *a,**kw:env.quote)
+    def observation(frames):
+        return {"intraday": frames} if frames is not None else None
+    env.observation = observation
+    monkeypatch.setattr(ps, "_fetch_frames", lambda symbol: observation(env.frames))
+    monkeypatch.setattr(ps,"_alert_targets",lambda **kwargs:env.lines)
+    def native_quote_source(*args,**kwargs):
+        quote = env.quote
+        if quote is not None and quote.price_basis == 'synthetic_native_bank_quote':
+            # This fixture represents a separately supplied native bank quote,
+            # not the deployed futures/FX estimator.
+            quote.observed_at = env.now.isoformat()
+            quote.source_observation = {'provider':'synthetic_native_bank_feed','quote_fresh':not quote.is_stale,
+                'received_at':env.now.isoformat(),'quote_asof':quote.observed_at,'bar_asof':quote.observed_at,
+                'completed_session_dates':[]}
+        return quote
+    monkeypatch.setattr("openinvest.services.price_alerts.fetch_quote",native_quote_source)
     monkeypatch.setattr("openinvest.jobs.event_watch._load_user_context",lambda:{"holdings":env.symbols,"watching":env.targets})
     def sender(channel,payload):
         env.calls.append((channel,payload));return True
@@ -126,7 +110,7 @@ def test_scan_is_durable_and_nonblocking_then_delivery_precedes_analysis(pipelin
     assert delivered["accepted_notifications"]==1 and delivered["accepted_channels"]==2
     assert [c[0] for c in pipeline.calls]==["discord","email","analysis"]
     scan2=ps.run(dry_run=False)
-    assert scan2["detected"]==0
+    assert scan2["detected"]==1 and scan2["notifications_queued"]==0  # Facts remain observed during delivery cooldown.
     pipeline.deliver()
     assert len(pipeline.calls)==3
 
@@ -141,8 +125,8 @@ def test_holdings_only_asset_is_not_sent_to_committee(pipeline):
 def test_analysis_failure_cannot_erase_accepted_alert(pipeline):
     pipeline.trigger.side_effect=RuntimeError("synthetic analysis outage")
     ps.run(dry_run=False)
-    result=pipeline.deliver()
-    assert result["accepted_notifications"]==1
+    with pytest.raises(RuntimeError, match="synthetic analysis outage"):
+        pipeline.deliver()
     assert all(c[0] in ("discord","email") for c in pipeline.calls)
     with pipeline.box().connection() as db:
         assert db.execute("SELECT status FROM followups").fetchone()[0]=="unknown"
@@ -154,7 +138,7 @@ def test_reference_market_is_observed_before_etf_open_without_using_its_quote(pi
     from openinvest.db.event_store import EventStore
     pipeline.symbols=["NDQ.AX","QQQ"];pipeline.targets=list(pipeline.symbols)
     frames={**pipeline.frames,"closes":[100,99,98],"price":98}
-    monkeypatch.setattr(ps,"_fetch_frames",lambda sym:frames if sym=="^NDX" else None)
+    monkeypatch.setattr(ps,"_fetch_frames",lambda sym:pipeline.observation(frames) if sym=="^NDX" else None)
     quote_observer=MagicMock()
     monkeypatch.setattr("openinvest.services.review_plans.observe_quote",quote_observer)
     result=ps.run(dry_run=False)
@@ -207,14 +191,14 @@ def test_review_and_risk_plans_queue_one_notice_before_analysis(pipeline,monkeyp
     assert pipeline.trigger.call_count==1
 
 
-def test_plan_processing_failure_cannot_prevent_independent_market_warning(pipeline,monkeypatch):
-    monkeypatch.setattr("openinvest.services.review_plans.observe_quote",lambda *a,**kw:(_ for _ in ()).throw(RuntimeError("synthetic plan failure")))
-    result=ps.run(dry_run=False)
-    assert result["notifications_queued"]==1 and result["status"]=="coverage_limited"
-    assert result["coverage"]["GC=F"]["plan_error"]=="RuntimeError"
-    assert pipeline.calls==[]
-    pipeline.deliver()
-    assert pipeline.calls[0][0]=="discord"
+def test_plan_processing_error_is_visible_to_the_scheduler(pipeline):
+    # A real unreadable plan state is a local failure, not an ordinary missing quote.
+    from openinvest.services.review_plans import _key
+    path = pipeline.store.root / ".state" / (_key("GC=F", "review") + ".json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.mkdir()
+    with pytest.raises((IsADirectoryError, PermissionError)):
+        ps.run(dry_run=False)
 
 
 def test_partial_budget_tracks_submitted_symbols_and_retries_only_remaining(pipeline,monkeypatch):
@@ -222,7 +206,7 @@ def test_partial_budget_tracks_submitted_symbols_and_retries_only_remaining(pipe
     from openinvest.services.event_trigger import reserve_analysis
     set_config_override({"event":{"risk_alerts_enabled":True,"committee_daily_cap":2}})
     pipeline.symbols=["NDQ.AX","QQQ"];pipeline.targets=list(pipeline.symbols)
-    monkeypatch.setattr(ps,"_fetch_frames",lambda sym:pipeline.frames if sym=="^NDX" else None)
+    monkeypatch.setattr(ps,"_fetch_frames",lambda sym:pipeline.observation(pipeline.frames) if sym=="^NDX" else None)
     reserve_analysis(pipeline.store,[("OLD-NEWS",3)],now=pipeline.now-timedelta(hours=23,minutes=55))
     ps.run(dry_run=False);pipeline.deliver()
     assert pipeline.trigger.call_count==1
@@ -239,7 +223,7 @@ def test_same_batch_over_budget_survives_notification_expiry_and_runs_next_day(p
     from openinvest.core.config import set_config_override
     set_config_override({"event":{"risk_alerts_enabled":True,"committee_daily_cap":1}})
     pipeline.symbols=["NDQ.AX","QQQ"];pipeline.targets=list(pipeline.symbols)
-    monkeypatch.setattr(ps,"_fetch_frames",lambda sym:pipeline.frames if sym=="^NDX" else None)
+    monkeypatch.setattr(ps,"_fetch_frames",lambda sym:pipeline.observation(pipeline.frames) if sym=="^NDX" else None)
     ps.run(dry_run=False);pipeline.deliver()
     assert pipeline.trigger.call_count==1
     first=pipeline.trigger.call_args.kwargs["symbols"]
@@ -253,7 +237,17 @@ def test_same_batch_over_budget_survives_notification_expiry_and_runs_next_day(p
     assert pipeline.trigger.call_count==2
 
 
+def before_notice_cooldown_bucket_change(pipeline):
+    from openinvest.core.config import load_config
+
+    seconds = load_config().event.sentinel_cooldown_min * 60
+    boundary = int(pipeline.now.timestamp()) // seconds * seconds
+    pipeline.now = datetime.fromtimestamp(boundary - 120, timezone.utc)
+    pipeline.frames["last_bar_utc"] = pipeline.now - timedelta(minutes=5)
+
+
 def test_channel_failure_keeps_pending_and_does_not_consume_success_cooldown(pipeline):
+    before_notice_cooldown_bucket_change(pipeline)
     pipeline.sender=lambda channel,payload:False
     ps.run(dry_run=False)
     assert pipeline.deliver()["accepted_notifications"]==0
@@ -263,7 +257,10 @@ def test_channel_failure_keeps_pending_and_does_not_consume_success_cooldown(pip
     pipeline.sender=lambda channel,payload:pipeline.calls.append((channel,payload)) or True
     pipeline.now+=timedelta(minutes=6)
     assert pipeline.deliver()["accepted_notifications"]==1
-    assert ps.run(dry_run=False)["detected"]==0
+    after=ps.run(dry_run=False)
+    assert after["detected"]==1 and after["notifications_queued"]==0
+    with pipeline.box().connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] == 1
 
 
 def test_stale_quotes_are_coverage_gaps_not_normal_risk(pipeline):
@@ -300,25 +297,37 @@ def test_missing_atr_uses_independent_historical_return_reference(pipeline):
     assert "交易日累计" in event["one_line_claim"] and event["stance"]=="risk"
 
 
-def test_event_index_failure_retains_alert_and_recovers_analysis(pipeline,monkeypatch):
+def test_event_index_failure_preserves_one_durable_outbox_event(pipeline):
+    import sqlite3
     from openinvest.db.event_store import EventStore
-    original=EventStore.upsert_event
-    monkeypatch.setattr(EventStore,"upsert_event",lambda *a,**kw:(_ for _ in ()).throw(RuntimeError("index down")))
-    assert ps.run(dry_run=False)["notifications_queued"]==1
-    result=pipeline.deliver()
-    assert result["accepted_notifications"]==1
-    pipeline.trigger.assert_not_called()
-    monkeypatch.setattr(EventStore,"upsert_event",original)
-    pipeline.deliver()
-    pipeline.trigger.assert_called_once()
-    assert len([c for c in pipeline.calls if c[0]!="analysis"])==2
+
+    (pipeline.store.data_root / "db").mkdir(parents=True, exist_ok=True)
+    db = EventStore(str(pipeline.store.data_root / "db/events.db"))
+    try:
+        db.conn.execute("CREATE TRIGGER suspended_index BEFORE INSERT ON events "
+                        "BEGIN SELECT RAISE(ABORT, 'index unavailable'); END")
+        db.conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="index unavailable"):
+            ps.run(dry_run=False)
+        with pipeline.box().connection() as outbox:
+            assert outbox.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] == 1
+        db.conn.execute("DROP TRIGGER suspended_index")
+        db.conn.commit()
+        ps.run(dry_run=False)
+        assert db.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+        pipeline.deliver()
+        pipeline.trigger.assert_called_once()
+        assert len([c for c in pipeline.calls if c[0]!="analysis"]) == 2
+    finally:
+        db.conn.close()
 
 
 def _user_line(env,rule,value,price=880.0,day=None,change=None):
     from openinvest.utils.quotes import QuoteSnapshot
     env.frames=None
     env.lines=[{"symbol":"GC=F","alerts":{rule:value},"holding":None}]
-    env.quote=QuoteSnapshot(symbol="GC=F",price=price,currency="CNY",unit="克",extra={})
+    env.quote=QuoteSnapshot(symbol="GC=F",price=price,currency="CNY",unit="克",extra={},
+                           is_reference=False,price_basis='synthetic_native_bank_quote')
     if day:
         env.quote.last_updated=day;env.quote.extra={"day_change_pct":change}
 
@@ -368,11 +377,10 @@ def test_stale_user_quote_does_not_fire_and_changed_rule_gets_new_identity(pipel
     assert ps.run(dry_run=False)["price_alerts"]==[]
 
 
-def test_user_line_failure_cannot_stop_market_risk_scan(pipeline,monkeypatch):
-    monkeypatch.setattr(ps,"_check_user_alerts",lambda *a,**kw:(_ for _ in ()).throw(RuntimeError("line evaluator down")))
-    result=ps.run(dry_run=False)
-    assert result["notifications_queued"]==1
-    assert result["coverage"]["user_alert_lines"]["status"]=="evaluation_failed"
+def test_broken_user_line_contract_is_visible(pipeline):
+    pipeline.lines = [{"alerts": {"price_below": 900}}]
+    with pytest.raises(KeyError, match="symbol"):
+        ps.run(dry_run=False)
 
 
 def test_fetch_frames_uses_only_prior_sessions_for_reference_and_keeps_first_bar(monkeypatch):
@@ -382,8 +390,21 @@ def test_fetch_frames_uses_only_prior_sessions_for_reference_and_keeps_first_bar
     days=pd.date_range("2026-01-01",periods=len(prices),tz="UTC")
     daily=pd.DataFrame({"Close":prices,"High":[p+1 for p in prices],"Low":[p-1 for p in prices]},index=days)
     intraday=pd.DataFrame({"Close":[80.0,float("nan")]},index=pd.date_range(days[-1],periods=2,freq="5min"))
-    monkeypatch.setattr(yf,"Ticker",lambda symbol:SimpleNamespace(history=lambda **kw:intraday if kw["interval"]=="5m" else daily))
-    frame=ps._fetch_frames("SYNTHETIC")
+    from openinvest.utils import market_observation
+    now = days[-1].to_pydatetime()+timedelta(minutes=10)
+    meta={'exchangeTimezoneName':'UTC','instrumentType':'INDEX','regularMarketTime':int(now.timestamp()),
+        'currentTradingPeriod':{'regular':{'start':int(days[-1].timestamp()),'end':int((days[-1]+timedelta(days=1)).timestamp())}}}
+    class Clock:
+        @staticmethod
+        def now(tz=None):return now
+        @staticmethod
+        def fromisoformat(value):return datetime.fromisoformat(value)
+    monkeypatch.setattr(ps,'datetime',Clock)
+    monkeypatch.setattr(market_observation,'observation_now',lambda:now)
+    daily.attrs['source_observation']=market_observation.history_observation(daily,metadata=meta,now=now)
+    monkeypatch.setattr('openinvest.utils.exchange_fee.get_history_data',lambda *args,**kwargs:daily)
+    monkeypatch.setattr(yf,"Ticker",lambda symbol:SimpleNamespace(history=lambda **kw:intraday,history_metadata=meta))
+    frame=ps._fetch_frames("SYNTHETIC")["intraday"]
     assert frame["price"]==80.0 and len(frame["closes"])==1
     day=frame["risk_observations"]["observations"][0]
     assert day["reference_price"]==prices[-2] and day["breached"]

@@ -19,7 +19,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 SRC_ROOT="$REPO_ROOT/src"
 export INVEST_HOME="${INVEST_HOME:-$HOME/openInvest}"
-SPEC="${OPENINVEST_SPEC:-openinvest==0.68.9}"  # x-release-please-version
+SPEC="${OPENINVEST_SPEC:-openinvest==0.71.1}"  # x-release-please-version
 export OPENINVEST_SPEC="$SPEC"  # 后端 `service install` 让系统服务跑和这里同一个 spec
 DEV_MODE="${OPENINVEST_DEV_MODE:-0}"
 
@@ -84,7 +84,7 @@ Onboarding（首次必跑）:
   status | strategy | history [-n N] | live_prices | what_if | decisions
 
 写:
-  buy | sell | deposit | withdraw | record_execution
+  buy | sell | deposit | withdraw | record_execution | record_feedback
 
 委员会:
   prepare_committee SYM / save_committee SYM   （Coordinator，Claude Code）

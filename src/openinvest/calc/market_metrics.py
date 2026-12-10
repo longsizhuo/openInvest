@@ -52,35 +52,29 @@ def _safe_last(series: pd.Series) -> Optional[float]:
 
 
 def _calc_rsi(close: pd.Series, period: int = 14) -> Optional[float]:
-    """Wilder RSI（标准定义，周期默认 14）。
+    """Wilder RSI, seeded by the mean of the first N consecutive changes.
 
-    平滑用 Wilder 的 RMA —— 递归 `avg_t = avg_{t-1} + (x_t - avg_{t-1})/period`，
-    等价 `ewm(alpha=1/period, adjust=False).mean()`。这才是 Wilder 1978 原版，
-    也是 TradingView / 多数券商的默认 RSI。
-
-    （旧实现用 `rolling(period).mean()` 是简单 SMA，数值更跳、与行情软件对不上，
-    已废弃。）
-
-    Wilder 原版 seed 用前 period 个值的 SMA；ewm 用首值 seed。两者差异随
-    `(1-1/period)^n` 指数衰减，在 ≥ ~100 根 warmup 后 < 1e-3，传入 2y 数据时
-    末位小数级误差，符合验收要求。
+    A missing close breaks the return chain; start a fresh warmup after it.
+    A flat series has no defined relative strength.
     """
-    if len(close) < period + 1:
+    if period < 1:
+        raise ValueError("RSI period must be positive")
+    values = close.to_numpy(dtype=float, na_value=np.nan)
+    missing = np.flatnonzero(~np.isfinite(values))
+    if missing.size:
+        values = values[missing[-1] + 1:]
+    if values.size <= period:
         return None
-    delta = close.diff()
-    # 首行 diff 为 NaN，填 0；不影响 ≥period warmup 后的递归结果
-    gain = delta.clip(lower=0).fillna(0.0)
-    loss = (-delta.clip(upper=0)).fillna(0.0)
-    avg_gain = gain.ewm(alpha=1.0 / period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1.0 / period, adjust=False).mean()
-    last_gain = _safe_last(avg_gain)
-    last_loss = _safe_last(avg_loss)
-    if last_gain is None or last_loss is None:
-        return None
-    if last_loss == 0:
-        return 100.0
-    rs = last_gain / last_loss
-    return float(100 - (100 / (1 + rs)))
+
+    changes = np.diff(values)
+    seed = changes[:period]
+    average_gain = float(np.maximum(seed, 0).mean())
+    average_loss = float(np.maximum(-seed, 0).mean())
+    for change in changes[period:]:
+        average_gain += (max(change, 0) - average_gain) / period
+        average_loss += (max(-change, 0) - average_loss) / period
+    total = average_gain + average_loss
+    return 100.0 * average_gain / total if total else None
 
 
 def _true_range(df: pd.DataFrame) -> pd.Series:
@@ -183,10 +177,11 @@ def _calc_max_drawdown(close: pd.Series) -> Optional[float]:
 
 
 def _calc_volatility_annualized(close: pd.Series) -> Optional[float]:
-    if len(close) < 2:
-        return None
-    val = close.pct_change().std() * np.sqrt(252)
-    return None if pd.isna(val) else float(val)
+    """Annualize observed adjacent returns without filling across price gaps."""
+    observed = close.where(np.isfinite(close) & (close > 0))
+    returns = observed.pct_change(fill_method=None)
+    value = returns.where(np.isfinite(returns)).std() * np.sqrt(252)
+    return None if pd.isna(value) or not np.isfinite(value) else float(value)
 
 
 def _calc_price_quantile(close: pd.Series,
@@ -286,7 +281,7 @@ def compute_metrics(df: pd.DataFrame) -> Dict[str, Any]:
             regime crash 波动腿 + 独立快崩防御共用；样本 <120 时 None
           atr_pct_median_1y: 近 1 年滚动中位 ATR%（regime 趋势腿归一化因子）；
             样本 <120 时 None
-          volatility_annualized: 年化波动率（基于全部样本）
+          volatility_annualized: 年化波动率（基于实际相邻有效收盘价的收益）
           max_drawdown: 最大回撤（负数）
           return_30d: 过去 30 交易日累计收益率（regime crash 跌幅腿）
           rebound_off_30d_low: 相对近 30 日低点的反弹幅度（regime recovery）

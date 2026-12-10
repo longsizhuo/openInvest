@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from openinvest.utils.symbols import safe_symbol, symbol_format_hint
-from openinvest.skill_cmds._helpers import _print_json
+from openinvest.skill_cmds._helpers import _print_json, _read_json_object
 from openinvest.paths import INVEST_ROOT
 
 # 本模块需自有 ROOT：cmd_run_committee 在全局读 ROOT 拼 transcript_path
@@ -28,6 +28,8 @@ __all__ = [
     "cmd_daily_report",
     "cmd_ibkr_autopilot",
     "cmd_prepare_committee",
+    "cmd_research_bundle",
+    "cmd_warm_research_cache",
     "cmd_run_committee",
     "cmd_save_committee",
 ]
@@ -142,6 +144,48 @@ def cmd_ibkr_autopilot(args: argparse.Namespace) -> None:
 # 作为 shared loader (2026-05-16 三路径统一; 三 entry 不再各自实现一份)
 
 
+def cmd_warm_research_cache(args: argparse.Namespace) -> None:
+    from openinvest.services.chronos_cache import warm_chronos_cache
+
+    results = warm_chronos_cache(args.symbols)
+    _print_json({"chronos_bolt": results})
+    if any(result["status"] == "unavailable" for result in results.values()):
+        raise SystemExit(1)
+
+
+def cmd_research_bundle(args: argparse.Namespace) -> None:
+    from openinvest.services.research_bundle import get_research_bundle, resolve_research_view
+
+    if args.operation == "publish":
+        from openinvest.services.research_publisher import publish_research_bundle
+        from openinvest.services.research_price_models import ResearchModelsUnavailable
+
+        try:
+            result = publish_research_bundle(
+                args.archive, as_of=args.as_of.isoformat(), version=args.version, author=args.author,
+                expires_at=args.expires_at, signing_key=args.signing_key, output_dir=args.output_dir,
+                models=args.model,
+            )
+        except ResearchModelsUnavailable as exc:
+            _print_json({"status": "error", "error": str(exc)})
+            raise SystemExit(1) from None
+        _print_json(result)
+        return
+    if args.operation == "get":
+        _print_json(get_research_bundle(args.universe_id, args.as_of, args.version))
+        return
+    use = args.use if args.operation == "resolve" else "advice"
+    view = resolve_research_view(_read_json_object(args.bundle_ref), args.as_of, use)
+    if args.operation == "resolve":
+        _print_json(view)
+        return
+    from openinvest.calc.research_plan import preview_constrained_plan
+
+    _print_json(preview_constrained_plan(
+        view, _read_json_object(args.account_snapshot), _read_json_object(args.user_policy),
+    ))
+
+
 def cmd_prepare_committee(args: argparse.Namespace) -> None:
     """输出 Investment Committee brief — 含项目原生 prompt + 用户上下文，给 Claude 扮演 4 角色
 
@@ -149,10 +193,16 @@ def cmd_prepare_committee(args: argparse.Namespace) -> None:
     POST /api/committee/prepare 共享，coordinator 路径的 prep 不再由 entry 手搓）
     """
     from openinvest.core.committee_runner import prepare_committee_brief
-    if getattr(args, "model", ""):
-        _print_json(prepare_committee_brief(args.symbol, provider=getattr(args, "provider", "agent"), model=args.model))
-    else:
-        _print_json(prepare_committee_brief(args.symbol))
+    path = getattr(args, "research_bundle_ref", None)
+    model = getattr(args, "model", "")
+    options: dict[str, Any] = {
+        "provider": getattr(args, "provider", "agent") if model else "agent",
+        "model": model,
+        "research_bundle_ref": _read_json_object(path) if path else None,
+    }
+    if getattr(args, "jawz_as_of", None) is not None:
+        options["jawz_as_of"] = args.jawz_as_of
+    _print_json(prepare_committee_brief(args.symbol, **options))
 
 
 # ---------- run_committee (Direct path — 给非 Claude agent 用) ----------
@@ -174,7 +224,15 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
 
     from openinvest.core.committee_runner import run_committee_session
     from openinvest.core.portfolio_manager import PortfolioManager
+    from openinvest.utils.advisory import require_research_account
 
+    ref_path = getattr(args, "research_bundle_ref", None)
+    try:
+        require_research_account(ref_path)
+    except ValueError as exc:
+        _print_json({"status": "error", "error": str(exc)})
+        sys.exit(1)
+    bundle_ref = _read_json_object(ref_path) if ref_path else None
     pm = PortfolioManager()
     target = next(
         (a for a in pm.strategy.get("target_assets", []) if a["symbol"] == args.symbol),
@@ -196,7 +254,7 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
     # 输出的 transcript_path 字段就是空字符串（Fresh Claude 端到端测试发现）
     safe_sym = safe_symbol(args.symbol)
     transcript_path = ROOT / "memory" / ".committee" / today / f"{safe_sym}.md"
-    from openinvest.core.decision_ledger import is_unclear, llm_failure_reason, parse_committee_file, parse_committee_text
+    from openinvest.core.decision_ledger import is_unclear, llm_failure_reason, parse_committee_file, parse_committee_text, research_receipt
     cached_text = transcript_path.read_text(encoding="utf-8") if transcript_path.exists() else None
     cached_parsed = parse_committee_text(cached_text) if cached_text is not None else None
     # CIO 没出裁决（UNCLEAR）的记录不当缓存，直接重跑；部分角色失败的照常命中但带 degraded
@@ -204,19 +262,26 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
     from openinvest.utils.llm import get_llm_config_safe
     if (transcript_path.exists() and not args.force and not is_unclear(cached_parsed)
             and current_decision(ROOT / "memory", (cached_parsed or {}).get("input_health", {}), args.symbol,
-                                 verdict=cached_parsed, expected_model=get_llm_config_safe()[2], transcript=cached_text)):
+                                 verdict=cached_parsed, expected_model=get_llm_config_safe()[2], transcript=cached_text,
+                                 expected_research_bundle_ref=bundle_ref)):
         from openinvest.capabilities.committee.i18n import bilingual
         from openinvest.jobs.review_calc import confidence_display
         from openinvest.jobs.verdict_review import load_confidence_lookup
         parsed = cached_parsed
+        transcript_path = ROOT / "memory" / ".evidence/transcripts" / f"{parsed['input_health']['decision_id']}.md"
         _print_json({
             "status": "cached",
+            "decision_id": parsed["input_health"]["decision_id"],
+            "context_id": parsed["input_health"]["context_id"],
+            "current_advice_valid":True,
+            "trade_authorized":False,
             "reason": bilingual(
                 "今天已经跑过这个资产了；用 --force 重跑",
                 "This asset already ran today; pass --force to rerun.",
             ),
             "transcript_path": str(transcript_path),
             "transcript_md": cached_text,
+            **research_receipt(parsed["input_health"]),
             # 与 fresh 路径 / MCP run_committee cached 同款
             "confidence_lookup": (confidence_display(parsed, load_confidence_lookup(), with_raw=False)
                                   if parsed else None),
@@ -246,6 +311,7 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
         symbols=[args.symbol],
         max_debate_rounds=args.max_rounds,
         progress_callback=None,  # CLI 不需要 SSE 进度
+        research_bundle_ref=bundle_ref,
     )
 
     asset_result = session["asset_committees"].get(args.symbol, {})
@@ -258,15 +324,15 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     verdict = asset_result.get("verdict", {})
-    failure = llm_failure_reason(
-        parse_committee_file(transcript_path)
-        or {"verdict": str((verdict or {}).get("verdict") or "").upper()})
+    transcript_path = (ROOT / "memory" / ".evidence/transcripts" / f"{verdict['decision_id']}.md"
+                       if verdict.get("decision_id") else None)
+    failure = llm_failure_reason({"verdict": verdict.get("verdict"), "input_health": asset_result.get("input_health")})
     if failure and str((verdict or {}).get("verdict") or "").upper() == "UNCLEAR":
         _print_json({
             "status": "error",
             "error": f"委员会没跑成：{failure}",
             "hint": "多半是 LLM 调用失败（key / 额度 / 参数），先跑 doctor；失败记录已存档但不会当缓存。",
-            "transcript_path": str(transcript_path) if transcript_path.exists() else "",
+            "transcript_path": str(transcript_path) if transcript_path else "",
         })
         sys.exit(1)
     report = asset_result.get("report")
@@ -285,7 +351,7 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
             "1) The user opens their broker or banking app and places the real order using the verdict's alloc_cny amount (in the currency named by alloc_currency, CNY if absent) and symbol "
             "(openInvest does not connect to exchanges; it only produces decisions)\n"
             "2) Come back and record the trade with the CLI `buy`/`sell` subcommands or the MCP `buy`/`sell` tools\n"
-            "3) Use `record_execution` to link the decision to the execution outcome (record rejections too, with a reason)\n\n"
+            "3) Use `record_execution` to report whether a trade occurred. Use `record_feedback` for the user's response to the recommendation.\n\n"
             "**Do not write to memory/ directly.** All state changes must go through audited entry points."
         )
     else:
@@ -299,20 +365,47 @@ def cmd_run_committee(args: argparse.Namespace) -> None:
             "1) 用户打开自己的证券/银行 App，按 verdict 的 alloc_cny 金额（币种见 alloc_currency，缺省 CNY）+ symbol 真实下单"
             "（openInvest 不接交易所，只做决策）\n"
             "2) 回来登记这笔：CLI `buy`/`sell` 子命令或 MCP `buy`/`sell` 工具\n"
-            "3) 用 `record_execution` 关联决议（拒绝执行也记，附原因）\n\n"
+            "3) 用 `record_execution` 回报是否成交，用 `record_feedback` 记录用户对建议的表态。\n\n"
             "**不要直接写 memory/**——所有状态变更必须走带审计的入口。"
         )
 
+    from openinvest.core.decision_evidence import advice_qualified
+    from openinvest.core.holder_direction import current_public_verdict, display_text
+    qualified=advice_qualified(verdict)
+    amount=verdict.get('alloc_cny') or 0
+    actionable=(verdict.get('verdict') in {'BUY','ACCUMULATE'} and amount>0) or (verdict.get('verdict') in {'TRIM','SELL'} and amount<0)
+    if not qualified:
+        next_step=cio_render_hint+('\n\nThis proposal requires review. Do not place or record a trade from its raw direction; inspect the qualification errors and preserved evidence.' if lang=='en' else
+            '\n\n本提案待复核。不得按原始买卖方向下单、推算数量或登记执行；先查看资格错误及已封存证据。')
+    elif not actionable:
+        next_step=cio_render_hint+('\n\nNo executable amount was proposed. Continue the registered monitoring/review conditions; do not invent an order.' if lang=='en' else
+            '\n\n本次没有可执行金额。继续已登记的监控与复核条件，不自行补造订单。')
+    public = current_public_verdict(ROOT / 'memory',args.symbol,verdict)
+    if public.get('qualification_reason')=='superseded_or_stale':
+        qualified=False
+        cio_memo=''
+        next_step='当前没有可展示的持仓判断。'
+    elif (projected := display_text(verdict)):
+        cio_memo = projected
+        next_step = projected
+    elif not qualified and verdict.get('decision_status') in ('REVIEW_REQUIRED','DATA_UNTRUSTED'):
+        cio_memo = '审核未通过，当前无法提供已核验的持仓方向。' if lang!='en' else 'Current exposure guidance is unavailable.'
     from openinvest.jobs.review_calc import confidence_display
     from openinvest.jobs.verdict_review import load_confidence_lookup
     _print_json({
-        "status": "ok",
+        "status": "ok" if qualified else "review_required",
+        "decision_id": verdict.get("decision_id"),
+        "context_id": verdict.get("context_id"),
+        "current_advice_valid":qualified,
+        "has_qualified_execution_amount":bool(qualified and actionable),
+        "trade_authorized":False,
         "asset": target,
-        "verdict": verdict,
+        "verdict": public,
+        **research_receipt(asset_result.get("input_health", {})),
         # 给用户看这个，不是 verdict.confidence（CIO 自报，只留档）——D10 P1
         "confidence_lookup": confidence_display(verdict, load_confidence_lookup(), with_raw=False),
         "cio_memo": cio_memo,
-        "transcript_path": str(transcript_path) if transcript_path.exists() else "",
+        "transcript_path": str(transcript_path) if transcript_path else "",
         "next_step": next_step,
         # 有角色没产出、CIO 被强制 HOLD：照给，但要让 agent 看见并转告用户
         **({"degraded": failure} if failure else {}),
@@ -335,8 +428,12 @@ def cmd_save_committee(args: argparse.Namespace) -> None:
     review_file=getattr(args,"reasoning_review_file",None)
     review_json=Path(review_file).read_text(encoding="utf-8") if review_file else None
     try:
-        _print_json(save_committee_transcript(args.symbol, raw, provider=provider, model=model,
-                                            context_id=getattr(args, "context_id", ""),reasoning_review_json=review_json))
+        response = save_committee_transcript(args.symbol, raw, provider=provider, model=model,
+                                            context_id=getattr(args, "context_id", ""),reasoning_review_json=review_json)
+        from openinvest.core.holder_direction import public_verdict
+        if isinstance(response.get('verdict'),dict):
+            response={**response,'verdict':public_verdict(response['verdict'],current=response.get('current_direction_valid',True))}
+        _print_json(response)
     except ValueError as e:   # CIO 解析不出裁决：不存档，退出码 1 让 agent 看见并重交
         _print_json({"status": "error", "error": str(e)})
         sys.exit(1)

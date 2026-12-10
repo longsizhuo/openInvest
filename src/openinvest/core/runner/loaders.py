@@ -6,9 +6,401 @@ import math
 from typing import Any, Dict, Optional
 
 from openinvest.core.portfolio_manager import PortfolioManager
+from openinvest.services.review_plans import _BANK_GOLD_SOURCE, _BANK_GOLD_SYMBOL
+from openinvest.utils.advisory import require_research_account
 from openinvest.utils.exchange_fee import get_history_data
 
 log = logging.getLogger(__name__)
+
+
+def load_committee_history(symbol, period, store, *, fetch, as_of=None, include_live_quote=True):
+    """Load market inputs shared by the Direct and Coordinator paths.
+
+    The local native bank tape is an input from an independently approved
+    collector. Its registry approval covers the entire JSON object and can be
+    withdrawn. No fetching or credential handling is performed in this lane.
+    """
+    if symbol.upper() != _BANK_GOLD_SYMBOL:
+        return fetch(symbol, period)
+
+    import json
+    from datetime import date, timedelta, timezone
+    from decimal import Decimal
+    import pandas as pd
+
+    from openinvest.calc.bank_entry_evidence import (
+        _decimal, format_bank_entry_evidence, format_current_bank_entry_evidence,
+        historical_bank_entry_evidence,
+    )
+    from openinvest.calc.timeframe_analysis import display_market_price
+    from openinvest.core.evidence_eligibility import Eligibility, EvidenceIntegrityError, EvidenceUnavailable, digest
+    from openinvest.services.native_bank_calendar import (
+        NATIVE_BANK_TAPE_MAX_AGE, bank_posting_schedule_brief,
+    )
+    from openinvest.utils.market_observation import native_bank_posting_deadline, observation_now, utc_time
+
+    bank_zone = timezone(timedelta(hours=8))
+    cutoff = utc_time(as_of if as_of is not None else observation_now())
+    tape_path = store.data_root / "integrity" / "native-bank-tape.json"
+    try:
+        try:
+            tape_bytes = tape_path.read_bytes()
+        except FileNotFoundError as exc:
+            raise EvidenceUnavailable("native bank tape not published") from exc
+        payload = json.loads(tape_bytes)
+        if not isinstance(payload, dict):
+            raise EvidenceIntegrityError("invalid native bank tape manifest")
+        expected = {
+            "contract": "openinvest.native_bank_tape.v1", "symbol": _BANK_GOLD_SYMBOL,
+            "source_id": _BANK_GOLD_SOURCE, "currency": "CNY", "unit": "g",
+            "origin": "live", "series": "completed_after_hours",
+        }
+        if not cutoff or any(payload[k] != value for k, value in expected.items()):
+            raise EvidenceUnavailable("native bank tape identity or analysis time unavailable")
+        valid_until = utc_time(payload["valid_until"]) if isinstance(payload["valid_until"], str) else None
+        if valid_until is None:
+            raise EvidenceIntegrityError("invalid native bank tape expiry")
+        if cutoff >= valid_until:
+            raise EvidenceUnavailable("native bank tape validity has expired")
+        quotes = payload["quotes"]
+        if not isinstance(quotes, list):
+            raise EvidenceIntegrityError("invalid native bank tape quote list")
+        if not quotes:
+            raise EvidenceUnavailable("native bank tape has no quotes")
+        tape_id = "native_bank_tape:" + digest(payload)
+        if not Eligibility(store.data_root).allows(tape_id, payload, "advice"):
+            raise EvidenceUnavailable("native bank tape has no current approval")
+        cutoff_day = cutoff.astimezone(bank_zone).date().isoformat()
+        rows = []
+        for quote in quotes:
+            observed, received = (
+                utc_time(quote[key]) if isinstance(quote[key], str) else None
+                for key in ("observed_at", "received_at")
+            )
+            if not observed or not received or not observed <= received <= cutoff:
+                raise EvidenceUnavailable("native bank quote was not available at analysis time")
+            session = observed.astimezone(bank_zone).date().isoformat()
+            if rows and session <= rows[-1]["date"]:
+                raise EvidenceUnavailable("native bank tape sessions are not strictly increasing")
+            bid, ask = quote["bid"], quote["ask"]
+            try:
+                ordered = 0 < _decimal(bid) <= _decimal(ask)
+            except ValueError as exc:
+                raise EvidenceUnavailable("native bank tape has invalid source prices") from exc
+            if not ordered:
+                raise EvidenceUnavailable("native bank tape has crossed or invalid prices")
+            rows.append({"date": session, "bid": bid, "ask": ask,
+                         "observed_at": observed.isoformat(), "received_at": received.isoformat()})
+        evidence_limit = observed + NATIVE_BANK_TAPE_MAX_AGE
+        holiday_candidate_id = None
+        if "holiday_bridge" in payload:
+            from openinvest.services.native_bank_tape import verified_holiday_bridge
+
+            holiday_candidate_id = verified_holiday_bridge(store, payload, cutoff)
+            if holiday_candidate_id is None:
+                raise EvidenceUnavailable("native bank tape holiday coverage is unverified")
+            evidence_limit = valid_until
+        if not received < valid_until <= evidence_limit:
+            raise EvidenceUnavailable("native bank tape validity is inconsistent with the final observation")
+        latest_observed = observed
+        today = rows[-1] if rows[-1]["date"] == cutoff_day else None
+        close_proof = None
+        if today:
+            from openinvest.services.native_bank_tape import verified_same_day_close
+
+            close_proof = verified_same_day_close(store, payload, cutoff)
+            if not close_proof:
+                rows.pop()  # Keep the earlier prefix for legacy or unproved same-day rows.
+        if not rows:
+            raise EvidenceUnavailable("native bank tape has no earlier completed sessions")
+        missing_session = payload.get("first_missing_prior_session")
+        if missing_session is not None and date.fromisoformat(missing_session) >= date.fromisoformat(rows[0]["date"]):
+            raise EvidenceUnavailable("native bank missing-session boundary overlaps admitted history")
+        observed = utc_time(rows[-1]["observed_at"])
+        received = utc_time(rows[-1]["received_at"])
+        if cutoff >= (evidence_limit if observed == latest_observed else observed + NATIVE_BANK_TAPE_MAX_AGE):
+            raise EvidenceUnavailable("earlier completed bank session is too old")
+        entry = historical_bank_entry_evidence(rows, as_of=cutoff, verified_close_received_at=received if close_proof else None)
+        closes = [float((Decimal(str(row["bid"])) + Decimal(str(row["ask"]))) / 2) for row in rows]
+        if not all(math.isfinite(close) and close > 0 for close in closes):
+            raise EvidenceUnavailable("native bank midpoint cannot be represented")
+        # The dated midpoint is a market reference, never a wallet valuation or fill.
+        price, latest_session = closes[-1], rows[-1]["date"]
+        frame = pd.DataFrame({"Close": closes}, index=pd.to_datetime([row["date"] for row in rows]))
+        observation = {
+            "symbol": _BANK_GOLD_SYMBOL, "provider": _BANK_GOLD_SOURCE, "fetch_status": "ok",
+            "price_basis": "native_bank_bid_ask_midpoint", "received_at": received.isoformat(),
+            "bar_asof": observed.isoformat(), "session_date": latest_session,
+            "market_state": "closed", "freshness": "completed_session_reference",
+            "quote_fresh": False, "history_basis_qualified": True,
+            "history_basis": "approved_native_bank_bid_ask_midpoint",
+        }
+        if missing_session is not None:
+            observation["first_missing_prior_session"] = missing_session
+        reference = {
+            "product": _BANK_GOLD_SYMBOL, "available_at": received.isoformat(),
+            "price": price, "display_price_literal": display_market_price(price),
+            "currency": "CNY", "unit": "g", "asof": observed.isoformat(), "status": "qualified",
+            "source_ref": "market_reference:" + digest({"tape": tape_id, "observation": observation}),
+            "scope": "market_snapshot_not_position_quote", "price_basis": observation["price_basis"],
+            "market_state": "closed", "freshness": "completed_session_reference", "is_fresh": False,
+        }
+        if close_proof:
+            reference["native_bank_close_proof"] = close_proof
+        frame.attrs.update(
+            source_observation=observation, native_bank_market_reference=reference,
+            native_bank_tape_id=tape_id, native_bank_tape_valid_until=valid_until.isoformat(),
+            native_bank_completed_quotes=rows,
+        )
+        if holiday_candidate_id is not None:
+            frame.attrs["native_bank_holiday_candidate_id"] = holiday_candidate_id
+        posting = ""
+        if include_live_quote:
+            from openinvest.services.review_plans import NativeBankQuoteUnavailable, load_approved_native_bank_quote
+            try:
+                quote = load_approved_native_bank_quote(store, symbol, now=cutoff)
+            except (FileNotFoundError, NativeBankQuoteUnavailable):
+                quote = None
+            quote_at = utc_time(quote["observed_at"]) if quote else None
+            same_posting = bool(today and quote_at == latest_observed
+                                and _decimal(quote["bid"]) == _decimal(today["bid"])
+                                and _decimal(quote["ask"]) == _decimal(today["ask"]))
+            if quote_at and (quote_at > latest_observed or same_posting):
+                frame.attrs["native_bank_quote"] = quote
+                midpoint = float((Decimal(str(quote['bid'])) + Decimal(str(quote['ask']))) / 2)
+                frame.attrs['native_bank_market_reference'] = {
+                    **reference, 'price': midpoint, 'display_price_literal': display_market_price(midpoint),
+                    'asof': quote['observed_at'], 'available_at': quote['received_at'],
+                    'source_ref': 'market_reference:' + digest(quote),
+                    'market_state': 'unknown', 'freshness': 'observed_quote', 'is_fresh': True,
+                }
+                quote_day = quote_at.astimezone(bank_zone).date().isoformat()
+                earlier_postings = [row for row in rows if row['date'] < quote_day]
+                from openinvest.services.native_bank_capture import load_published_bank_prefix
+
+                intraday = load_published_bank_prefix(store, quote, as_of=cutoff)
+                if intraday:
+                    frame.attrs["native_bank_intraday_quotes"] = intraday
+                posting = (
+                    format_current_bank_entry_evidence(
+                        quote, prior_completed=earlier_postings, intraday_postings=intraday,
+                        as_of=cutoff, valid_until=native_bank_posting_deadline(quote_at),
+                    ) + "\n\n"
+                    "Completed sessions below describe earlier conditions. The current posting is separate from daily indicators.\n"
+                )
+        if include_live_quote and today and not posting and not close_proof:
+            posting = "No independently approved current bank posting is available. "
+        coverage_note = (f"The official bank session {missing_session} lacks paired closing evidence. "
+                         "Historical comparisons use only the verified consecutive segment after that session.\n"
+                         if missing_session is not None else "")
+        frame.attrs["native_bank_entry_brief"] = (
+            posting + f"Most recent completed bank session used for historical comparison: {latest_session} (Taipei). "
+            "Chart inputs are observed midpoints.\n" + coverage_note + format_bank_entry_evidence(
+                entry, alongside_current="native_bank_quote" in frame.attrs)
+        )
+        if include_live_quote:
+            frame.attrs["native_bank_schedule_brief"] = bank_posting_schedule_brief(cutoff)
+        return frame
+    except EvidenceUnavailable as exc:
+        log.info("native_bank_tape_unavailable", extra={"symbol": symbol, "reason": str(exc)})
+        frame = pd.DataFrame()
+        frame.attrs["native_bank_tape_unavailable"] = True
+        frame.attrs["native_bank_tape_reason"] = str(exc)
+        return frame
+
+
+def add_bank_entry_brief(market, frame):
+    attrs = getattr(frame, "attrs", {})
+    parts = (market, attrs.get("native_bank_entry_brief"), attrs.get("native_bank_schedule_brief"))
+    return "\n\n".join(part for part in parts if part)
+
+
+def add_gold_reference_history(market, symbol, frame, store, *, fetch):
+    """Give confirmed CNY/g holders same-period market returns for both legs."""
+    if symbol != "GC=F":
+        return market
+    from openinvest.services.gold_reference_returns import FX, completed_return_brief, reference_holding
+    from openinvest.utils.market_observation import observation_now
+
+    if reference_holding(store) is None:
+        return market
+    try:
+        fx = fetch(FX, "1mo")
+        brief = completed_return_brief(frame, fx, observation_now())
+    except (AttributeError, IndexError, KeyError, OSError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
+        log.debug("CNY/g market history unavailable: %s", type(exc).__name__)
+        brief = ""
+    return market + "\n\n" + (brief or "Completed GC=F × USD/CNY reference returns (CNY/g): unknown.")
+
+
+def add_jd_gold_market_quote(market, target, position, store):
+    """Supplement an explicitly selected holding with public channel evidence."""
+    from openinvest.services.jd_gold_quote import PRODUCT, capture_jd_gold_quote, jd_gold_quote_brief
+
+    if target.get("symbol") != "GC=F" or target.get("gold_review_product") != PRODUCT:
+        return market, None
+    quantity = (position or {}).get("quantity") or {}
+    value = quantity.get("value")
+    if ((position or {}).get("symbol") != "GC=F" or quantity.get("status") != "qualified"
+            or quantity.get("unit") != "g" or type(value) not in (int, float)
+            or not math.isfinite(value) or value <= 0):
+        return market, None
+    from openinvest.services.gold_reference_returns import reference_holding
+
+    if reference_holding(store) is None:
+        return market, None
+    observation = capture_jd_gold_quote()
+    return market + "\n\n" + jd_gold_quote_brief(observation), observation
+
+
+def load_named_gold_close(target, position):
+    """Fetch only for an explicitly configured CNY/gram holding with bound quantity."""
+    from openinvest.services.gold_named_review import capture_named_gold_close, is_named_gold_contract
+
+    contract = target.get("gold_review_contract")
+    quantity = (position or {}).get("quantity") or {}
+    if (target.get("symbol") != "GC=F" or not is_named_gold_contract(contract)
+            or (position or {}).get("symbol") != "GC=F" or quantity.get("status") != "qualified"
+            or quantity.get("unit") != "g" or not quantity.get("source_ref")
+            or type(quantity.get("value")) not in (int, float)
+            or not math.isfinite(quantity["value"]) or quantity["value"] <= 0):
+        return None
+    # The position loader only qualifies GC=F grams for the CNY metal-proxy
+    # valuation mapping. A vendor lookup cannot supply this account fact.
+    return capture_named_gold_close(contract)
+
+
+def add_named_gold_close(market, observation):
+    if observation is None:
+        return market
+    from openinvest.services.gold_named_review import named_gold_close_brief
+    return market + "\n\n" + named_gold_close_brief(observation)
+
+
+def add_bank_plan_trigger_evidence(market, plan_brief):
+    """Put the approved trigger's public sides in the citeable market input."""
+    for observation in getattr(plan_brief, 'bank_triggers', ()):
+        quote = observation['quote']
+        market += (
+            f"\n\nBANK POSTING AT PREVIOUS PLAN TRIGGER (plan {observation['plan_id']}, "
+            f"observed {quote['observed_at']}). "
+            f"Bank bid {quote['bid']:.5f} CNY/g, bank ask {quote['ask']:.5f} CNY/g. "
+            "Use this dated posting to explain the earlier trigger. Recheck both sides for an entry or exit now."
+        )
+    return market
+
+
+def add_private_bank_cost_review(summary, requests):
+    """Explain the bound review to the decision roles without putting account evidence in market citations."""
+    if not any(request.get("bank_cost_review") is True for request in requests):
+        return summary
+    return (
+        "=== PRIVATE BANK ENTRY COST REVIEW ===\n"
+        "An approved posting from the held bank product prompted a review because its customer buy price was below "
+        "the qualified book cost before fees. Use the current typed position and posting facts to compare "
+        "a small addition, continued holding, and risk reduction. A lower posted price alone does not establish "
+        "a lower all-in cost, favorable returns, an execution amount, or authority to trade.\n\n"
+        + summary
+    )
+
+
+
+def add_news_reaction(market, symbol, frame, event_brief, research, as_of):
+    """Bind a source release to the last two adjacent completed trading-day closes."""
+    from datetime import datetime, time, timedelta
+    import json
+    from zoneinfo import ZoneInfo
+    from openinvest.calc.news_reaction import compare_news_reaction
+    from openinvest.services.symbol_map import news_symbols_for
+    from openinvest.utils.exchange_fee import macro_daily_source
+    from openinvest.utils.market_observation import utc_time
+
+    reports = getattr(event_brief, "release_reports", ())
+    sentiments = getattr(event_brief, "finbert_reports", ())
+    if (not reports and not sentiments) or len(frame) < 2:
+        return market, None
+    qualified = macro_daily_source(frame, symbol, max_age=4, now=as_of)
+    if not qualified:
+        return market, None
+    source, close, _ = qualified
+    if (source.get("latest_bar_completed") is not True or source.get("history_basis_qualified") is not True
+            or not source.get("currency")):
+        return market, None
+    zone = ZoneInfo(source["exchange_timezone"])
+    previous_bar = frame.index[-2]
+    previous_day = (previous_bar.tz_convert(zone) if previous_bar.tzinfo else previous_bar).date()
+    previous = float(frame["Close"].iloc[-2])
+    closed = utc_time(source["completion_ends"][source["session_date"]])
+    pair = {previous_day.isoformat(): previous, source["session_date"]: close}
+    if (source.get("daily_close_pair") != pair or previous_day.isoformat() not in source["completed_session_dates"]
+            or not 0 < (closed.astimezone(zone).date() - previous_day).days <= 4):
+        return market, None
+    prior_end = utc_time(source["completion_ends"].get(previous_day.isoformat()))
+    # An already started successor can certify a prior close without publishing
+    # its exact time. In that case only next-day releases can bracket the pair.
+    previous_by = prior_end or datetime.combine(previous_day + timedelta(days=1), time.min, tzinfo=zone)
+    bar = {"previous_session": previous_day.isoformat(), "previous_close": previous,
+           "previous_close_by": previous_by.isoformat(), "session": source["session_date"],
+           "closed_at": closed.isoformat(), "close": close, "received_at": source["received_at"],
+           "currency": source["currency"], "price_basis": source["price_basis"]}
+    if sentiments:
+        aliases = news_symbols_for(symbol)
+        sentiments = [record for record in sentiments if aliases.intersection(record["affected_symbols"])]
+    reaction = compare_news_reaction(symbol, reports, bar, research, as_of,
+                                     sentiments=sentiments, closes=frame["Close"].iloc[-120:].to_numpy())
+    if reaction is None:
+        return market, None
+    # Only the observed close pair belongs in the market citation catalog.
+    return market + "\n" + json.dumps({"completed_close_pair": bar, "return_fraction": reaction["price_reaction"]["return_fraction"]},
+                                       ensure_ascii=False, sort_keys=True, allow_nan=False), reaction
+
+
+def load_committee_research(bundle_ref, *, as_of=None, event_as_of=None):
+    """Resolve the whole public bundle once, against the local decision clock."""
+    require_research_account(bundle_ref)
+    if bundle_ref is None:
+        return None
+    from openinvest.core.decision_evidence import utc_now
+    from openinvest.core.memory_store import MemoryStore
+    from openinvest.services.research_bundle import resolve_research_view
+
+    now = utc_now()
+    cutoff = as_of or event_as_of or now
+    if cutoff.utcoffset() is None or (event_as_of is not None and event_as_of.utcoffset() is None):
+        raise ValueError("committee research requires a timezone-aware cutoff")
+    if cutoff > now or (event_as_of is not None and cutoff > event_as_of):
+        raise ValueError("research cutoff is later than the committee analysis")
+    return resolve_research_view(bundle_ref, cutoff, "advice", root=MemoryStore().data_root)
+
+
+def load_position_facts(symbol, pm, ledger_evidence, frame, current_price, *, advisory=False):
+    """Use already loaded account/market inputs; never fetch or parse prose."""
+    from openinvest.services.position_facts import build_position_facts
+    from openinvest.core.decision_evidence import utc_now
+    from openinvest.utils.base_currency import base_currency
+    from openinvest.utils.portfolio_summary import source_status_readable
+    if advisory:
+        return build_position_facts(symbol, frame=frame, current_price=current_price,
+                                    cash_currency=base_currency(), analysis_as_of=utc_now())
+    readable = source_status_readable(ledger_evidence or {})
+    ledger_stamp = pm.portfolio.get('updated') if readable else None
+    user_stamp = pm.user.get('updated')
+    return build_position_facts(symbol, holding=pm.holdings.find(symbol) if readable else None,
+        ledger_evidence=ledger_evidence, frame=frame, current_price=current_price,
+        cash=pm.cash if readable else None, cash_currency=base_currency(), user_constraints=pm.user,
+        ledger_visible_at=str(ledger_stamp) if ledger_stamp else None,
+        user_visible_at=str(user_stamp) if user_stamp else None, analysis_as_of=utc_now())
+
+def load_market_reference(symbol, frame, current_price):
+    """Use the supplied market frame only; never inspect a position or fetch."""
+    from openinvest.services.position_facts import build_market_reference
+    attributes = getattr(frame, "attrs", {})
+    reference = attributes.get("native_bank_market_reference")
+    if (symbol.upper() == _BANK_GOLD_SYMBOL and attributes.get("native_bank_tape_id")
+            and reference is not None
+            and (reference["price"] == current_price or attributes.get('native_bank_quote'))):
+        return reference
+    return build_market_reference(symbol, frame=frame, current_price=current_price)
 
 def load_prior_insights(asset: Dict[str, Any], pm: Optional[PortfolioManager] = None) -> str:
     """读 memory/insights/*.md → Dreaming 长期行为模式
@@ -97,6 +489,8 @@ def load_valuation_brief(
     A 股 / 港股且配了 EQUIBLES_API_KEY 时追加 Equibles 最近一期利润表；它不依赖
     yfinance，Yahoo 429 时照样能出。
     """
+    if symbol.upper() == _BANK_GOLD_SYMBOL:
+        return ""
     try:
         from openinvest.utils.equibles import build_fundamentals_brief
         from openinvest.utils.valuation import build_valuation_brief
@@ -143,11 +537,12 @@ def _build_default_portfolio_summary(pm: PortfolioManager) -> str:
         # unit=克、cost_currency=CNY 同口径）；直接用 get_history_data("GC=F")
         # 返回的是 USD/oz，会让市值算错百倍。其他 yfinance symbol 走 5d close。
         current_prices: Dict[str, float] = {}
+        gold_reference = None
         for h in pm.holdings:
             if h.get("is_tracking_only"):
                 continue
             sym = str(h.get("symbol") or "")
-            if not sym:
+            if not sym or sym.upper() == _BANK_GOLD_SYMBOL:
                 continue
             units = float(h.get("units", 0) or 0)
             if units <= 0:
@@ -160,6 +555,7 @@ def _build_default_portfolio_summary(pm: PortfolioManager) -> str:
                     snap = get_gold_snapshot(offset_pct=0.0)
                     if snap is not None:
                         current_prices[sym] = float(snap.spot_cny_per_gram)
+                        gold_reference = snap
                 elif is_eastmoney_fund(h):
                     # 场外基金 yfinance 没有：走 quote 层的东方财富净值，与 status 同口径
                     quote = get_quote(h)
@@ -181,24 +577,23 @@ def _build_default_portfolio_summary(pm: PortfolioManager) -> str:
 
         from openinvest.utils.base_currency import base_currency
         total, _status = total_portfolio_value_cny(pm, current_prices, base=base_currency())
-        return portfolio_summary_text(pm, total, current_prices, excluded=unvalued(_status))
+        kwargs = {"gold_reference": gold_reference} if gold_reference is not None else {}
+        return portfolio_summary_text(pm, total, current_prices, excluded=unvalued(_status), **kwargs)
     except Exception as e:  # noqa: BLE001
-        # 兜底：拉价/折算彻底失败 → 用历史简化版，至少 Risk Officer 还有点上下文
+        # A failed summary cannot promote an unverified ledger balance to available funds.
         log.warning(
             f"_build_default_portfolio_summary 失败，退化到精简版: "
             f"{type(e).__name__}: {e}"
         )
-        cash_cny = pm.cash_amount("CNY")
-        aud_cash = pm.cash_amount("AUD")
-        risk_level = str(pm.user.get("risk_tolerance", "Balanced"))
+        risk_level = str(pm.user.get("risk_tolerance") or "未提供")
         return (
             f"用户风险偏好: {risk_level}\n"
-            f"CNY 现金: ¥{cash_cny:,.0f}（可投 ¥{max(0.0, cash_cny):,.0f}）\n"
-            f"AUD 现金: ${aud_cash:,.0f}\n"
-            f"⚠️ portfolio_summary 完整版构建失败，请勿据此做集中度判断"
+            "⚠️ portfolio_summary 完整版构建失败。现金、可用资金、总资产和集中度均待核。"
         )
 
 __all__ = [
+    "load_market_reference",
+    "load_position_facts",
     "append_event_stance_line",
     "load_prior_insights",
     "load_sentiment_brief",

@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import json
+import pytest
 from datetime import datetime, timedelta
 
 from openinvest.core.decision_ledger import (
-    MATCH_WINDOW_DAYS,
-    _match_trades,
+    decision_trade_evidence,
     list_decisions,
     parse_committee_file,
     record_execution,
@@ -46,7 +46,17 @@ def test_parse_committee_file(tmp_path):
     assert parse_committee_file(tmp_path / "missing.md") is None
 
 
-def test_record_execution_idempotent(tmp_path):
+def _legacy(monkeypatch, root, day="2026-07-01"):
+    import openinvest.core.memory_store as ms
+
+    monkeypatch.setattr(ms, "MEMORY_ROOT", root)
+    folder = root / ".committee" / day
+    folder.mkdir(parents=True)
+    (folder / "GC_F.md").write_text(MD.replace("2026-07-03", day))
+
+
+def test_record_execution_idempotent(monkeypatch, tmp_path):
+    _legacy(monkeypatch, tmp_path)
     p = tmp_path / "executions.jsonl"
     r1 = record_execution("2026-07-01/GC=F", False, reason="太贵", path=p)
     r2 = record_execution("2026-07-01/GC=F", False, reason="太贵", path=p)  # 重放
@@ -64,102 +74,21 @@ def test_record_execution_rejects_bad_id(tmp_path):
         record_execution("no-slash", True, path=tmp_path / "e.jsonl")
 
 
-def test_match_trades():
+def test_match_trades_requires_explicit_compatible_link():
+    day, symbol = "2026-07-03", "GC=F"
+    did = f"{day}/{symbol}"
+    trade = {"ts": day, "symbol": symbol, "direction": "SELL", "status": "executed"}
     trades = [
-        {"id": 1, "verdict_id": None, "symbol": "GC=F", "direction": "SELL",
-         "units": 1, "ts": "2026-07-05T10:00:00", "status": "executed"},
-        {"id": 2, "verdict_id": None, "symbol": "GC=F", "direction": "BUY",
-         "units": 1, "ts": "2026-07-05T10:00:00", "status": "executed"},  # 方向不符
-        {"id": 3, "verdict_id": None, "symbol": "GC=F", "direction": "SELL",
-         "units": 1, "ts": f"2026-07-{3 + MATCH_WINDOW_DAYS + 1:02d}T10:00:00",
-         "status": "executed"},  # 出窗
-        {"id": 4, "verdict_id": "2026-07-03/GC=F", "symbol": "GC=F",
-         "direction": "BUY", "units": 9, "ts": "2026-08-01T00:00:00",
-         "status": "executed"},  # 显式关联，窗口/方向都不管
+        {**trade, "id": 1},
+        {**trade, "id": 2, "verdict_id": did, "direction": "BUY"},
+        {**trade, "id": 3, "verdict_id": did, "ts": "2026-08-01"},
+        {**trade, "id": 4, "verdict_id": did, "symbol": "AAPL"},
+        {**trade, "id": 5, "verdict_id": "2026-07-02/GC=F"},
     ]
-    # 显式 verdict_id 优先，只返回它
-    got = _match_trades(trades, "2026-07-03/GC=F", "2026-07-03", "GC=F", "TRIM")
-    assert [t["id"] for t in got] == [4]
-    # 无显式关联 → 窗口 + 方向匹配
-    got = _match_trades(trades[:3], "2026-07-03/GC=F", "2026-07-03", "GC=F", "TRIM")
-    assert [t["id"] for t in got] == [1]
-    # HOLD 无方向 → 不匹配
-    assert _match_trades(trades[:3], "2026-07-03/GC=F", "2026-07-03", "GC=F", "HOLD") == []
-
-
-def test_match_trades_utc_same_day_morning(monkeypatch):
-    """UTC+8 用户决议日早晨的成交（UTC 还是前一天）必须落进窗口（review finding #4）。
-
-    旧写法在本地时区为 UTC 时 skip——CI runner 恒 UTC，这条回归网从没在 CI 跑过
-    （issue #179 P2）。改为强制 TZ=Asia/Shanghai + tzset()，任何环境都执行。
-    """
-    import os, time
-    monkeypatch.setenv("TZ", "Asia/Shanghai")
-    time.tzset()
-    try:
-        _run_utc_morning_case()
-    finally:
-        # monkeypatch 会还原 TZ env，但 libc 时区缓存要再 tzset 一次才生效
-        monkeypatch.undo()
-        time.tzset()
-
-
-def _run_utc_morning_case():
-    # 本地 2026-07-03 06:00（东八区）= UTC 2026-07-02T22:00
-    trades = [{"id": 1, "verdict_id": None, "symbol": "GC=F", "direction": "SELL",
-               "units": 1, "ts": "2026-07-02T22:00:00+00:00", "status": "executed"}]
-    got = _match_trades(trades, "2026-07-03/GC=F", "2026-07-03", "GC=F", "TRIM")
-    assert [t["id"] for t in got] == [1]
-
-
-def _bt(ts, tid=1):
-    return {"id": tid, "verdict_id": None, "symbol": "GC=F", "direction": "BUY",
-            "units": 1, "ts": ts, "status": "executed"}
-
-
-def test_match_trades_run_at_excludes_trades_before_verdict():
-    """裁决 10:00：同日 09:00 的买入不是"执行了该决议"；10:30 的才算。
-    UTC 带时区的成交（trades.db 口径）同样按本地时间比。"""
-    from datetime import timezone
-    args = ("2026-07-03/GC=F", "2026-07-03", "GC=F", "ACCUMULATE")
-    run_at = "2026-07-03T10:00:00"
-    assert _match_trades([_bt("2026-07-03T09:00:00")], *args, run_at=run_at) == []
-    assert [t["id"] for t in _match_trades([_bt("2026-07-03T10:30:00")], *args, run_at=run_at)] == [1]
-    # 带 tz 的成交：本地 09:00 / 10:30 换成 UTC 串，结论与本地口径一致（与进程时区无关）
-    utc = lambda h, m: datetime(2026, 7, 3, h, m).astimezone(timezone.utc).isoformat()
-    assert _match_trades([_bt(utc(9, 0))], *args, run_at=run_at) == []
-    assert [t["id"] for t in _match_trades([_bt(utc(10, 30))], *args, run_at=run_at)] == [1]
-    # 坏 run_at → 退回同日口径，不抛
-    assert [t["id"] for t in _match_trades([_bt("2026-07-03T09:00:00")], *args, run_at="garbage")] == [1]
-
-
-def test_match_trades_without_run_at_keeps_same_day_window():
-    """老 transcript 没有 Run at：保持旧口径（决议日 00:00 起），09:00 的买入仍匹配。"""
-    args = ("2026-07-03/GC=F", "2026-07-03", "GC=F", "ACCUMULATE")
-    assert [t["id"] for t in _match_trades([_bt("2026-07-03T09:00:00")], *args)] == [1]
-    assert [t["id"] for t in _match_trades([_bt("2026-07-03T09:00:00")], *args, run_at=None)] == [1]
-
-
-def test_list_decisions_uses_transcript_run_at(monkeypatch, tmp_path):
-    """端到端：transcript 的 **Run at** 经 parse_committee_text 进 list_decisions 的匹配下界。"""
-    import openinvest.core.memory_store as ms
-    import openinvest.db.trades_db as trades_db_mod
-
-    monkeypatch.setattr(ms, "MEMORY_ROOT", tmp_path)
-    monkeypatch.setattr(trades_db_mod, "TradesDB", _FakeTradesDB)
-    date = datetime.now().strftime("%Y-%m-%d")
-    monkeypatch.setattr(_FakeTradesDB, "_TRADES", [
-        _bt(f"{date}T09:00:00", 1), _bt(f"{date}T10:30:00", 2)], raising=False)
-    d = tmp_path / ".committee" / date
-    d.mkdir(parents=True)
-    (d / "GC_F.md").write_text(
-        f"# Committee: 伦敦金\n\n**Date**: {date}\n**Symbol**: GC=F\n**Run at**: {date}T10:00:00\n"
-        f"**Verdict**: ACCUMULATE (confidence 0.70)\n**Suggested allocation CNY**: 1,000\n",
-        encoding="utf-8",
-    )
-    got = next(x for x in list_decisions(days=30) if x["decision_id"] == f"{date}/GC=F")
-    assert [t["id"] for t in got["matched_trades"]] == [2]
-    assert got["executed"] is True
+    matched = decision_trade_evidence(trades, did, day, symbol, "TRIM")["matched_trades"]
+    assert [t["id"] for t in matched] == [3]
+    assert decision_trade_evidence(trades[:1], did, day, symbol, "TRIM")["matched_trades"] == []
+    assert decision_trade_evidence(trades, did, day, symbol, "HOLD")["matched_trades"] == []
 
 
 def test_vid_matches_legacy_transcript_path():
@@ -172,9 +101,10 @@ def test_vid_matches_legacy_transcript_path():
                             "2026-07-03/GC=F", "2026-07-03", "GC=F")
 
 
-def test_record_execution_concurrent_no_double_append(tmp_path):
+def test_record_execution_concurrent_no_double_append(monkeypatch, tmp_path):
     """并发相同重放只落一行（ADR-016 原子幂等闸，review finding #9）。"""
     from concurrent.futures import ThreadPoolExecutor
+    _legacy(monkeypatch, tmp_path)
     p = tmp_path / "e.jsonl"
 
     def w(_):
@@ -192,11 +122,17 @@ class _FakeTradesDB:
     """免碰真实 db/trades.db —— list_decisions() 内部 `TradesDB()` 局部 import，
     patch 源模块属性即可让每次调用都拿到这个假类。trades 内容由测试用例注入。"""
 
-    def __init__(self, *a, **kw):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
         pass
 
     def list_trades(self, limit=10000):
         return list(self._TRADES)
+
+    def get_trade(self, ref):
+        return next((t for t in self._TRADES if t["id"] == ref), None)
 
 
 def test_list_decisions_end_to_end_seeded_ledger(monkeypatch, tmp_path):
@@ -320,10 +256,8 @@ def test_history_as_trades_shapes_and_filters():
     assert got[1]["ts"] == "2026-07-03T10:00:01+08:00"  # ts_origin（本地时区）优先
 
 
-def test_list_decisions_matches_agent_buy_from_portfolio_history(monkeypatch, tmp_path):
-    """MCP / CLI 的 buy 走 PortfolioManager.buy → 只写 memory/portfolio_history.jsonl、
-    不写 trades.db。wiki 20 承诺的"7 天内同标的同向成交自动匹配"必须对这条路径成立——
-    此前 list_decisions 只读 TradesDB，agent 记的成交永远 executed=None。"""
+def test_list_decisions_does_not_infer_feedback_or_execution_from_portfolio_history(monkeypatch, tmp_path):
+    """A same-day agent purchase carries no decision link."""
     import openinvest.core.memory_store as ms
     import openinvest.db.trades_db as trades_db_mod
     from openinvest.core.portfolio_manager import PortfolioManager
@@ -350,10 +284,10 @@ def test_list_decisions_matches_agent_buy_from_portfolio_history(monkeypatch, tm
     PortfolioManager(store).buy(sym, 2, 500.0, currency="CNY", kind="metal", unit_label="克", source="mcp")
 
     got = next(d for d in list_decisions(days=30) if d["decision_id"] == f"{date}/{sym}")
-    assert got["executed"] is True
-    assert [(t["direction"], t["units"], t["price"], t["status"]) for t in got["matched_trades"]] == [
-        ("BUY", 2, 500.0, "executed")]
-    assert str(got["matched_trades"][0]["id"]).startswith("history:")
+    assert got["executed"] is None
+    assert got["execution_evidence"] == "unknown"
+    assert got["feedback_status"] == "no_response"
+    assert got["matched_trades"] == []
 
     # 反向：补录已有持仓不算执行——同一天另一个 ACCUMULATE 标的只有 existing_position 记录 → 不匹配
     (committee_dir / "AAPL.md").write_text(
@@ -377,3 +311,259 @@ def test_list_decisions_matches_agent_buy_from_portfolio_history(monkeypatch, tm
                                 source_type="external_funding")
     ndq = next(d for d in list_decisions(days=30) if d["decision_id"] == f"{date}/NDQ.AX")
     assert ndq["executed"] is None and ndq["matched_trades"] == []
+
+
+def _seal(root, day, stamp):
+    from uuid import uuid4
+    from openinvest.core.decision_evidence import _write_once, record_decision
+
+    context = uuid4().hex
+    raw = {"cio_memo": stamp}
+    final = {"verdict": "BUY", "confidence": 0.65}
+    ref = record_decision(root, "GC=F", raw, final, {}, context_id=context)
+    text = (MD.replace("2026-07-03", day).replace("HOLD", "BUY")
+            + f"\n**Run at**: {day}T{stamp}\n\n## Input Health\n\n```json\n"
+            + json.dumps(ref) + "\n```\n")
+    path = root / ".evidence/transcripts" / f"{ref['decision_id']}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    _write_once(path.with_suffix(".json"), {"text": text})
+    return ref, text
+
+
+def test_same_day_seals_keep_feedback_outcomes_and_execution_on_the_right_run(monkeypatch, tmp_path):
+    from openinvest.core import memory_store as ms
+    from openinvest.core.decision_ledger import decisions_view, explain_decision, record_feedback
+    from openinvest.db import trades_db
+
+    monkeypatch.setattr(ms, "MEMORY_ROOT", tmp_path)
+    monkeypatch.setattr(trades_db, "TradesDB", _FakeTradesDB)
+    day = (datetime.now() - timedelta(days=14)).date().isoformat()
+    first, text1 = _seal(tmp_path, day, "10:00:00")
+    first_id = first["decision_id"]
+    legacy = f"{day}/GC=F"
+    # Before a second run the old key resolves to the immutable ID, which survives a rerun.
+    feedback = record_feedback(legacy, "accepted", context_id=first["context_id"], display_confirmed=True)
+    assert feedback["decision_id"] == first_id
+
+    second, text2 = _seal(tmp_path, day, "14:00:00")
+    second_id = second["decision_id"]
+    # Only the latest mutable transcript survives; both sealed versions still count.
+    folder = tmp_path / ".committee" / day
+    folder.mkdir(parents=True)
+    (folder / "GC_F.md").write_text(text2)
+    (folder / "GC_F_path.json").write_text('{"p_up": 0.4}')
+    trade = {"ts": day, "direction": "BUY", "symbol": "GC=F", "status": "executed", "units": 1}
+    monkeypatch.setattr(_FakeTradesDB, "_TRADES", [
+        {**trade, "id": 11, "verdict_id": legacy},
+        {**trade, "id": 12, "verdict_id": second_id},
+        {**trade, "id": 13},
+    ], raising=False)
+
+    record_feedback(first_id, "partially_accepted", reason="cost")
+    with pytest.raises(ValueError, match="ambiguous"):
+        record_execution(legacy, True)
+    with pytest.raises(ValueError, match="context_id"):
+        record_feedback(second_id, "declined", context_id=first["context_id"])
+    journal = tmp_path / ".dreams" / "executions.jsonl"
+    with journal.open("a") as stream:
+        stream.write(json.dumps({"decision_id": legacy, "executed": False}) + "\n")
+    reviews = [{"date": day, "asset": "GC=F", "source": "live", "actual_returns": {"30d": n},
+                "input_health": r} for r, n in [(first, 2.4), (second, 1.1), ({}, 999)]]
+    (journal.parent / "verdict_review.jsonl").write_text("".join(json.dumps(r) + "\n" for r in reviews))
+
+    later, earlier = list_decisions()
+    assert earlier["decision_id"] == first_id and earlier["context_id"] == first["context_id"]
+    assert earlier["executed"] is None and earlier["matched_trades"] == []
+    assert earlier["execution_evidence"] == "unknown" and earlier["display_confirmed"] is True
+    assert earlier["feedback_status"] == "partially_accepted" and earlier["feedback"]["reason"] == "cost"
+    assert earlier["outcome"]["actual_returns"] == {"30d": 2.4}
+    assert later["decision_id"] == second_id and later["context_id"] == second["context_id"]
+    assert later["feedback_status"] == "no_response" and later["display_confirmed"] is None
+    assert later["executed"] is True and later["execution_evidence"] == "self_reported"
+    assert [t["id"] for t in later["matched_trades"]] == [12]
+    assert later["outcome"]["actual_returns"] == {"30d": 1.1}
+    assert "ambiguous" in explain_decision(legacy)["error"]
+    replay = explain_decision(first_id)
+    assert replay["transcript_markdown"] == text1 and replay["path_snapshot"] is None
+    assert replay["raw_proposal"] == {"cio_memo": "10:00:00"}
+    assert replay["validated_proposal"]["verdict"] == "BUY"
+    assert decisions_view()["summary"]["adoption_denominator"] == 1
+
+
+def test_absent_execution_stays_unknown_after_expiry_and_read_errors_propagate(monkeypatch, tmp_path):
+    from openinvest.db import trades_db
+
+    day = (datetime.now() - timedelta(days=20)).date().isoformat()
+    _legacy(monkeypatch, tmp_path, day)
+    path = tmp_path / ".committee" / day / "GC_F.md"
+    path.write_text(path.read_text().replace("HOLD", "TRIM"))
+    monkeypatch.setattr(trades_db, "TradesDB", _FakeTradesDB)
+    monkeypatch.setattr(_FakeTradesDB, "_TRADES", [], raising=False)
+    decision, = list_decisions()
+    assert decision["executed"] is None and decision["execution_evidence"] == "unknown"
+    assert decision["feedback_status"] == "no_response"
+    record_execution(decision["decision_id"], False)
+    decision, = list_decisions()
+    assert decision["executed"] is False and decision["execution_evidence"] == "self_reported"
+    assert decision["feedback_status"] == "no_response"
+
+    def broken_read(self, limit):
+        raise OSError("trades unavailable")
+
+    monkeypatch.setattr(_FakeTradesDB, "list_trades", broken_read)
+    with pytest.raises(OSError, match="trades unavailable"):
+        list_decisions()
+
+
+def test_mismatched_seal_fails_loudly(monkeypatch, tmp_path):
+    from openinvest.core.decision_ledger import resolve_decision
+
+    day = datetime.now().date().isoformat()
+    ref, _ = _seal(tmp_path, day, "10:00:00")
+    path = tmp_path / ".evidence/decisions" / f"{ref['decision_id']}.json"
+    record = json.loads(path.read_text())
+    record["payload"]["context_id"] = "0" * 32
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="integrity"):
+        resolve_decision(tmp_path, ref["decision_id"])
+
+
+def test_legacy_symbol_without_header_resolves_consistently_and_rejects_stem_collisions(monkeypatch, tmp_path):
+    from openinvest.core.decision_ledger import record_feedback
+    from openinvest.db import trades_db
+
+    day = datetime.now().date().isoformat()
+    _legacy(monkeypatch, tmp_path, day)
+    md = tmp_path / ".committee" / day / "GC_F.md"
+    md.write_text(md.read_text().replace("**Symbol**: GC=F\n", ""))
+    monkeypatch.setattr(trades_db, "TradesDB", _FakeTradesDB)
+    monkeypatch.setattr(_FakeTradesDB, "_TRADES", [{"id": 1, "symbol": "GC=F"}], raising=False)
+    decision, = list_decisions()
+    assert decision["decision_id"] == f"{day}/GC=F"
+    record_feedback(decision["decision_id"], "deferred")
+    assert list_decisions()[0]["feedback_status"] == "deferred"
+
+    _FakeTradesDB._TRADES.append({"id": 2, "symbol": "GC.F"})
+    decision, = list_decisions()
+    assert decision["decision_id"] is None and decision["feedback_status"] == "no_response"
+    with pytest.raises(ValueError):
+        record_feedback(f"{day}/GC_F", "accepted")
+
+
+def test_shared_old_trade_id_cannot_evidence_two_decisions(monkeypatch, tmp_path):
+    from openinvest.db import trades_db
+
+    days = [(datetime.now() - timedelta(days=n)).date().isoformat() for n in (1, 2)]
+    for day in days:
+        _legacy(monkeypatch, tmp_path, day)
+        md = tmp_path / ".committee" / day / "GC_F.md"
+        md.write_text(md.read_text().replace("HOLD", "BUY"))
+    journal = tmp_path / ".dreams/executions.jsonl"
+    journal.parent.mkdir()
+    journal.write_text("".join(json.dumps({"decision_id": f"{d}/GC=F",
+                                           "executed": True, "trade_ids": [42]}) + "\n" for d in days))
+    monkeypatch.setattr(trades_db, "TradesDB", _FakeTradesDB)
+    monkeypatch.setattr(_FakeTradesDB, "_TRADES", [{"id": 42, "symbol": "GC=F", "direction": "BUY",
+                                                    "status": "executed"}], raising=False)
+    for row in list_decisions():
+        assert row["execution_evidence"] == "ambiguous" and row["executed"] is None
+        assert row["matched_trades"] == [] and row["feedback_status"] == "no_response"
+
+
+def test_current_copy_wins_when_run_timestamps_tie(monkeypatch, tmp_path):
+    from openinvest.core.decision_ledger import decision_transcripts
+
+    day = datetime.now().date().isoformat()
+    first, text = _seal(tmp_path, day, "10:00:00")
+    _seal(tmp_path, day, "10:00:00")
+    folder = tmp_path / ".committee" / day
+    folder.mkdir(parents=True)
+    (folder / "GC_F.md").write_text(text)
+    assert decision_transcripts(tmp_path)[0]["decision_id"] == first["decision_id"]
+
+
+def test_report_on_legacy_transcript_survives_archiving_without_following_replacement(monkeypatch, tmp_path):
+    from openinvest.core.decision_ledger import record_feedback
+    from openinvest.db import trades_db
+
+    day = datetime.now().date().isoformat()
+    _legacy(monkeypatch, tmp_path, day)
+    monkeypatch.setattr(trades_db, "TradesDB", _FakeTradesDB)
+    monkeypatch.setattr(_FakeTradesDB, "_TRADES", [], raising=False)
+    did = f"{day}/GC=F"
+    receipt = record_feedback(did, "declined", reason="cost")
+    original = tmp_path / ".committee" / day / "GC_F.md"
+    old = original.read_text()
+    ref, new = _seal(tmp_path, day, "10:00:00")
+    original.write_text(new)
+    current, = list_decisions()
+    assert current["decision_id"] == ref["decision_id"] and current["feedback_status"] == "no_response"
+    archived = original.parent / "runs/GC_F_090000.md"
+    archived.parent.mkdir()
+    archived.write_text(old)
+    current, prior = list_decisions()
+    assert current["decision_id"] == ref["decision_id"] and current["feedback_status"] == "no_response"
+    assert prior["feedback_status"] == "declined" and prior["feedback"] == receipt
+
+
+def test_explanation_binds_retired_plan_and_recorded_quality_to_exact_archived_run(tmp_path, monkeypatch):
+    from openinvest.core import memory_store
+    from openinvest.core.decision_ledger import explain_decision
+    from openinvest.core.evidence_eligibility import digest
+
+    ident = "b" * 32
+    monkeypatch.setattr(memory_store, "MEMORY_ROOT", tmp_path)
+    parent = {"decision_id": ident, "symbol": "GC=F", "context_id": "c" * 32,
+              "recorded_at": "2026-07-03T09:00:00+00:00", "origin": "prospective",
+              "validated_proposal": {"verdict": "HOLD", "decision_status": "REVIEW_REQUIRED"}}
+    health = {"decision_id": ident, "target_symbol": "GC=F", "context_id": parent["context_id"],
+              "evidence_sha256": digest(parent)}
+    run = MD + '\n## Input Health\n```json\n' + json.dumps(health) + '\n```\n'
+    md = tmp_path / ".committee/2026-07-03/GC_F.md"
+    md.parent.mkdir(parents=True)
+    def seal(folder, payload):
+        path = tmp_path / ".evidence" / folder / f"{ident}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"schema": 1, "sha256": digest(payload), "payload": payload}))
+
+    def save_text(text):
+        md.write_text(text)
+        seal("transcripts", {"text": text})
+        (tmp_path / ".evidence/transcripts" / f"{ident}.md").write_text(text)
+
+    save_text(run)
+    seal("decisions", parent)
+    state = tmp_path / ".state/review_plan_risk_GC_F.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"symbol": "GC=F", "purpose": "risk", "evidence_id": ident,
+                                 "state": "retired_audit_only"}))
+    value = explain_decision("2026-07-03/GC=F")
+    assert value["scope"] == "historical_replay" and value["current_advice_evaluated"] is False
+    assert value["live_monitoring_checked"] is False
+    evidence = value["historical_evidence"]
+    assert evidence["recorded_status"] == "REVIEW_REQUIRED"
+    assert evidence["review_plans"] == {"review": "no_matching_record", "risk": "recorded_retired_audit_only"}
+    state_text = state.read_text()
+    state.write_text(state_text.replace("retired_audit_only", "triggered"))
+    assert explain_decision("2026-07-03/GC=F")["historical_evidence"]["review_plans"]["risk"] == "recorded_triggered"
+    state.write_text(state_text)
+    state.write_text(state.read_text().replace("retired_audit_only", "active"))
+    assert explain_decision("2026-07-03/GC=F")["historical_evidence"]["review_plans"]["risk"] == "unverified"
+    state.write_text(state.read_text().replace(ident, "a" * 32))
+    assert explain_decision("2026-07-03/GC=F")["historical_evidence"]["review_plans"]["risk"] == "no_matching_record"
+    md.write_text(run + "\nEdited or mismatched transcript.")
+    replay = explain_decision(ident)
+    assert replay["transcript_markdown"] == run
+    assert replay["historical_evidence"]["binding"] == "sealed_historical_record"
+
+    # Self-consistent replacement of the decision file is not the decision sealed by this transcript.
+    save_text(run)
+    seal("decisions", {**parent, "validated_proposal": {"verdict": "HOLD", "decision_status": "READY"}})
+    assert explain_decision(ident)["status"] == "error"
+    seal("decisions", parent)
+    for text in (run.replace("evidence_sha256", "legacy_without_anchor"),
+                 run.replace("2026-07-03", "2026-07-04"), run.replace("**Symbol**: GC=F", "**Symbol**: XYZ"),
+                 run.replace(parent["context_id"], "d" * 32)):
+        save_text(text)
+        assert explain_decision("2026-07-03/GC=F")["status"] == "error"

@@ -16,7 +16,7 @@ import logging
 import os
 import shutil
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
@@ -92,6 +92,26 @@ def _get_last_close(
     return price, age_days
 
 
+def _recent_gold_market_reference():
+    """A witnessed futures price can support analysis when the CNY/g estimate is unavailable."""
+    from openinvest.services.position_facts import build_market_reference
+    from openinvest.utils.market_observation import observation_now, utc_time
+
+    try:
+        frame = get_history_data("GC=F", "5d")
+        if frame is None or frame.empty or "Close" not in frame:
+            return None
+        now = observation_now()
+        reference = build_market_reference("GC=F", frame=frame, current_price=frame["Close"].iloc[-1], as_of=now)
+        stamp = utc_time(reference.get("asof"))
+        if (reference["status"] == "qualified" and reference["unit"] == "oz" and reference["currency"] == "USD"
+                and stamp is not None and timedelta(0) <= now - stamp < timedelta(days=1)):
+            return reference
+    except (AttributeError, KeyError, ValueError, TypeError, IndexError, RuntimeError, OSError) as exc:
+        log.info("Gold futures market reference unavailable: %s", type(exc).__name__)
+    return None
+
+
 def _format_staleness(label: str, age_days: Optional[int]) -> str:
     """告警文本委托给 daily_report_builder（见 ADR-005）"""
     return format_staleness_warning(label, age_days, get_stale_threshold_days())
@@ -105,9 +125,11 @@ def _portfolio_summary(
     pm: PortfolioManager,
     total_assets: float,
     current_prices: Dict[str, float],
+    gold_reference=None,
 ) -> str:
     """用户上下文文本（基准币种），委托给 daily_report_builder（见 ADR-005）"""
-    return portfolio_summary_text(pm, total_assets, current_prices)
+    return portfolio_summary_text(pm, total_assets, current_prices,
+                                  gold_reference=gold_reference, gold_reference_with_offset=True)
 
 
 # 独立 challenge 用的第二意见 CLI，按优先级探测（agy 优先——各家 CLI 更替快，
@@ -266,8 +288,8 @@ def run(send_email: bool = True, include_report: bool = False, *, max_debate_rou
     for asset_cfg in target_assets:
         sym = str(asset_cfg.get("symbol", ""))
         kind = str(asset_cfg.get("kind", ""))
-        if not sym or kind == "metal":
-            # 金属下面单独处理（gold_price.py 含点差反推）
+        if not sym or sym == "GC=F" or kind == "metal":
+            # GC=F 的 USD/oz 不能作为人民币克持仓的估值。旧配置可能没有 kind。
             continue
         price, age = _get_last_close(sym, sym)
         asset_freshness[sym] = _classify_freshness(price, age)
@@ -327,31 +349,33 @@ def run(send_email: bool = True, include_report: bool = False, *, max_debate_rou
     # asset_freshness["GC=F"]="fresh"：真实资产全 missing 时 all(deadly) 被它
     # 搅成 False，陈旧数据硬熔断失效，发出零 committee 的报告（CR 命中）。
     snap = get_gold_snapshot(offset_pct=gold_offset) if has_gold else None
+    market_only = None
     if not has_gold:
         gold_now = 0.0
     elif snap is None:
-        asset_freshness["GC=F"] = "missing"
-        store.dream_event({"phase": "price_fetch_failed", "symbol": "GC=F", "date": today})
-        # yfinance + DB 兜底全失败时跳过黄金 committee
-        skipped_assets.add("GC=F")
         gold_now = 0.0
-        data_warnings.append(
-            "\n⚠️ **黄金现货今日无法获取**（yfinance 实时 + DB 兜底全失败），"
-            "本次跳过黄金 committee 分析。"
-        )
+        market_only = _recent_gold_market_reference()
+        if market_only:
+            asset_freshness["GC=F"] = "fresh" if market_only["is_fresh"] else "stale"
+            store.dream_event({"phase": "gold_valuation_unavailable", "symbol": "GC=F", "date": today})
+            data_warnings.append(
+                f"\n黄金人民币克价估值不可用。GC=F 美元/盎司市场参考时点为 {market_only['asof']}，"
+                "可分析市场方向；银行报价、账户盈亏与执行数量待核。"
+            )
+        else:
+            asset_freshness["GC=F"] = "missing"
+            store.dream_event({"phase": "price_fetch_failed", "symbol": "GC=F", "date": today})
+            skipped_assets.add("GC=F")
+            data_warnings.append("\n黄金克价和可核期货行情均不可用，本次跳过黄金委员会。")
     else:
-        gold_now = snap.bank_cny_per_gram  # 含浙商点差的克价，与用户成本同口径
-        # snap.is_stale 表示走了 DB 兜底，没有具体 age_days；保守按 stale 标
-        # （硬熔断关心的是"全部都崩"，单 stale 不会触发；想拿到准确 age_days
-        # 需要扩 GoldSnapshot dataclass，过度工程暂跳过）
+        gold_now = snap.bank_cny_per_gram  # 人民币克价估算，包含用户配置的渠道偏移。
         asset_freshness["GC=F"] = "stale" if snap.is_stale else "fresh"
         if snap.is_stale:
-            # DB 兜底返回的是陈旧数据，告知 LLM 不要假装是今天的市场
-            store.dream_event({"phase": "gold_price_stale_fallback", "date": today})
-            data_warnings.append(
-                "\n⚠️ **黄金价格来自 DB 兜底（非实时）**：yfinance 今日不可达，"
-                "估值用最近一次成功拉取的价格。请在结论里明确标注'基于陈旧数据'。"
-            )
+            cached = (getattr(snap, "source_observation", {}) or {}).get("provider") == "cached_futures_fx"
+            phase = "gold_price_stale_fallback" if cached else "gold_reference_not_live"
+            store.dream_event({"phase": phase, "date": today})
+            basis = "采用最近缓存的期货和汇率" if cached else "期货与汇率未同时取得可核实时报价"
+            data_warnings.append(f"\n黄金人民币克价仅作估值参考（{basis}），渠道实际买卖价待核。")
 
     # ================================================================
     # 硬熔断 (P0-6)：所有 target_asset 价格全废 → daily_report 整个跳过
@@ -424,7 +448,8 @@ def run(send_email: bool = True, include_report: bool = False, *, max_debate_rou
         pm, current_prices, _base, exclude=tuple(skipped_assets))
     data_warnings.extend(_value_warnings(value_status))
 
-    portfolio_summary = _portfolio_summary(pm, total_assets, current_prices)
+    summary_sources = (snap,) if snap is not None and "GC=F" in current_prices else ()
+    portfolio_summary = _portfolio_summary(pm, total_assets, current_prices, *summary_sources)
     # 邮件正文的总资产仍按人民币展示，基准币种化在第 2 步（展示层）
     total_assets_cny = total_assets if _base == "CNY" else total_portfolio_value(
         pm, current_prices, "CNY", exclude=tuple(skipped_assets))[0]
@@ -514,6 +539,7 @@ def run(send_email: bool = True, include_report: bool = False, *, max_debate_rou
     # 3) Gemini 第二意见（综合所有资产 verdicts）
     from openinvest.jobs.daily_report_builder import qualification_note
     from openinvest.core.decision_evidence import advice_qualified
+    from openinvest.core.holder_direction import direction_projection
     review_blocked={sym for sym,entry in asset_committees.items() if qualification_note(entry["verdict"])}
     cio_memos_combined = "\n\n".join([
         f"### {a.get('display_name', a['symbol'])} ({a['symbol']})\n"
@@ -521,7 +547,12 @@ def run(send_email: bool = True, include_report: bool = False, *, max_debate_rou
         for a in target_assets
         if a["symbol"] not in skipped_assets and a["symbol"] in asset_committees and a["symbol"] not in review_blocked
     ])
-    gold_snapshot_text = format_gold_report(snap) if snap else "黄金数据获取失败"
+    if snap is not None:
+        gold_snapshot_text = format_gold_report(snap)
+    elif market_only:
+        gold_snapshot_text = f"黄金人民币克价估值不可用；GC=F 期货市场参考时点 {market_only['asof']}。"
+    else:
+        gold_snapshot_text = "黄金数据获取失败"
     # 2026-05-19 修复：market_snapshot 持久化段（line 455）引用 macro_data_report
     # 但之前从未赋值，NameError。补一行从 get_macro_data() 拉，给 daily/<date>.md
     # 的 market_snapshot section 用（跟 cron 邮件的 macro view 是同源数据）。
@@ -744,6 +775,7 @@ def run(send_email: bool = True, include_report: bool = False, *, max_debate_rou
                 "decision_status":r["verdict"].get("decision_status","legacy_unverified"),
                 "reasoning_review":r["verdict"].get("reasoning_review") or {"status":"not_provided"},
                 "current_advice_valid":advice_qualified(r["verdict"]),
+                "holder_direction_display":direction_projection(r["verdict"],personal_only=True),
                 "decision_id":r["verdict"].get("decision_id"),
             }
             for sym, r in asset_committees.items()

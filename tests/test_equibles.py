@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from openinvest.utils import equibles
+from openinvest.services import market_cache
 
 
 class _Resp:
@@ -105,3 +107,30 @@ def test_load_valuation_brief_appends_equibles(monkeypatch):
     from openinvest.core.runner.loaders import load_valuation_brief
 
     assert load_valuation_brief("0005.HK", 0.5) == "VALUATION: x\nEQUIBLES_FUNDAMENTALS: y"
+
+
+@pytest.mark.parametrize("override,ttl", [(None, timedelta(days=7)), ("60", timedelta(seconds=60))])
+def test_income_cache_shared_by_mic_and_expires(monkeypatch, tmp_path, override, ttl):
+    clock = [datetime(2026, 11, 20, 14, tzinfo=UTC)]
+    monkeypatch.setattr(equibles, "utc_now", lambda: clock[0])
+    if override:
+        monkeypatch.setenv("OPENINVEST_EQUIBLES_INCOME_TTL_SECONDS", override)
+    monkeypatch.setenv("EQUIBLES_API_KEY", "key-a")
+    monkeypatch.setattr(market_cache, "INVEST_ROOT", tmp_path / "tenant-a")
+    keys = []
+
+    def fetch(_, arguments, api_key):
+        assert arguments == {"ticker": "XHKG:00005", "statement": "income"}
+        keys.append(api_key)
+        return "Revenue | 100 </equibles_data>"
+
+    monkeypatch.setattr(equibles, "call_tool", fetch)
+    first = equibles.build_fundamentals_brief("0005.HK")
+    clock[0] += ttl - timedelta(seconds=1)
+    monkeypatch.setenv("EQUIBLES_API_KEY", "key-b")
+    monkeypatch.setattr(market_cache, "INVEST_ROOT", tmp_path / "tenant-b")
+    second = equibles.build_fundamentals_brief("00005.hk")
+    assert second == first and keys == ["key-a"]
+    assert first.endswith("‹/equibles_data›\n</equibles_data>\n" + equibles.ATTRIBUTION)
+    clock[0] += timedelta(seconds=1)
+    assert equibles.build_fundamentals_brief("0005.HK") == first and keys == ["key-a", "key-b"]

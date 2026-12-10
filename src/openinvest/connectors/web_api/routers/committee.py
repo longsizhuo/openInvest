@@ -25,7 +25,7 @@ from openinvest.connectors.web_api.models import (
 )
 
 log = logging.getLogger("web_api")
-from openinvest.core.memory_store import _now_iso
+from openinvest.core.memory_store import MemoryStore, _now_iso
 
 router = APIRouter()
 
@@ -110,11 +110,64 @@ from openinvest.connectors.state_bus import (
 )
 
 
+def _require_next_bank_request(
+    source_request_id: str, symbols: Optional[List[str]], event_ids: Optional[List[str]]
+) -> None:
+    from openinvest.core.decision_evidence import utc_now
+    from openinvest.services.agent_queue import pending_committee_items
+    from openinvest.services.review_plans import _BANK_GOLD_SYMBOL, _key, _next_bank_review_deadline, plan_notice_current
+
+    unavailable = "Bank of Taiwan next-posting request is expired, superseded, or unavailable"
+    if symbols != [_BANK_GOLD_SYMBOL] or event_ids:
+        raise ValueError("Bank of Taiwan next-posting request requires its exact symbol and no event IDs")
+    store = MemoryStore()
+    if (store.data_root / "integrity/restore_pending.json").exists():
+        raise ValueError(unavailable)
+    matches = [
+        request
+        for group in pending_committee_items(now=utc_now(), memory_root=store.root)
+        if group["symbol"] == _BANK_GOLD_SYMBOL
+        for request in group["requests"]
+        if request["id"] == source_request_id
+    ]
+    if len(matches) != 1:
+        raise ValueError(unavailable)
+    request = matches[0]
+    if request.get("bank_cost_review") is True:
+        from openinvest.services.bank_cost_opportunity import request_current
+        if (request.get("symbols") != symbols or request.get("event_ids") != []
+                or not request_current(store, request.get("source_notification_id"), now=utc_now())):
+            raise ValueError("Bank of Taiwan book-cost review is expired, superseded, or unavailable")
+        return
+    source = request.get("plan_source")
+    deadline = request.get("valid_until")
+    bindings = source.get("plan_bindings") if isinstance(source, dict) else None
+    if not isinstance(bindings, list) or len(bindings) != 1 or not isinstance(bindings[0], dict):
+        raise ValueError(unavailable)
+    purpose = bindings[0].get("purpose")
+    if purpose not in ("review", "reassessment"):
+        raise ValueError(unavailable)
+    current = store.state_get(_key(_BANK_GOLD_SYMBOL, purpose)) or {}
+    spec = current.get("spec") or {}
+    trigger = current.get("trigger_observation") or {}
+    if (request.get("symbols") != symbols or request.get("event_ids") != []
+            or source.get("plan_causes") != [[current.get("plan_id"), "triggered"]]
+            or not re.fullmatch(r"[0-9a-f]{64}", request.get("source_notification_id") or "")
+            or type(deadline) not in (int, float)
+            or spec.get("next_bank_posting") is not True
+            or trigger.get("evidence_mode") != "live"
+            or not plan_notice_current(store, source, now=utc_now())
+            or deadline != _next_bank_review_deadline(spec, trigger["quote"]).timestamp()
+            or utc_now().timestamp() >= deadline):
+        raise ValueError(unavailable)
+
+
 def _run_committee_task(
     task_id: str,
     symbols: Optional[List[str]],
     max_rounds: int,
     event_ids: Optional[List[str]] = None,
+    source_request_id: Optional[str] = None,
 ) -> None:
     """v3 真并行：多资产同时跑，共享 macro_view，progress 实时推 status.json
 
@@ -132,6 +185,8 @@ def _run_committee_task(
     audit_meta = _build_audit_meta(task_id, symbols, max_rounds)
     if event_ids:
         audit_meta["triggered_by_event_ids"] = event_ids
+    if source_request_id is not None:
+        audit_meta["source_request_id"] = source_request_id
     try:
         meta_path = _committee_meta_path(task_id)
         meta_path.parent.mkdir(parents=True, exist_ok=True)
@@ -155,6 +210,14 @@ def _run_committee_task(
     try:
         from openinvest.core.committee_runner import run_committee_session
 
+        model_options = {}
+        if source_request_id is not None:
+            def before_model() -> None:
+                _require_next_bank_request(source_request_id, symbols, event_ids)
+
+            before_model()
+            model_options["before_model"] = before_model
+
         # 三路径统一架构：所有跨资产 macro 共享 + event_brief 召回/翻译 + 并行
         # dispatch 都在 run_committee_session 内部一处实现，避免跟 Cron/Skill 漂移。
         # 历史：之前这里 90 行手搓的 orchestrator 跟 daily_report 复制了一份，
@@ -171,6 +234,7 @@ def _run_committee_task(
             max_debate_rounds=max_rounds,
             progress_callback=on_progress,
             event_ids=event_ids,
+            **model_options,
         )
         symbols = session["symbols"]
         results = session["asset_committees"]
@@ -227,7 +291,7 @@ def _run_committee_task(
                     by_asset=summary,
                     event_ids=event_ids,
                 )
-                log.info(f"committee {task_id} 事件触发 → verdict 邮件已发")
+                log.info("committee %s 事件触发后的结果已交给通知对账", task_id)
             except Exception as e:  # noqa: BLE001  邮件失败不能阻断任务/状态
                 log.warning(
                     f"committee {task_id} verdict 邮件发送失败: {type(e).__name__}: {e}"
@@ -276,6 +340,7 @@ def committee_run(body: CommitteeRunRequest = Body(default=CommitteeRunRequest()
             "symbols": body.symbols,
             "max_rounds": body.max_debate_rounds,
             "event_ids": body.event_ids,
+            **({"source_request_id": body.source_request_id} if body.source_request_id is not None else {}),
         },
         daemon=True,
         name=f"committee-{task_id}",
@@ -298,7 +363,67 @@ def committee_status(task_id: str) -> CommitteeStatusResponse:
     # 兜底未写入字段，避免 Pydantic validation 失败
     status.setdefault("task_id", task_id)
     status.setdefault("started_at", _now_iso())
-    return CommitteeStatusResponse(**status)
+    return CommitteeStatusResponse(**_status_for_display(status))
+
+
+def _status_for_display(status):
+    result = status.get("result") or {}
+    rows = result.get("by_asset") or {}
+    if rows:
+        display_rows = {symbol: _result_for_display(symbol, row) for symbol, row in rows.items()}
+        return {**status, "result": {**result, "by_asset": display_rows}}
+    return status
+
+
+def _result_for_display(symbol, row):
+    from openinvest.core.decision_evidence import context_rejection_reason
+    from openinvest.core.holder_direction import current_public_verdict, entry_quote_condition_declared, public_verdict
+    from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
+
+    verdict = row.get("verdict")
+    if not isinstance(verdict, dict):
+        return row
+    conditional_entry = entry_quote_condition_declared(verdict)
+    decision_id = verdict.get("decision_id")
+    native_decision = (symbol == _BANK_GOLD_SYMBOL and isinstance(decision_id, str)
+                       and re.fullmatch(r"[a-f0-9]{32}", decision_id))
+    context_rejected = context_rejection_reason(verdict)
+    if not (context_rejected or conditional_entry or native_decision):
+        return row
+
+    if context_rejected:
+        public = public_verdict(verdict)
+    elif conditional_entry:
+        public = current_public_verdict(MemoryStore().root, symbol, verdict)
+    else:
+        from openinvest.core.decision_evidence import current_decision, review_plan_parent_qualified
+
+        root = MemoryStore().root
+        if current_decision(root, verdict, symbol, verdict=verdict, purpose="display"):
+            public = public_verdict(verdict)
+            if public is verdict:
+                return row
+        elif (review_plan_parent_qualified(verdict, "reassessment")
+              and current_decision(root, verdict, symbol, verdict=verdict, purpose="completion")):
+            from openinvest.core.committee_runner import decision_display_memo
+
+            public = public_verdict(verdict)
+            public["cio_memo"] = decision_display_memo(verdict, "", {})
+        else:
+            from openinvest.capabilities.committee.i18n import bilingual
+
+            public = public_verdict(verdict, current=False)
+            public["cio_memo"] = bilingual(
+                "这次分析的依据已失效或无法核验。当前没有可执行建议。",
+                "The evidence for this analysis has expired or could not be verified. No current advice is available.",
+            )
+    display = {**row, "verdict": public, "cio_memo": public.get("cio_memo", ""),
+               "confidence_lookup": None, "debate_meta": None}
+    if "current_advice_valid" in display:
+        display["current_advice_valid"] = False
+    if "current_direction_valid" in display:
+        display["current_direction_valid"] = bool(public.get("holder_direction_display"))
+    return display
 
 
 @router.get("/api/committee/{task_id}/view", response_class=HTMLResponse, tags=["committee"])
@@ -363,13 +488,24 @@ def committee_status_view(task_id: str) -> HTMLResponse:
     found_any = False
     for sym in symbols:
         asset_blocks = []
-        verdict = (by_asset.get(sym) or {}).get("verdict")
+        original = by_asset.get(sym) or {}
+        display = _result_for_display(sym, original)
+        verdict = display.get("verdict")
         if verdict:
-            asset_blocks.append(render_verdict_tile(verdict, confidence_display(verdict, lookup)))
+            tile = verdict if display is original else {**verdict, "alloc_cny": None}
+            asset_blocks.append(render_verdict_tile(tile, confidence_display(tile, lookup)))
 
         safe_sym = safe_symbol(sym)
         md_path = COMMITTEE_DIR / date / f"{safe_sym}.md"
-        transcript = _defang(md_path.read_text(encoding="utf-8")) if md_path.exists() else ""
+        if display is not original:
+            from openinvest.capabilities.committee.i18n import bilingual
+
+            transcript = _defang(display["cio_memo"] or bilingual(
+                "此前的条件式加仓依据已失效或未通过当前核验。",
+                "The earlier conditional addition is no longer current or could not be verified.",
+            ))
+        else:
+            transcript = _defang(md_path.read_text(encoding="utf-8")) if md_path.exists() else ""
 
         # 图表数据现算：regime 从 transcript 里的确定性 `REGIME: x` 行抽（那行是
         # core.regime.format_regime_brief 生成的，不是 LLM 输出，抽取可靠）。
@@ -460,7 +596,7 @@ async def committee_live(task_id: str) -> StreamingResponse:
                 yield f"event: not_found\ndata: {json.dumps({'task_id': task_id})}\n\n"
                 return
 
-            current = json.dumps(status, ensure_ascii=False, default=str)
+            current = json.dumps(await run_in_threadpool(_status_for_display, status), ensure_ascii=False, default=str)
             if current != last_status_str:
                 last_status_str = current
                 yield f"event: progress\ndata: {current}\n\n"
@@ -524,8 +660,9 @@ def committee_save(body: CommitteeSaveRequest = Body(...)) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="transcript 为空")
     from openinvest.core.committee_runner import save_committee_transcript
     try:
-        return save_committee_transcript(body.symbol, body.transcript,
-                                         provider=body.provider or "claude", model=body.model,
-                                         context_id=body.context_id,reasoning_review_json=body.reasoning_review_json)
+        saved = save_committee_transcript(body.symbol, body.transcript,
+                                          provider=body.provider or "claude", model=body.model,
+                                          context_id=body.context_id,reasoning_review_json=body.reasoning_review_json)
+        return _result_for_display(body.symbol, saved)
     except ValueError as e:   # CIO 解析不出裁决：不存档
         raise HTTPException(status_code=422, detail=str(e)) from e

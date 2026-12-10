@@ -24,6 +24,27 @@ def test_snapshot_dataclass_has_is_stale_field():
     assert snap.is_stale is False  # default
 
 
+def test_gold_report_shares_reference_and_channel_valuation_labels():
+    from openinvest.calc.gold import GOLD_OZ_PER_GRAM, format_gold_report
+    from openinvest.utils.gold_price import format_gold_report as public_formatter
+
+    futures, fx, offset = 2100.0, 7.25, 0.015
+    reference = futures * fx / GOLD_OZ_PER_GRAM
+    snap = GoldPriceSnapshot(
+        gold_usd_per_oz=futures, usdcny_rate=fx, spot_cny_per_gram=reference,
+        bank_cny_per_gram=reference * (1 + offset), offset_pct=offset, is_stale=True,
+        gold_asof="2026-11-30T13:15:00+00:00", fx_asof="2026-11-30T13:10:00+00:00",
+    )
+    assert public_formatter is format_gold_report
+    text = public_formatter(snap)
+    assert "COMEX 黄金期货参考 (GC=F): 2100.00 USD/oz" in text
+    assert f"期货×汇率换算参考: ¥{reference:.2f}/g" in text
+    assert f"(1 + 配置偏移)，偏移 1.50%）: ¥{reference * (1 + offset):.2f}/g" in text
+    assert f"期货asof: {snap.gold_asof}; 汇率asof: {snap.fx_asof}" in text
+    assert "来源陈旧" in text and "银行双边挂牌和账户实际成交价未知" in text
+    assert "伦敦金现货" not in text and "渠道点差估算" not in text
+
+
 def test_db_fallback_returns_stale_snapshot():
     """yfinance 都挂时 DB 兜底返回 is_stale=True"""
     with patch("openinvest.utils.gold_price.MarketStore" if False else "openinvest.db.market_store.MarketStore") as MockStore:
@@ -85,7 +106,7 @@ def test_non_trading_day_call_writes_only_bar_dates(store_and_bars):
     ])
     snap = get_gold_snapshot(offset_pct=0.0)
     assert snap.gold_usd_per_oz == 3350.0 and snap.usdcny_rate == 7.18
-    assert snap.is_stale is False
+    assert snap.is_stale is True  # Date-only legs without provider quote asof are references.
     assert _rows(s, "GC=F") == {
         "2026-07-01": (3340.0, 3350.0, 3300.0, 1e5),
         "2026-07-02": (3350.0, 3360.0, 3320.0, 9e4),
@@ -163,5 +184,5 @@ def test_get_gold_snapshot_skips_half_formed_nan_bar():
          patch("openinvest.db.market_store.MarketStore"):
         MockTicker.side_effect = lambda sym: MagicMock(history=lambda **kw: frames[sym])
         snap = get_gold_snapshot(offset_pct=0.0)
-    assert snap is not None and snap.is_stale is False
+    assert snap is not None and snap.is_stale is True
     assert snap.gold_usd_per_oz == 4510.0 and snap.usdcny_rate == 6.81

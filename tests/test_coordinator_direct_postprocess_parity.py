@@ -65,6 +65,19 @@ def world(tmp_path, monkeypatch):
 
     idx = pd.bdate_range("2025-01-01", periods=300)
     df = pd.DataFrame({"Close": 100.0 + np.arange(300) * 0.1}, index=idx)
+    # This suite isolates post-processing rather than exercising the missing-quote gate.
+    # Give the fabricated futures series an explicit synthetic current native USD/oz mark.
+    from datetime import datetime, timezone
+    from openinvest.services.position_facts import build_position_facts
+    from openinvest.core.evidence_eligibility import digest
+    mark_asof=datetime.now(timezone.utc).isoformat()
+    def available_mark(symbol, pm, evidence, frame, price, **kwargs):
+        facts=build_position_facts(symbol,ledger_evidence=evidence)
+        facts['quote']={'status':'qualified','price':price,'currency':'USD','unit':'oz','asof':mark_asof,
+                        'source_ref':'market_observation:'+digest({'symbol':symbol,'price':price,'asof':mark_asof})}
+        facts['position_ref']=digest({k:v for k,v in facts.items() if k!='position_ref'})
+        return facts
+    monkeypatch.setattr("openinvest.core.runner.session.load_position_facts",available_mark)
     import openinvest.utils.exchange_fee as ef
     monkeypatch.setattr(ef, "get_history_data", lambda *a, **k: df)
     monkeypatch.setattr("openinvest.core.runner.session.get_history_data", lambda *a, **k: df)
@@ -73,7 +86,6 @@ def world(tmp_path, monkeypatch):
     import openinvest.core.regime_probability as rp
     monkeypatch.setattr(rp, "get_regime_forward_summary", lambda *a, **k: None)
     monkeypatch.setattr(rp, "build_reentry_reference", lambda *a, **k: ("", None))
-    monkeypatch.setattr("openinvest.core.committee.debate._persist", lambda *a, **k: None)
 
     from openinvest.core.regime import format_regime_brief
     from openinvest.utils.market_metrics import compute_metrics
@@ -98,7 +110,7 @@ def _run_direct(monkeypatch, memo, sentiment):
         def run(self, ctx):
             if self.role == "cio":
                 return memo
-            return "SIGNAL: neutral\nSTRENGTH: 3\nONE_LINER: stub\n"
+            return "SIGNAL: unknown\nMARKET_RISK: ordinary\nLIQUIDITY: available\nSTRENGTH: 3\nONE_LINER: stub\n"
 
         def tool_call_summary(self):
             return ""
@@ -112,15 +124,15 @@ def _run_direct(monkeypatch, memo, sentiment):
         sentiment_brief=sentiment, valuation_brief_override="",
     )
     assert "verdict" in res, res
-    return res["verdict"]
+    return res["verdict"], res["report"].position_facts
 
 
-def _run_coordinator(memo, sentiment, regime_brief):
+def _run_coordinator(memo, sentiment, regime_brief, position_facts):
     from openinvest.core.runner.coordinator import save_committee_transcript
     raw = (
         "=== MACRO ===\nMOCK_MACRO\n\n"
         f"=== QUANT_R1 ===\n{regime_brief}\n\n{sentiment}\nSIGNAL: neutral\n\n"
-        "=== RISK_R1 ===\nSIGNAL: neutral\n\n"
+        "=== RISK_R1 ===\nSIGNAL: unknown\nMARKET_RISK: ordinary\nLIQUIDITY: available\n\n"
         f"=== CIO ===\n{memo}\n"
     )
     from tests.integrity_helpers import context_id
@@ -131,7 +143,7 @@ def _run_coordinator(memo, sentiment, regime_brief):
     from openinvest.utils.base_currency import alloc_ceiling, single_invest_cap
     pm = PortfolioManager(); target = pm.strategy.get("target_assets")[0]
     df = get_history_data(SYM, "2y")
-    cid = context_id(SYM, regime_brief=regime_brief, sentiment_brief=sentiment,
+    cid = context_id(SYM, regime_brief=regime_brief, sentiment_brief=sentiment, position_facts=position_facts,
                      current_price=compute_metrics(df)["current_price"],
                      defense_dca=gold_defense_dca_plan(SYM, target, df.index),
                      alloc_ceiling=alloc_ceiling(), single_invest_cap=single_invest_cap(target, pm.strategy))
@@ -145,19 +157,35 @@ def _run_coordinator(memo, sentiment, regime_brief):
 ], ids=["gold_defense_dca", "trim_sanity5", "single_invest_cap"])
 def test_coordinator_matches_direct_postprocess(world, monkeypatch, memo, sentiment, expect_rule):
     mem, regime_brief = world
-    v_direct = _run_direct(monkeypatch, memo, sentiment)
+    v_direct, position_facts = _run_direct(monkeypatch, memo, sentiment)
     rows_direct = _ledger(mem)
-    v_coord = _run_coordinator(memo, sentiment, regime_brief)
+    v_coord = _run_coordinator(memo, sentiment, regime_brief, position_facts)
     rows_coord = _ledger(mem)
 
     assert [r["rule"] for r in rows_direct] == [expect_rule]   # 场景确实触发了干预
     receipt_fields = {"decision_id", "context_id", "code_version", "evidence_sha256"}
-    assert {k:v for k,v in v_coord.items() if k not in receipt_fields} == {k:v for k,v in v_direct.items() if k not in receipt_fields}
-    assert rows_coord == rows_direct
+    def without_receipt_metadata(value):
+        import copy
+        result=copy.deepcopy({k:v for k,v in value.items() if k not in receipt_fields})
+        citations=result['scenario_validation']['market_citation_validation']
+        assert citations['status']=='not_requested' and not citations['citations']
+        context_ref=citations.pop('context_ref')
+        assert isinstance(context_ref,str) and len(context_ref)==32
+        if 'context_id' in value:assert context_ref==value['context_id']
+        return result
+    assert without_receipt_metadata(v_coord) == without_receipt_metadata(v_direct)
+    assert v_direct["decision_id"] != v_coord["decision_id"]
+    assert v_direct["context_id"] != v_coord["context_id"]
+    for verdict, (row,) in [(v_direct, rows_direct), (v_coord, rows_coord)]:
+        assert row["decision_id"] == verdict["decision_id"]
+        assert row["context_id"] == verdict["context_id"]
+    assert {k: v for k, v in rows_coord[0].items() if k not in receipt_fields} == {
+        k: v for k, v in rows_direct[0].items() if k not in receipt_fields}
+
 
 
 def test_coordinator_catches_worker_failure_outside_cio_section(world):
-    """worker 失败哨兵在 QUANT 段、不在 CIO 段：coordinator 也得强制 HOLD（cio_text 只剩 CIO 段，
+    """worker 失败哨兵在 QUANT 段、不在 CIO 段：coordinator 裁决为 UNCLEAR（cio_text 只剩 CIO 段，
     靠 worker_brief=raw 才看得到）；CIO 段的否定句提及不算失败。"""
     _, regime_brief = world
     from openinvest.core.committee.agent_io import AGENT_UNAVAILABLE_MARKER
@@ -166,15 +194,30 @@ def test_coordinator_catches_worker_failure_outside_cio_section(world):
     raw = (
         "=== MACRO ===\nMOCK_MACRO\n\n"
         f"=== QUANT_R1 ===\n{AGENT_UNAVAILABLE_MARKER} reason=retry_exhausted\n\n"
-        "=== RISK_R1 ===\nSIGNAL: neutral\n\n"
+        "=== RISK_R1 ===\nSIGNAL: unknown\nMARKET_RISK: ordinary\nLIQUIDITY: available\n\n"
         f"=== CIO ===\n{memo}\n"
     )
     from tests.integrity_helpers import context_id
     cid = context_id(SYM)
     v = save_committee_transcript(SYM, raw, context_id=cid)["verdict"]
-    assert v["verdict"] == "HOLD" and v["confidence"] <= 0.4 and v["alloc_cny"] == 0
+    assert v["verdict"] == "UNCLEAR" and v["decision_status"] == "DATA_UNTRUSTED" and v["alloc_cny"] == 0
 
     ok = save_committee_transcript(SYM, raw.replace(
         f"{AGENT_UNAVAILABLE_MARKER} reason=retry_exhausted",
         f"SIGNAL: bullish\n无 {AGENT_UNAVAILABLE_MARKER} 标记"), context_id=context_id(SYM))["verdict"]
     assert "_original_confidence_unavailable" not in ok
+
+
+def test_coordinator_accepts_explicit_unclear_without_executable_allocation(world):
+    from openinvest.core.runner.coordinator import save_committee_transcript
+    from tests.integrity_helpers import context_id
+
+    raw = (
+        "=== CIO ===\nVERDICT: UNCLEAR\nCONFIDENCE: 0\n"
+        "DOMINANT_VIEW: tie\nSUGGESTED_ALLOC_CNY: 5000\n"
+    )
+    result = save_committee_transcript(SYM, raw, context_id=context_id(SYM))["verdict"]
+
+    assert result["verdict"] == "UNCLEAR"
+    assert result["alloc_cny"] == 0
+    assert result["decision_status"] != "READY"

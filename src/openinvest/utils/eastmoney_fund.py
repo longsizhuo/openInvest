@@ -72,23 +72,31 @@ def canonical_fund_symbol(symbol: str) -> str:
     return f"FUND:{code}" if code else str(symbol or "").strip()
 
 
-def fetch_fund_profile(symbol: str, *, timeout: float = 8.0) -> Optional[Dict[str, str]]:
+def fetch_fund_profile(symbol: str, *, timeout: float = 8.0, required: bool = False) -> Optional[Dict[str, str]]:
     """基金概况页 → ``{"基金全称": ..., "基金简称": ..., "基金类型": ...}``（缺的键不出）；失败 / 解析不出 → ``None``。
 
+    required=True 时保留请求异常并拒绝无可识别字段的页面，供裸码类型判定使用。
     不缓存：只在下单那一刻调一次。类型字符串形如 ``指数型-海外股票`` / ``FOF-稳健型``，QDII 体现在全称 / 简称里
     （``...(QDII)A``），所以三个字段一起交给 ``calc.fund_rules.classify_fund_kind``。
     """
     code = extract_fund_code(symbol)
     if not code:
+        if required:
+            raise ValueError(f"Invalid fund profile symbol: {symbol}")
         return None
     try:
         response = requests.get(_JBGK_URL.format(code=code), headers=_HEADERS, timeout=timeout)
         response.raise_for_status()
     except requests.RequestException as exc:
-        log.warning("东方财富基金概况获取失败 %s: %s", code, exc)
+        log.warning("fund_profile_request_failed", extra={"code": code, "error_type": type(exc).__name__})
+        if required:
+            raise
         return None
     found = {k: re.sub(r"<[^>]+>|\s+", " ", v).strip() for k, v in _PROFILE_RE.findall(response.text)}
-    return {k: v for k, v in found.items() if v} or None
+    fields = {k: v for k, v in found.items() if v}
+    if required and not fields:
+        raise ValueError(f"Unrecognized Eastmoney fund profile for {code}")
+    return fields or None
 
 
 def _parse_nav_date(raw: Any) -> tuple[str, bool]:

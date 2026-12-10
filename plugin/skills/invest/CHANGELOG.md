@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.36.0](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.35.0...invest-skill-v0.36.0) (2026-12-09)
+
+
+### Features
+
+* **market-cache:** share source reads and attach Chronos risk ([c5f027b](https://github.com/longsizhuo/openInvest/commit/c5f027b7605a2d1e0fc054ad5a46b2f427624113))
+
+## [0.35.0](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.34.5...invest-skill-v0.35.0) (2026-12-08)
+
+
+### Features
+
+* **calc,services:** add portfolio risk, risk budget, and target-vol rebalance ([1b16b51](https://github.com/longsizhuo/openInvest/commit/1b16b51b2156de915b8f908adec162146121db87))
+* **committee,calc:** add contrarian news-reaction evidence and symmetric regret calibration ([19b7420](https://github.com/longsizhuo/openInvest/commit/19b7420dc5e07248d42d6aa51757ed610032b035))
+* **committee:** bind decisions and review plans to verified evidence ([c657164](https://github.com/longsizhuo/openInvest/commit/c65716493295ea5d1bb0b3b2c11975cf4e5f5696))
+* **committee:** distinguish unknown account facts and scope claim citations ([fba919c](https://github.com/longsizhuo/openInvest/commit/fba919c3a8a3092dd1926708645828d27f5b9ec6))
+* **ledger,mcp:** separate decision feedback from execution evidence with immutable decision_id ([946e127](https://github.com/longsizhuo/openInvest/commit/946e12778299964ec3a30e7f9e9b6c3042d8e42c))
+* **research:** add Chronos-Bolt and Alpha158/LightGBM price models with OOS benchmark ([070ddbc](https://github.com/longsizhuo/openInvest/commit/070ddbcadf787d1d367b8af0a59a3334d7020ebd))
+* **research:** add point-in-time quant distribution publisher for signed research bundles ([0eb3536](https://github.com/longsizhuo/openInvest/commit/0eb35364b2b6c00f21688bfa3afc2d056046ba69))
+* **research:** add signed research bundle delivery, dual-entry resolver, and constrained plan ([b94d3fb](https://github.com/longsizhuo/openInvest/commit/b94d3fbd39b4ba77770b1dd7654c1a25f3e04356))
+* **research:** unify internal quant trio with external open-source models and statistical gates ([bf87749](https://github.com/longsizhuo/openInvest/commit/bf8774927762f05c08d956e9f9cd9c360fb5f367))
+* **user-alpha,action-plan:** add beginner action plan and behavior-gap scoreboard across CLI, MCP, and Web API ([f5c9582](https://github.com/longsizhuo/openInvest/commit/f5c95820ca5696f9c29c6ea9d88da19bb9bbefef))
+
+## [0.34.5](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.34.4...invest-skill-v0.34.5) (2026-11-09)
+
+
+### Bug Fixes
+
+* close repeated analysis and misleading operational incidents ([7c16684](https://github.com/longsizhuo/openInvest/commit/7c16684645a5715388d80a9d1f4ab54861d071e1))
+* close repeated analysis and misleading operational incidents ([#607](https://github.com/longsizhuo/openInvest/issues/607)) ([7c16684](https://github.com/longsizhuo/openInvest/commit/7c16684645a5715388d80a9d1f4ab54861d071e1))
+* **recovery:** reconcile historical incidents against preserved evidence ([2408ea6](https://github.com/longsizhuo/openInvest/commit/2408ea620df0119cd5386b3eb51b277e8584dcb3))
+
 ## [0.34.4](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.34.3...invest-skill-v0.34.4) (2026-11-08)
 
 

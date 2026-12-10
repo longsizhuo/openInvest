@@ -23,21 +23,30 @@
 | `status` | Universal | View portfolio | cash + holdings + live prices + P&L + `performance` (same block as below); each `all_holdings[]` row carries `alerts` (the user's per-asset alert lines with `distance_pct` / `breached` / a ready-made `text` such as "距 price_below 还有 3.2%"; empty list = none set; a tracked asset with lines but no holding row shows as an `is_tracking_only` row) |
 | `performance` | Universal | Real-account performance: "how am I doing / 我的收益率 / 跑赢大盘没" | TWR 30d / YTD / since inception, XIRR (money-weighted, needs ≥30 days), max drawdown with peak→trough dates, annualised volatility, return vs the configured benchmark (`portfolio.benchmark_symbol`, default 510300.SS) and `data_quality` (forward-filled days, cost-fallback symbols, `unreconciled` = opening position inferred from `portfolio.md` − ledger) plus `price_basis` per symbol (`raw` = split-adjusted price without dividend adjustment, used once `close_raw` is backfilled so ledger dividends aren't counted twice; `adjusted` = fallback, also always for gold-per-gram and OTC funds). `{"status": "insufficient_history"}` until the ledger spans 2 trading days. Base currency, zero LLM |
 | `strategy` | Universal | View strategy | target_assets + Dreaming insights |
+| `user_action_plan [--research-bundle-ref FILE]` | Read only | What should I do now? | Proposed whole lots, fees, risk changes and blockers. A cache hit adds read-only Chronos-Bolt intervals. Signed references take precedence. Use the row's `plan_ref` when recording the user's response. |
+| `confirm_position_limits SYMBOL --held-units N --sellable-units N --lot-size N --kind equity\|etf --currency CCY --observed-at TIME` | Account write | Confirm the share count, sale availability and board lot displayed by the user's broker | Provide the original observation time with timezone. Explicit zero can confirm an empty tracked position. |
+| `set_allocations --action-plan-policy FILE` | Strategy write | Save the user's confirmed limits and brokerage charges for the plan | Replace the policy with JSON containing `currency` (e.g. USD), `cash_floor` and `remaining_loss_budget` in that currency, `stress_loss_fraction`, explicit `prohibited_buys` and `prohibited_sells` ticker lists, and `fee_rates` by exact ticker. Each fee entry has `buy` and `sell` fractions of trade value (0.001 = 0.1%). Omit tickers with unknown, flat or minimum charges. Optional `risk_budgets` are target portfolio risk contribution shares by ticker and must sum to one. |
+| `user_alpha_scoreboard [--days N] [--window-days 1\|7\|30]` | Read only | How did my choices compare with the plan? | System, user and passive net results by evidence and currency. Missing results are null. |
 | `history [-n N]` | Universal | View the transaction log | last N trades + committee verdicts |
 | `live_prices` | Universal | Background market data | VIX / TNX / USDCNY / AUDCNY / NDQ / GC=F |
 | `discipline` | Universal | "what did the committee block / how is my discipline" (委员会拦了什么/纪律如何) | inaction rate (HOLD share of **live** verdicts) + count of blocked impulsive actions + counterfactual money saved/lost (read-only, zero LLM, aligned with ADR-023). Equivalent to `GET /api/discipline` |
 | `decisions [--days N] [--symbol S] [--verdict V] [--limit N]` | Universal | "how many recommendations did I follow / which ones weren't executed" (我听了几次建议/哪些没执行) | verdict↔intervention↔execution↔outcome join + adoption rate (read-only, zero LLM). Lists the newest 20 by default (`--limit 0` = all); `count` / `summary` cover every match. Same data as `GET /api/decisions` (issue #133 Decision 9) |
-| `explain_decision DECISION_ID` | Universal | "why was today's verdict HOLD / why did it tell me to sell" (为什么今天是 HOLD/为什么让我卖) — replay one past verdict. `DECISION_ID` is `<date>/<symbol>` exactly as `decisions` prints it, e.g. `2026-07-03/GC=F` | verdict / confidence / alloc_cny + `confidence_lookup` (quote this next to the verdict, not the self-reported confidence) + the full 4-role debate `transcript_markdown` with the CIO memo (render it) + `path_snapshot` (may be null; always null in REST remote mode, whose hub endpoint doesn't serve it). Read-only, zero LLM. Same output as MCP `explain_decision` |
-| `ingest_event` | Write | agent feeds news into the event ledger (severity grading, idempotent). Pass your own `--claim --stance --severity [--symbols --entities --event-type]` and no backend model is needed; without them the backend LLM normalizes it (fails in keyless agent mode). Holding-relevant severity ≥ mid non-neutral items auto-trigger a rate-limited committee re-run (`committee_task_id` in the result; `queued:<id>` in agent mode); disabled in advisory mode | `--title --url [--snippet --source --ts --claim --stance --severity --symbols --entities --event-type]` |
+| `explain_decision DECISION_ID` | Universal | "why was today's verdict HOLD / why did it tell me to sell" (为什么今天是 HOLD/为什么让我卖) — replay one past verdict. `DECISION_ID` is the UUID printed by `decisions`; unique legacy day/symbol references also work. For a UUID on a remote hub use the MCP transport | verdict / confidence / alloc_cny + `confidence_lookup` (quote this next to the verdict, not the self-reported confidence) + the full 4-role debate `transcript_markdown` with the CIO memo (render it) + `path_snapshot` (may be null; always null in REST remote mode, whose hub endpoint doesn't serve it). Read-only, zero LLM. Same output as MCP `explain_decision` |
+| `ingest_event` | Write | Agent feeds news into the event ledger (severity grading, idempotent). Pass your own `--claim --stance --severity` to normalize without a backend model. For a release with quoted actual and consensus values, supply their source comparison as JSON. Holding-relevant severity ≥ mid non-neutral items auto-trigger a rate-limited committee re-run (`committee_task_id` in the result; `queued:<id>` in agent mode); disabled in advisory mode | `--title --url [--snippet --source --ts --claim --stance --severity --symbols --entities --event-type --source-snapshot-id --release-comparison JSON]` |
 | `pending_news` | Read/write | Agent mode (keyless backend): news the backend fetched but did not normalize. `ingest_event` the relevant ones with your own claim/stance/severity; pass the rest to `--dismiss`. Items expire after 48h | `[--limit N] [--dismiss URL ...]` |
 | `pending_committees` | Read | Agent mode: committee re-runs that events / price moves requested. For each: `prepare_committee` → roles → `save_committee`; done once a newer verdict is saved. Expire after 24h | — |
-| `record_execution DECISION_ID [--rejected] [--reason "..."]` | Universal, write | Write back when the user says "I didn't buy / I bought it" (我没买/我买了) | Idempotent append to executions.jsonl. **When the user rejects a recommendation, proactively ask why before recording** (you are the collection end of the Reason Loop). Equivalent to `POST /api/decisions/execution` |
+| `record_feedback DECISION_ID FEEDBACK_STATUS [--reason ENUM] [--display-confirmed] [--idempotency-key KEY]` | Universal, write | Record acceptance, partial acceptance, decline, deferral or no response | Reuse a key for retries and a fresh key for corrections |
+| `record_execution DECISION_ID [--rejected] [--reason "..."]` | Universal, write | Write back when the user says "I didn't buy / I bought it" (我没买/我买了) | Pass the original `--plan-ref` to register the priced plan. Cite `--trade-ids` or pass `--reported-fills JSON` with each fill’s side, units, price, currency, actual total fee and timezone-aware executed_at. Use `--fill-status partial` for a partial fill. Self-reports record execution evidence without booking money. Equivalent to `POST /api/decisions/execution` |
 | `what_if [--symbol X --pct N \| --gold-pct N \| --ndq-pct N]` | Universal | "how much do I lose if X drops Y%" (X 跌 Y% 我亏多少) | Arithmetic scenario, no LLM |
 | `rebalance_plan [--mode hybrid\|cash_only\|sell_to_rebalance] [--band-pct N]` | Universal | "do I need to rebalance / what should I buy or sell to get back to target" (要不要再平衡/该买卖多少) — compares holdings with `strategy.md` targets (`target_assets[].target_pct`; assets without one split `target_allocation_stock` equally, marked `target_source: equal_split`). Equivalent to MCP `rebalance_plan` | List only, places no order: `rows` (per asset: current/target/drift pct, `action` BUY/SELL/NONE, `amount` in base currency, `units` rounded down to whole lots — A-share 100, convertible bond 10, off-exchange fund by amount, HK/others 1 with `lot_note`, `reason`), `totals` (cash_after / turnover / n_trades), `unmanaged`, `warnings`. Within ±band (default 5pp) → NONE. Modes: `cash_only` spends only cash above the target cash ratio and never sells; `hybrid` (default) uses that cash first and sells overweights only to cover the gap; `sell_to_rebalance` sells every overweight back to target. Read-only, zero LLM |
+| `rebalance_plan --target-vol V --fee-bps B [--frequency daily\|weekly] [--shrinkage L]` | Universal | Preview scaling today's held positions to an annual volatility (0.10 = 10%). Uses the same mode and drift band as above. Supply a one-way proportional transaction cost in basis points. A recorded sell fee overrides that estimate on sales. | Compare `risk.current.volatility`, `risk.theoretical.volatility` and `risk.achievable.volatility`. The last uses projected orders, native cash settlement, fees and post-fee NAV. `gap` is requested minus estimated volatility. The response contains the input snapshot. Coverage needs 20 common, completed, exact-duration intervals. Different exchange closes or missing FX can leave the account without an estimate. |
 | `correlate --symbols A,B[,C...] [--period 6mo] [--with-llm]` | "btw" side-query | The user **asks in passing** "do A and B move alike?" (A 跟 B 像不像) (no writes to memory/.committee; pure query, returns results) | pairwise correlation matrix + sector + macro linkage |
-| `prepare_committee SYM` | Coordinator | Get the brief for the 4 subagents | brief JSON + 6 prompt sections |
+| `research_bundle get\|resolve\|preview` | Local research | Fetch a signed public universe, resolve its point-in-time use, or size its reviewed weights against local account and policy JSON. Each operation requires an explicit `--as-of` with timezone | Pinned reference, qualified view, or read-only feasible plan |
+| `research_bundle publish ARCHIVE` | Research publisher | Build from the public universe's local close archive and sign an immutable release in a local mirror | Pinned reference with the canonical payload SHA-256 |
+| `research-cache warm --symbols SYM ...` | Server operator | Warm the shared Chronos-Bolt cache after market close. Requires the `research-models` extra. Use the same `OPENINVEST_SHARED_CACHE_DIR` as the service workers | Per-symbol cache status or skip reason |
+| `prepare_committee SYM [--research-bundle-ref FILE]` | Coordinator | Get the brief for the 4 subagents. An explicit reference from `research_bundle get` takes precedence over an available shared Chronos-Bolt interval | brief JSON + 6 prompt sections |
 | `save_committee SYM [--provider P] [--model M]` | Coordinator | Persist the transcript to disk. Pass `--provider` (your brand) and `--model` (the model that plays the 4 roles); the scorecard buckets by `<provider>:<model>`, omitted model = `unknown` | 4-section output via stdin → markdown |
-| `run_committee SYM [--force]` | Direct | One-shot full committee | verdict JSON + CIO memo |
+| `run_committee SYM [--force] [--research-bundle-ref FILE]` | Direct | One-shot full committee. When using research, pass the reference cached on the account instance | verdict JSON + CIO memo |
 | `deposit -c CCY -a N` | Universal, write | Deposit cash (any currency) | JSON new balance |
 | `withdraw -c CCY -a N` | Universal, write | Withdraw cash; errors on insufficient balance | JSON new balance |
 | `buy --symbol S --units N --price P [-c CCY] [--kind etf/equity/...] [--existing-position]` | Universal, write | Add to / open a position (weighted average cost), paid from ledger cash (refuses if cash is short). `--existing-position` (MCP: separate tool `record_existing_position`; an older MCP server answers `Unknown tool` — don't fall back to `buy`): record a position the user held **before** onboarding that `status` doesn't list yet (re-adding a listed symbol counts it twice) — cash unchanged, history `funding_source: external_funding`, `source: skill_cli:existing_position`; refused in REST remote mode. Does not add the symbol to `target_assets` (that's `track_asset`). **Gold = `GC=F` only in CNY per gram** (`-c CNY --kind metal --unit-label 克`, `--units` = grams, `--price` = CNY/gram); any other currency/unit is rejected with the correct form | JSON action + estimated cost + `funding_source` |
@@ -73,6 +82,74 @@ nonexistent command name and should pick `prepare_committee` or `run_committee` 
 
 All output is JSON. **Always quote numbers from the JSON**, never from the `memory/*.md`
 markdown (the markdown body is rendered from the frontmatter and may lag slightly behind).
+
+### Publishing a research bundle from archived closes
+
+The archive is a JSON object. This excerpt shows one observation. Supply historical daily closes for every listed symbol, in the same currency and price basis.
+
+```json
+{
+  "universe_id": "public-us",
+  "universe_version": "us-v1",
+  "universe_available_at": "2024-01-02T14:00:00Z",
+  "symbols": ["AAA", "BBB"],
+  "currency": "USD",
+  "price_basis": "adjusted_close",
+  "periods_per_year": 252,
+  "observations": [
+    {"symbol": "AAA", "closed_at": "2024-01-02T21:00:00Z", "available_at": "2024-01-02T21:15:00Z", "close": 102.75}
+  ]
+}
+```
+
+`closed_at` is the session close instant. `available_at` is when this exact price vintage first became available, including any adjustment or correction. The signed source digest binds every vintage visible at the release cutoff. The final fit uses the latest visible revision for each close. Each historical fit replays the revisions and mature labels available at that origin, beginning after declared universe membership became available.
+
+```bash
+openinvest research_bundle publish archive.json --as-of "$TRAINING_CUTOFF" \
+  --version v1 --author research-team --expires-at "$EXPIRY" \
+  --signing-key /private/research-key.pem --output-dir /data/public-research
+openinvest research_bundle get public-us v1 --as-of "$DECISION_AT" > ref.json
+openinvest research_bundle resolve ref.json --use audit --as-of "$DECISION_AT" > audit.json
+openinvest research_bundle preview ref.json account.json policy.json --as-of "$DECISION_AT"
+```
+
+Use timezone-aware ISO instants. The v3 payload records the requested cutoff as `input_as_of`, the latest selected close as `training_cutoff` and the latest selected input's availability as `data_available_at`. `EXPIRY` must be later than publication. `DECISION_AT` must be at or after first publication to fetch the release, including when the training cutoff is historical. The signing key is a local, unencrypted Ed25519 PKCS#8 PEM file.
+
+Configure the client's `$INVEST_HOME/integrity/research_authority.json` before `get`. Set `origin` to the mirror's absolute path, `public_key` to the raw public key in hex, `universes` to a map such as `{"public-us":"us-v1"}`, and `feature_version` to `regime-risk-v2`. The required `revoked_sha256` array and `approvals` object can start empty for fetch and audit.
+
+The signed v3 `research_audit` includes unconditional, raw Regime, calibrated Regime, technical and blended forecasts for 5, 20 and 60 calendar days. The Regime model uses effective-sample shrinkage and wider quantile bands, and reports historical in-window dips, peaks and path shapes. The technical model uses trailing returns, ATR and four exposure rules (trend, mean reversion, volatility target and breakout) to fit scikit-learn quantile and downside probability models. The released distribution averages the calibrated Regime and technical forecasts. Returns are fractions and each forecast's training `n` includes overlapping label windows.
+
+Select a v4 comparison by repeating `--model` with `internal_calibrated_regime`, `sklearn_quantile`, `chronos_bolt` or `alpha158_lgbm`. The first model supplies `return_distribution`. The signed audit keeps the parallel distributions, statistics and eligibility for every selected model. Install the CPU research dependencies from the checkout with `uv sync --locked --extra research-models` for Chronos or LightGBM. Chronos loads the pinned official checkpoint and measures only origins on or after July 1, 2025 in the comparison.
+
+For v4, provide `execution` keyed by symbol with `basis`, `buy_fee_rate`, `sell_fee_rate` and a fee schedule `source`. Use `close_fee_schedule` for close marks, or `quoted_fee_schedule` when every vintage has a paired `bid` and `ask`. `quoted_spread_only` uses the recorded spread and zero additional charges as an evaluation scenario. Include observed `open`, `high`, `low`, `vwap` and `volume` when available for Alpha158, all prices in the declared price basis. For Chronos `n` counts context bars.
+
+The risk audit compares diagonal shrinkage, Ledoit–Wolf shrinkage and their equal-weight covariance blend. All three use aligned 24-hour close-to-close returns shared by the universe and the archive's `periods_per_year`. Published weights target equal Euler risk under the blended covariance. A v4 release can publish separate asset forecasts when the markets lack common observations for allocation.
+
+The OOS audit reports the paired nonoverlapping sample, Brier and pinball loss, interval coverage, Newey–West HAC rank-IC tests and cost-adjusted Deflated Sharpe across the declared trials. Risk weights carry their own prediction errors and OOS statistics against an equal-weight portfolio. Trade-return simulations enter at a later close and include round-trip costs. Each forecast uses the actual first close at or after its calendar horizon, with realized price vintages fixed when all required legs first become available.
+
+Reviewers can reproduce both signed input hashes from the archive, the original training instant, and the publisher's code and dependency versions. The `snapshot` below contains the exact observations selected for review.
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+from openinvest.core.evidence_eligibility import digest
+from openinvest.services.research_publisher import build_research_snapshot, research_protocol
+from openinvest.services.research_price_models import PriceModels
+
+audit = json.loads(Path("audit.json").read_text())
+snapshot = build_research_snapshot(Path("archive.json"), as_of=audit["input_as_of"])
+source_hash = digest(snapshot)
+assert audit["parent_hashes"][f"public_closes:{source_hash}"] == source_hash
+selected = audit["research_audit"].get("selected_models")
+models = PriceModels(selected) if selected else None
+assert audit["protocol_sha256"] == digest(research_protocol(periods_per_year=snapshot["periods_per_year"], models=models))
+PY
+```
+
+Advice requires qualified parent evidence and independent field approvals bound to the payload hash. The resolver verifies the statistical stage from the signed audit. Both predictive fields require at least 30 paired OOS observations, 80% sample completeness, positive rank IC with a Newey–West t-statistic above 2, and DSR above 0.95. Return distributions additionally require 75–85% interval coverage and at least 2% Brier skill against the as-of unconditional baseline in all three horizons. Regime-conditioned distributions also require an effective conditional training `n` of 10. Fields graded `shadow_only` are visible in `evaluate` and `audit`. Predictions from the older `regime-risk-v1` publisher have evaluation use.
+
+Both `prepare_committee` and `run_committee` accept `--research-bundle-ref ref.json` on the instance with the verified cache. The preview sizes qualified weights against available cash, the cash floor, loss budget, fees, tradable units and lot sizes. It returns a plan without placing orders.
 
 ### Importing holdings from broker-app **screenshots** (you do the OCR; zero backend dependency)
 
@@ -112,6 +189,9 @@ Call these when the user says "record a trade" (记一笔交易) / "I plan to bu
 | `GET /api/events/recent?hours=24&min_severity=low&limit=50` | List news perceived by the event layer in the last N hours (ADR-006). For debugging / "what is the system currently aware of" (系统现在感知到什么) | — |
 | `GET /api/discipline` | Committee discipline ledger: inaction rate (HOLD share of live verdicts) + count of blocked impulsive actions + counterfactual P&L (aligned with ADR-023; lets the agent show "what it blocked") | — |
 | `GET /api/verdict_review/summary` | Verdict hit rates split into `live` / `backtest` / `contaminated` buckets (ADR-022). Only `live` is performance; never sum buckets; a `null` rate means n<30; weekend duplicates (weekend-closed assets, Friday's close reused) are excluded and counted in `weekend_dup_excluded` | — |
+| `GET /api/user_action_plan` | Read the account's constrained, rounded plan and risk review | — |
+| `POST /api/decisions/feedback` | Record the user's response to a decision | `decision_id`, `feedback_status`, optional `plan_ref`, `context_id` and `idempotency_key` |
+| `GET /api/user_alpha_scoreboard?days=90&window_days=30` | Compare system, actual and passive outcomes by execution evidence | — |
 | `GET /api/decisions?days=90` | Unified decision view: verdict↔intervention↔execution↔outcome join + adoption rate (issue #133 Decision 9) | — |
 | `POST /api/decisions/execution` | Write back the user's execution/rejection of a verdict + the reason (idempotent, ADR-016) | `{decision_id: "2026-07-03/GC=F", executed: false, reason?: "..."}` |
 | `POST /api/events/check` | Manually run event_watch once (fetch news + normalize + store + trigger the committee on hits). Synchronous, 30-90s | — |
