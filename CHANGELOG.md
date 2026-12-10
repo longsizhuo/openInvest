@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.72.0](https://github.com/longsizhuo/openInvest/compare/v0.71.2...v0.72.0) (2026-12-10)
+
+
+### Features
+
+* **llm:** support custom HTTP headers via LLM_EXTRA_HEADERS ([#646](https://github.com/longsizhuo/openInvest/issues/646)) ([64064c4](https://github.com/longsizhuo/openInvest/commit/64064c46fe7657420c60a59fca01157150e5a9c4))
+
+
+### Bug Fixes
+
+* harden empty target_assets, class-share quotes, and cash valuation keys ([#648](https://github.com/longsizhuo/openInvest/issues/648)) ([e401df8](https://github.com/longsizhuo/openInvest/commit/e401df84c17179ca7cbe4883a7bb804da297a088))
+
 ## [0.71.2](https://github.com/longsizhuo/openInvest/compare/v0.71.1...v0.71.2) (2026-12-10)
 
 
