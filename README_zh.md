@@ -127,9 +127,9 @@ claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest-mcp
 | 新手一步行动方案 & 行为阿尔法成绩单（`user_action_plan` / `user_alpha_scoreboard`） | ✅ | ✅ | ✅ | 自动附带仓位偏离与只读风险区间 |
 | 四阶段投委会与事实核查（`prepare_committee` + `submit_committee`） | ✅ | ✅ | ✅ | Hosted 复用你的 Agent 推理，免配额外 LLM Key |
 | Chronos-Bolt 只读风险区间（自动无感附带） | ✅ | ✅ | ✅ | Hosted 由服务端收盘后自动预热，客户端零 PyTorch 依赖 |
-| 账户绩效统计、持仓相关性与紧凑摘要（`performance` / `correlate` / `brief`） | ✅ | 🚧 待开发 | 🚧 待开发 | P0 优先补齐：收益率/回撤、相关性矩阵与一跳全局摘要 |
-| 批量导入外部历史持仓与流水（`import`） | ✅ | 🚧 待开发 | 🚧 待开发 | P0 优先补齐：支持粘贴 CSV / 结构化账单批量迁移 |
-| 误录持仓强制删除（`delete_holding`） | ✅ | 🚧 待开发 | 🚧 待开发 | P0 优先补齐：纠错删行，避免污染收益或重置账本 |
+| 账户绩效统计、持仓相关性与紧凑摘要（`performance` / `correlate` / `portfolio_brief`） | ✅ | ✅ | ✅ | 纯只读：收益率/回撤、相关性矩阵与一跳全局摘要 |
+| 批量导入外部历史持仓与流水（`import_holdings`） | ✅ | ✅ | ✅ | 支持粘贴 CSV / 结构化账单批量迁移，默认 `dry_run` 预览 |
+| 误录持仓强制删除（`delete_holding`） | ✅ | ✅ | ✅ | 强制 `confirm=true` 才删除，带审计留痕与幂等保护 |
 | 新闻采集与本地 FinBERT 情绪打分（`collect_news` / `ingest_event`） | ✅ | ✅ | ❌ | Hosted 暂不开放自建新闻源（规划中：公共新闻池） |
 | 研究包发布与本地预览（`research_bundle publish/preview`） | ✅ | ❌ | ❌ | MCP 仅支持消费研究包引用（Hosted 提供 `cache_research_bundle`） |
 | 模拟盘 / IBKR 自动执行（`autopilot_daily` / `ibkr_autopilot`） | ✅ | ❌ | ❌ | Hosted MCP 定位纯决策支持，不托管券商密钥或代客下单 |
