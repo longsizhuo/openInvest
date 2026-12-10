@@ -199,17 +199,11 @@ def test_portfolio_brief_is_offline_and_uses_only_public_ledger_fields(market, m
     assert private_path not in serialized and secret not in serialized
 
 
-def _storage_snapshot(root, *, allow_sqlite_coordination=False):
-    snapshot = {}
-    for path in root.rglob("*"):
-        stat = path.stat()
-        if allow_sqlite_coordination and (path.name.endswith("-shm") or (path.name.endswith("-wal") and not stat.st_size)):
-            continue
-        snapshot[path.relative_to(root)] = (
-            (stat.st_mtime_ns, sha256(path.read_bytes()).hexdigest()) if path.is_file()
-            else (None if allow_sqlite_coordination else stat.st_mtime_ns)
-        )
-    return snapshot
+def _storage_snapshot(root):
+    return {
+        path.relative_to(root): (path.stat().st_mtime_ns, sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
+        for path in root.rglob("*")
+    }
 
 
 def test_portfolio_brief_counts_news_committed_to_wal_without_warming_market_cache(tmp_path, monkeypatch, rpc):
@@ -240,7 +234,8 @@ def test_portfolio_brief_counts_news_committed_to_wal_without_warming_market_cac
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX directory write permissions")
-def test_portfolio_brief_marks_pending_unknown_when_read_only_directory_blocks_shm(tmp_path, monkeypatch, rpc):
+@pytest.mark.parametrize("active_wal", [False, True], ids=["closed", "active-wal"])
+def test_portfolio_brief_reads_news_from_read_only_directory(tmp_path, monkeypatch, rpc, active_wal):
     store = _ledger()
     market_path = tmp_path / "market" / "market_data.db"
     monkeypatch.setattr("openinvest.db.market_store.DB_PATH", str(market_path))
@@ -250,23 +245,27 @@ def test_portfolio_brief_marks_pending_unknown_when_read_only_directory_blocks_s
     with closing(collection.db):
         collection.register_input({"url": "https://example.invalid/unavailable", "title": "Pending news",
                                    "queued_at": datetime.now(timezone.utc).isoformat()})
+        if active_wal:
+            wal = collection.path.with_name(collection.path.name + "-wal")
+            assert wal.stat().st_size > 0
+            shutil.copyfile(collection.path, source)
+            shutil.copyfile(wal, source.with_name(source.name + "-wal"))
+    if not active_wal:
         shutil.copyfile(collection.path, source)
-        shutil.copyfile(collection.path.with_name(collection.path.name + "-wal"),
-                        source.with_name(source.name + "-wal"))
     source.parent.chmod(0o555)
     try:
         if os.access(source.parent, os.W_OK):
             pytest.skip("The test user can bypass directory permissions")
         before = _storage_snapshot(tmp_path)
         brief = rpc("tools/call", name="portfolio_brief", arguments={})["structuredContent"]
-        assert brief["pending_stale"] is True
-        assert brief["pending"] == {"news": None, "committees": 0}
+        assert brief.get("pending_stale", False) is active_wal
+        assert brief["pending"] == {"news": None if active_wal else 1, "committees": 0}
         assert _storage_snapshot(tmp_path) == before
     finally:
         source.parent.chmod(0o755)
 
 
-@pytest.mark.parametrize("cache_state", ["missing", "closed", "active_wal"])
+@pytest.mark.parametrize("cache_state", ["missing", "closed", "checkpointed"])
 def test_analysis_tools_leave_ledger_and_sqlite_data_untouched(tmp_path, monkeypatch, rpc, cache_state):
     store = _ledger(_holding("AAA"), cash={"CNY": 200}, watchlist=("BBB",))
     price_path = tmp_path / "market" / "market_data.db"
@@ -309,20 +308,20 @@ def test_analysis_tools_leave_ledger_and_sqlite_data_untouched(tmp_path, monkeyp
             news.execute("INSERT INTO raw_input_snapshots VALUES (?, ?, 'pending', ?)",
                          (entry["source_snapshot_id"], entry["url"], json.dumps(entry)))
             news.commit()
-            if cache_state == "active_wal":
-                market.mark_fetched("PENDING_REFRESH")
-                assert price_path.with_name("market_data.db-wal").stat().st_size > 0
+            if cache_state == "checkpointed":
+                for db, path in ((market.conn, price_path), (news, source_path)):
+                    assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+                    assert path.with_name(path.name + "-wal").stat().st_size == 0
             else:
                 connections.close()
 
-        # SQLite may use SHM and empty WAL sidecars. Committed pages and WAL contents stay unchanged.
-        before = _storage_snapshot(tmp_path, allow_sqlite_coordination=True)
+        before = _storage_snapshot(tmp_path)
         performance = rpc("tools/call", name="performance", arguments={})["structuredContent"]
-        assert _storage_snapshot(tmp_path, allow_sqlite_coordination=True) == before
+        assert _storage_snapshot(tmp_path) == before
         correlation = rpc("tools/call", name="correlate", arguments={"symbols": ["AAA", "BBB", "NONE"]})["structuredContent"]
-        assert _storage_snapshot(tmp_path, allow_sqlite_coordination=True) == before
+        assert _storage_snapshot(tmp_path) == before
         brief = rpc("tools/call", name="portfolio_brief", arguments={})["structuredContent"]
-        assert _storage_snapshot(tmp_path, allow_sqlite_coordination=True) == before
+        assert _storage_snapshot(tmp_path) == before
         assert brief["discipline"]["interventions"] == 1
         assert brief["pending"]["news"] == (0 if cache_state == "missing" else 1)
         assert correlation["skipped_symbols"]["NONE"] == "no_daily_prices"

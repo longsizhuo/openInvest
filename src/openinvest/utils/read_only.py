@@ -45,23 +45,28 @@ def _wal_unavailable(path: Path, error: sqlite3.OperationalError) -> bool:
 
 @contextmanager
 def sqlite_snapshot(path: Path, **options):
-    """Read an existing database and its committed WAL in one read transaction."""
+    """Read a snapshot without creating sidecars on checkpointed databases."""
     path = path.resolve()
     try:
         path.stat()
     except FileNotFoundError:
         yield None
         return
+    try:
+        has_wal = path.with_name(path.name + "-wal").stat().st_size > 0
+    except FileNotFoundError:
+        has_wal = False
+    uri = path.as_uri() + ("?mode=ro" if has_wal else "?mode=ro&immutable=1")
     with ExitStack() as opened:
         try:
-            db = opened.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, **options)))
+            db = opened.enter_context(closing(sqlite3.connect(uri, uri=True, **options)))
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA temp_store=MEMORY")
             db.execute("BEGIN")
-            # BEGIN is deferred. Open the WAL here so only access failures are classified.
+            # BEGIN is deferred. Establish the snapshot here to classify WAL access failures.
             db.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
         except sqlite3.OperationalError as exc:
-            if _wal_unavailable(path, exc):
+            if has_wal and _wal_unavailable(path, exc):
                 raise ReadOnlyWalUnavailable("The current SQLite WAL is unavailable to the read-only reader") from exc
             raise
         yield db
