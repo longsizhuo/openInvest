@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.73.1](https://github.com/longsizhuo/openInvest/compare/v0.73.0...v0.73.1) (2026-12-10)
+
+
+### Docs
+
+* **readme:** mark 5 P0 MCP tools live on Hosted MCP ([d7d38f7](https://github.com/longsizhuo/openInvest/commit/d7d38f7106948c2fdca117320ccf44c98e4cd05c))
+
 ## [0.73.0](https://github.com/longsizhuo/openInvest/compare/v0.72.0...v0.73.0) (2026-12-10)
 
 
