@@ -21,6 +21,7 @@ from openinvest.core.evidence_eligibility import (
     read_sealed_record,
 )
 from openinvest.core.historical_decision import historical_native_reasoning
+from openinvest.utils.read_only import connect_sqlite_reader, sqlite_reader
 
 
 class BankReviewWindowExpired(EvidenceUnavailable):
@@ -565,10 +566,8 @@ def _referenced_audit_records(owner: Path, payload: dict) -> dict:
     versions = payload.get("source_event_versions", {})
     ids = set()
     if versions:
-        import sqlite3
-
         database = owner / "db/events.db"
-        connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+        connection = connect_sqlite_reader(database)
         try:
             for eid, version in versions.items():
                 ids.add("event:" + eid)
@@ -1237,7 +1236,6 @@ def seal_decision_transcript(root, evidence, text, *, publish):
 def _pending_risk_status(memory_root: Path, symbol: str, context: dict, *, now=None) -> str:
     """Recheck exact, unpublished downside causes that have yet to reach the request queue."""
     from contextlib import closing
-    import sqlite3
 
     from openinvest.core.memory_store import MemoryStore
     from openinvest.db.event_store import EventStore
@@ -1254,7 +1252,9 @@ def _pending_risk_status(memory_root: Path, symbol: str, context: dict, *, now=N
     covered_plans = inputs.get("source_plan_bindings") or []
     covered_events = context.get("source_event_versions") or {}
     market_risks = []
-    with closing(sqlite3.connect(outbox.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    with sqlite_reader(outbox) as db:
+        if db is None:
+            return "clear"
         rows = db.execute(
             """
             SELECT n.id, n.category, n.payload

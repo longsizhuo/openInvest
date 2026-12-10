@@ -40,7 +40,7 @@ from openinvest.calc.transaction_costs import (  # noqa: F401
 )
 
 log = logging.getLogger(__name__)
-_STORE = MarketStore()
+_STORE = MarketStore(lazy=True)
 _SOURCE_METADATA = weakref.WeakKeyDictionary()
 
 

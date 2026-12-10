@@ -19,8 +19,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import frontmatter
 from openinvest.paths import INVEST_ROOT
 from openinvest.utils import oslock
+from openinvest.utils.read_only import storage_is_read_only
 
 MEMORY_ROOT = INVEST_ROOT / "memory"
+HOLDING_DELETION_COMMITS = "holding_deletion_commits"
+HOLDING_DELETION_ID = "holding_deletion_id"
+_HOLDING_DELETION_INTENT = "delete_holding_intent"
 
 
 @contextmanager
@@ -33,6 +37,8 @@ def _file_lock(path: Path):
     unlink 只在**仍持锁**时做。fd 开着期间 inode 不会被复用，所以 ino 相等 = 确是同一把锁。
     （滚动升级窗口：旧版本进程不做核对，极端时序下可能与新版本同时进临界区，窗口仅毫秒级。）
     """
+    if storage_is_read_only():
+        raise PermissionError("A read-only analysis cannot acquire a writable storage lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_suffix(path.suffix + ".lock")
     while True:
@@ -179,7 +185,8 @@ class MemoryStore:
 
     def __init__(self, root: Optional[Path] = None):
         self.root = Path(root) if root else MEMORY_ROOT
-        self.root.mkdir(parents=True, exist_ok=True)
+        if not storage_is_read_only():
+            self.root.mkdir(parents=True, exist_ok=True)
 
     @property
     def data_root(self) -> Path:
@@ -216,8 +223,12 @@ class MemoryStore:
         """读取 memory 文档；不存在返回 None"""
         path = self.path_of(name)
         relative = path.resolve().relative_to(self.root.resolve())
-        with _file_lock(path):
+        if storage_is_read_only():
+            # Writers publish complete documents through atomic replacement.
             doc = self._read_unlocked(path, name)
+        else:
+            with _file_lock(path):
+                doc = self._read_unlocked(path, name)
         if doc is not None and (relative.parts[0] == "insights" or doc.type == "insight"):
             from openinvest.core.evidence_eligibility import Eligibility
             if not Eligibility(self.data_root).allows_insight(
@@ -434,7 +445,28 @@ class MemoryStore:
         if (isinstance(reference,dict) and value.get('action') in {'deposit','withdraw'}
                 and (reference.get('sec_type')=='CASH' or reference.get('kind') in {'fx_conversion','fx_conversion_rollback'})):
             value['external']=False
-        append_jsonl(self.root / "portfolio_history.jsonl",value)
+        history = self.root / "portfolio_history.jsonl"
+        if value.get("action") == "delete_holding" and value.get(HOLDING_DELETION_ID):
+            # Publish the audit intent before the atomic portfolio commit can expose the deletion.
+            # Replace the history file under its normal append lock so a failed write cannot tear a JSONL line.
+            value["action"] = _HOLDING_DELETION_INTENT
+            line = json.dumps(value, ensure_ascii=False) + "\n"
+            with _file_lock(history):
+                try:
+                    existing = history.read_text(encoding="utf-8", newline="")
+                except FileNotFoundError:
+                    existing = ""
+                if existing and not existing.endswith("\n"):
+                    existing += "\n"
+                _atomic_write_text(history, existing + line)
+                if os.name != "nt":
+                    fd = os.open(self.root, os.O_RDONLY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+            return
+        append_jsonl(history, value)
 
     def read_history(self) -> List[Dict[str, Any]]:
         path = self.root / "portfolio_history.jsonl"
@@ -446,4 +478,16 @@ class MemoryStore:
                 line = line.strip()
                 if line:
                     out.append(json.loads(line))
+        if any(row.get("action") == _HOLDING_DELETION_INTENT for row in out if isinstance(row, dict)):
+            portfolio = self._read_unlocked(self.path_of("portfolio"), "portfolio")
+            committed = set(portfolio.get(HOLDING_DELETION_COMMITS, [])) if portfolio is not None else set()
+            # Portfolio replacement is the commit point. A crash or failed replacement can leave
+            # an audit intent, which is never replayed as a completed deletion without its receipt.
+            visible = []
+            for row in out:
+                if not isinstance(row, dict) or row.get("action") != _HOLDING_DELETION_INTENT:
+                    visible.append(row)
+                elif row[HOLDING_DELETION_ID] in committed:
+                    visible.append({**row, "action": "delete_holding"})
+            return visible
         return out

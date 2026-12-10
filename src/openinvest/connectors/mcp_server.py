@@ -49,6 +49,7 @@ from openinvest.services.asset_correlation import (
 )
 from openinvest.services.holdings_import import MAX_IMPORT_BYTES, MAX_IMPORT_ROWS
 from openinvest.utils.advisory import is_advisory_mode, require_research_account
+from openinvest.utils.read_only import read_only_storage
 from openinvest.utils.symbols import safe_symbol
 
 # client（Claude Code 等）靠这些 hint 决定要不要弹确认：
@@ -225,13 +226,16 @@ def status() -> Dict[str, Any]:
 def performance() -> dict[str, Any]:
     """Read account returns, drawdown, volatility, XIRR, benchmark and valuation dates.
 
-    This uses the same ledger replay as `openinvest performance`. Inspect `status`,
+    This uses the same ledger replay as `openinvest performance` and reads the
+    checkpointed market cache. Inspect `status`,
     `data_quality` and `price_basis` before quoting results. An empty or short history
     returns `insufficient_history`. An uninitialized ledger returns `needs_setup`.
     """
     _check_advisory()
+    from openinvest.db.market_store import market_price_snapshot
     from openinvest.services.account_performance import build_account_performance
-    return build_account_performance()
+    with read_only_storage(), market_price_snapshot() as prices:
+        return build_account_performance(cached_prices=prices)
 
 
 @_tool(annotations=_RO)
@@ -247,11 +251,13 @@ def correlate(
     """Compare daily returns with a Pearson matrix and an alert for each |r| >= 0.7 pair.
 
     Includes per-symbol and pairwise sample counts and reasons for missing results.
-    Each pair needs at least 20 shared return dates. Undefined coefficients are null.
+    Reads the checkpointed market cache. Each pair needs at least 20 shared
+    return dates. Undefined coefficients are null.
     """
     _check_advisory()
     from openinvest.services.asset_correlation import build_portfolio_correlation
-    return build_portfolio_correlation(symbols, days)
+    with read_only_storage():
+        return build_portfolio_correlation(symbols, days)
 
 
 @_tool(annotations=_RO)
@@ -261,12 +267,13 @@ def portfolio_brief() -> dict[str, Any]:
 
     Includes holdings, watchlist, cash and invested allocation drift from strategy
     targets, discipline counts, recent verdicts and pending work. Valuation uses
-    cached closes and FX with recorded cost as a fallback for missing prices.
+    checkpointed closes and FX with recorded cost as a fallback for missing prices.
     """
     _check_advisory()
     from openinvest.paths import INVEST_ROOT
     from openinvest.services.agent_brief import build_brief
-    return build_brief(INVEST_ROOT, account_view=True)
+    with read_only_storage():
+        return build_brief(INVEST_ROOT, account_view=True)
 
 
 @_tool(annotations=_RO)

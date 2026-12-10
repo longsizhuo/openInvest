@@ -1,7 +1,6 @@
 """Acquisition evidence permits a source report, never truth or learning by itself."""
 from __future__ import annotations
 
-from contextlib import closing
 from datetime import datetime,timedelta,timezone
 import hashlib
 import importlib
@@ -9,9 +8,9 @@ import json
 import math
 import sys
 from pathlib import Path
-import sqlite3
 
 from openinvest.core.evidence_eligibility import Eligibility,EvidenceIntegrityError,digest,source_artifact_ids
+from openinvest.utils.read_only import sqlite_reader
 
 COLLECTORS={
     "openinvest.services.news_sources.ddgs_news":"fetch_ddgs_news",
@@ -224,7 +223,9 @@ def reporting_use(data_root,source,*,as_of=None,policy=None):
     if not meta.get("source_snapshot_id") and not meta.get("collector_capture_id"):return result
     path=root/"db/source_snapshots.sqlite"
     if not path.exists():return result
-    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as connection:
+    with sqlite_reader(path) as connection:
+        if connection is None:
+            return result
         snapshot=meta.get("source_snapshot_id")
         captured=None
         if snapshot and connection.execute("SELECT 1 FROM sqlite_master WHERE name='raw_input_snapshots'").fetchone():
@@ -305,8 +306,11 @@ def backend_observation_use(data_root,event,ident,*,as_of=None,policy=None,expec
     if not path.exists():return False
     gate=policy or ReportingPolicy(data_root)
     if "backend_observation:"+str(ident) in gate.excluded_ids():return False
-    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as connection:
-        if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='backend_observations'").fetchone():return False
+    with sqlite_reader(path) as connection:
+        if connection is None or not connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='backend_observations'"
+        ).fetchone():
+            return False
         row=connection.execute("SELECT sha256,payload FROM backend_observations WHERE id=?",(ident,)).fetchone()
     if row is None:return False
     packet=json.loads(row[1])

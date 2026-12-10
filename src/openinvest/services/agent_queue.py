@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from openinvest.core.memory_store import MemoryStore, _file_lock, append_jsonl
+from openinvest.utils.read_only import sqlite_reader
 from openinvest.utils.symbols import safe_symbol
 
 NEWS_TTL = timedelta(hours=48)
@@ -104,15 +105,16 @@ def news_snapshot_id(record):
 
 
 def canonical_news_inputs(*,url=None,snapshot_id=None,processing_status=None,include_excluded=False,memory_root=None):
-    import sqlite3
-    from contextlib import closing
     owner=MemoryStore(Path(memory_root)) if memory_root is not None else MemoryStore()
     path=owner.data_root/"db/source_snapshots.sqlite"
     if not path.exists():return []
     from openinvest.core.evidence_eligibility import Eligibility,EvidenceIntegrityError,source_artifact_ids
     denied=Eligibility(owner.data_root).excluded_ids()
-    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as connection:
-        if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='raw_input_snapshots'").fetchone():return []
+    with sqlite_reader(path) as connection:
+        if connection is None or not connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='raw_input_snapshots'"
+        ).fetchone():
+            return []
         records=[];clauses=[];values=[]
         for column,value in (("url",url),("id",snapshot_id),("status",processing_status)):
             if value is not None:clauses.append(column+"=?");values.append(value)

@@ -1,9 +1,12 @@
-import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
+from pathlib import Path
+
 from openinvest.calc.symbols import is_closed_weekend
 from openinvest.paths import INVEST_ROOT
+from openinvest.utils.read_only import cached_sqlite, storage_is_read_only
 
 DB_PATH = str(INVEST_ROOT / "db" / "market_data.db")
 
@@ -35,6 +38,64 @@ _UPSERT_DAILY_PRICE = (
 )
 
 
+_OHLCV = (("high", "High"), ("low", "Low"), ("volume", "Volume"))
+_RAW_CLOSE = (("close_raw", "CloseRaw"),)
+
+
+def _daily_prices(connection, symbol, extra_columns):
+    import pandas as pd
+
+    columns = "date AS Date, close AS Close" + "".join(f", {column} AS {alias}" for column, alias in extra_columns)
+    frame = pd.read_sql_query(f"SELECT {columns} FROM daily_prices WHERE symbol = ? ORDER BY date ASC",
+                              connection, params=(symbol,))
+    if not frame.empty:
+        frame["Date"] = pd.to_datetime(frame["Date"])
+        frame = frame.set_index("Date")
+    return frame
+
+
+def _history_frame(connection, symbol, columns, days):
+    frame = _daily_prices(connection, symbol, columns)
+    if not frame.empty:
+        frame = frame.drop(columns=[alias for _, alias in columns if frame[alias].isna().all()])
+    return frame.tail(days)
+
+
+class CachedMarketPrices:
+    """Read prices from the existing checkpoint, including pre-OHLCV databases."""
+
+    def __init__(self, connection):
+        self._connection = connection
+        self._columns = None
+
+    def _available_columns(self):
+        if self._columns is None:
+            self._columns = ({row[1] for row in self._connection.execute("PRAGMA table_info(daily_prices)")}
+                             if self._connection is not None else set())
+        return self._columns
+
+    def get_history_df(self, symbol, days=730):
+        import pandas as pd
+
+        columns = self._available_columns()
+        if not columns:
+            return pd.DataFrame()
+        return _history_frame(self._connection, symbol, [column for column in _OHLCV if column[0] in columns], days)
+
+    def get_close_pair_df(self, symbol):
+        import pandas as pd
+
+        if "close_raw" not in self._available_columns():
+            return pd.DataFrame()
+        return _daily_prices(self._connection, symbol, _RAW_CLOSE)
+
+
+@contextmanager
+def market_price_snapshot():
+    with cached_sqlite(Path(DB_PATH)) as connection:
+        yield CachedMarketPrices(connection)
+
+
 class MarketStore:
     """线程安全 + 多进程并发安全的 SQLite 行情库
 
@@ -45,31 +106,41 @@ class MarketStore:
     场景：scheduler / web_api 多个进程同时读写时不再互相阻塞。
     """
 
-    def __init__(self):
-        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-        # 允许跨线程使用（配合下面的 _lock）
-        self.conn = sqlite3.connect(
-            DB_PATH,
-            check_same_thread=False,
-            timeout=5.0,  # busy_timeout fallback for older sqlite versions
-        )
-        # 跨进程并发：WAL 让 reader / writer 不再互相 block
-        # busy_timeout 让被 lock 时等 5s 而不是立刻抛 OperationalError
-        cur = self.conn.cursor()
-        cur.execute("PRAGMA journal_mode=WAL")
-        cur.execute("PRAGMA busy_timeout=5000")
-        cur.execute("PRAGMA synchronous=NORMAL")  # WAL + NORMAL 是推荐组合
-        # #104：每次进程启动回收 WAL 膨胀（TRUNCATE 失败退化为不回收，无害）。
-        # 长命读连接（exchange_fee 全局 _STORE）持有的游离读快照会让被动
-        # checkpoint 饥饿——启动时主动截断 + 读路径 rollback 双保险
-        try:
-            cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except Exception:
-            pass
-        self.conn.commit()
-
+    def __init__(self, *, lazy=False):
         self._lock = threading.RLock()
-        self._init_db()
+        self._path = DB_PATH
+        self._connection = None
+        if not lazy:
+            self._open()
+
+    @property
+    def conn(self):
+        if storage_is_read_only():
+            raise PermissionError("A read-only analysis cannot use a writable market connection")
+        with self._lock:
+            if self._connection is None:
+                self._open()
+            return self._connection
+
+    def _open(self):
+        if storage_is_read_only():
+            raise PermissionError("A read-only analysis cannot open a writable market connection")
+        Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
+        self._connection = connection
+        ready = False
+        try:
+            connection.execute("PRAGMA journal_mode=WAL").fetchall()
+            connection.execute("PRAGMA busy_timeout=5000")
+            connection.execute("PRAGMA synchronous=NORMAL")
+            # #104: a busy checkpoint reports its status as a row. I/O errors propagate.
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            self._init_db()
+            ready = True
+        finally:
+            if not ready:
+                self._connection = None
+                connection.close()
 
     def _init_db(self):
         cursor = self.conn.cursor()
@@ -176,8 +247,12 @@ class MarketStore:
                         cursor.execute(
                             f"ALTER TABLE daily_prices ADD COLUMN {col} REAL"
                         )
-                    except sqlite3.OperationalError:
-                        pass  # 另一个进程刚加完（并发启动 check-then-alter 竞态）：列已在，等价于已迁移
+                    except sqlite3.OperationalError as exc:
+                        if str(exc) != f"duplicate column name: {col}":
+                            raise
+                        existing = {row[1] for row in cursor.execute("PRAGMA table_info(daily_prices)")}
+                        if col not in existing:
+                            raise
             self.conn.commit()
 
     def save_ndq_snapshot(self, date_str, nav, stats, holdings, sectors):
@@ -224,23 +299,10 @@ class MarketStore:
         层的真 TR / RVOL 分支才能活。**全列为 NaN 的 OHLCV 列会被丢弃**，保持
         "列存在 ⟺ 有数据" 的契约（未回填的老 symbol 不会误触发真 TR 分支）。
         """
-        import pandas as pd
         with self._lock:
-            query = (
-                "SELECT date as Date, close as Close, high as High, "
-                "low as Low, volume as Volume FROM daily_prices "
-                "WHERE symbol = ? ORDER BY date ASC"
-            )
-            df = pd.read_sql_query(query, self.conn, params=(symbol,))
+            df = _history_frame(self.conn, symbol, _OHLCV, days)
             self.conn.rollback()  # #104：结束隐式读事务，别钉住 WAL checkpoint
-        if not df.empty:
-            df['Date'] = pd.to_datetime(df['Date'])
-            df = df.set_index('Date')
-            # 丢弃全 NaN 的 OHLCV 列（老库未回填时 high/low/volume 全空）
-            for col in ("High", "Low", "Volume"):
-                if col in df.columns and df[col].isna().all():
-                    df = df.drop(columns=[col])
-        return df.tail(days)
+        return df
 
     def backfill_ohlcv_row(self, symbol, date_str, close, high, low, volume,
                            source="yfinance_backfill", close_raw=None):
@@ -328,17 +390,9 @@ class MarketStore:
         单独一个方法而不是给 get_history_df 加列——后者的列集合是 regime / 技术指标一路下游的契约
         （"列存在 ⟺ 有数据"），``close_raw`` 只给估值层看。
         """
-        import pandas as pd
         with self._lock:
-            df = pd.read_sql_query(
-                "SELECT date as Date, close as Close, close_raw as CloseRaw "
-                "FROM daily_prices WHERE symbol = ? ORDER BY date ASC",
-                self.conn, params=(symbol,),
-            )
+            df = _daily_prices(self.conn, symbol, _RAW_CLOSE)
             self.conn.rollback()  # #104
-        if not df.empty:
-            df["Date"] = pd.to_datetime(df["Date"])
-            df = df.set_index("Date")
         return df
 
     def set_close_raw(self, symbol, rows):

@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from openinvest.core.evidence_eligibility import Eligibility, EvidenceIntegrityError, digest
 from openinvest.utils.market_observation import native_bank_posting_deadline, utc_time
+from openinvest.utils.read_only import sqlite_reader, storage_is_read_only
 
 CATEGORY = "bank_entry_cost_review"
 STATE = "bank_entry_cost_review"
@@ -108,7 +109,11 @@ def request_current(store, notification_id, *, now):
     path = _existing_outbox(store)
     if path is None:
         return False
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    with sqlite_reader(path) as db:
+        if db is None or (storage_is_read_only() and not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='notifications'"
+        ).fetchone()):
+            return False
         row = db.execute(
             "SELECT payload FROM notifications WHERE id=? AND category=? AND policy='internal'",
             (notification_id, CATEGORY),

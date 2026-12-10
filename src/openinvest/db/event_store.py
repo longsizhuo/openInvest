@@ -42,6 +42,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from openinvest.paths import INVEST_ROOT
+from openinvest.utils.read_only import connect_sqlite_reader, storage_is_read_only
 
 log = logging.getLogger(__name__)
 
@@ -124,11 +125,13 @@ class EventStore:
             parent=location.parent
             self.data_root=parent.parent if parent.name=="db" else parent
             self.embedding_dim=embedding_dim
-            self.conn=sqlite3.connect(location.as_uri()+"?mode=ro",uri=True,check_same_thread=False,timeout=5)
+            self.conn=connect_sqlite_reader(location,check_same_thread=False,timeout=5)
             self.conn.row_factory=sqlite3.Row
             self._vec_loaded=False
             self._lock=threading.RLock()
             return
+        if storage_is_read_only():
+            raise PermissionError("A read-only analysis cannot open a writable event database")
         parent = Path(path).parent
         self.data_root = parent.parent if parent.name == "db" else parent
         os.makedirs(os.path.dirname(path), exist_ok=True)

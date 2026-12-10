@@ -20,6 +20,7 @@ from openinvest.core.memory_store import MemoryStore, _atomic_write_text, _file_
 from openinvest.services.news_collection import RawCollection
 from openinvest.services.review_plans import _BANK_GOLD_SOURCE, _BANK_GOLD_SYMBOL, _native_bank_observations
 from openinvest.utils.market_observation import DEFAULT_QUOTE_MAX_AGE, native_bank_posting_deadline, utc_time
+from openinvest.utils.read_only import sqlite_reader
 
 _TPE = timezone(timedelta(hours=8))
 _MAX_CAPTURE = 4 * 1024 * 1024
@@ -121,7 +122,9 @@ def stage_bank_posting(store, raw, *, source_url, received_at, now=None):
 def load_original_bank_capture(store, capture_id, response_sha256):
     """Return the exact response and its account-scoped acquisition receipt."""
     journal = store.data_root / "db/source_snapshots.sqlite"
-    with closing(sqlite3.connect(journal.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    with sqlite_reader(journal) as db:
+        if db is None:
+            raise EvidenceIntegrityError("bank_capture_original_unavailable")
         db.row_factory = sqlite3.Row
         capture = db.execute("""SELECT c.sha256,c.payload,r.body_gzip
             FROM response_captures c JOIN raw_responses r ON r.sha256=?

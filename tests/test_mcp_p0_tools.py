@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from contextlib import ExitStack, closing
+from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
 
 import pandas as pd
 import pytest
@@ -13,10 +18,11 @@ from mcp.server.fastmcp.exceptions import ToolError
 from starlette.testclient import TestClient
 
 from openinvest.connectors import mcp_server as tools
+from openinvest.core import memory_store
 from openinvest.core.memory_store import MemoryStore
 from openinvest.core.portfolio_manager import PortfolioManager
 from openinvest.db.market_store import MarketStore
-from openinvest.services import account_performance
+from openinvest.services import account_performance, agent_queue
 
 
 def _holding(symbol: str, **fields) -> dict:
@@ -79,6 +85,7 @@ def test_performance_reports_return_drawdown_benchmark_and_dates(market, monkeyp
     store.append_history({"ts_origin": "2026-01-05T10:00:00", "action": "buy", "symbol": "AAA",
                           "units": 10, "currency": "CNY", "price": 10, "funding_source": "external_funding"})
     market.save_generic_price("AAA", "2026-01-05", 10)
+    market.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     first = tools.performance()
     assert first["status"] == "insufficient_history" and first["reason"] == "fewer_than_2_valuation_days"
     assert first["data_quality"]["days"] == 1 and first["as_of"] == "2026-01-05"
@@ -87,6 +94,7 @@ def test_performance_reports_return_drawdown_benchmark_and_dates(market, monkeyp
         market.save_generic_price("AAA", day, price)
     market.save_generic_price("BENCH", "2026-01-05", 100)
     market.save_generic_price("BENCH", "2026-01-07", 110)
+    market.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     monkeypatch.setattr(account_performance, "_benchmark_symbol", lambda: "BENCH")
     monkeypatch.setattr(account_performance, "get_history_data", lambda *_: pd.DataFrame())
     monkeypatch.setattr(account_performance, "_BENCH_REFRESHED", {})
@@ -111,7 +119,8 @@ def test_correlate_uses_pairwise_dates_and_keeps_pairs_when_history_is_missing(m
                           index=first.index[5:].tz_localize(None).tz_localize("America/New_York"))
     history = {"510300.SS": first, "BBB": second, "EMPTY": pd.DataFrame(), "THIN": first.iloc[:12],
                "FLAT": frame(42, 40, scale=0), "EARLY": frame(85, 30)}
-    monkeypatch.setattr("openinvest.utils.exchange_fee.get_history_data", lambda sym, period: history[sym])
+    monkeypatch.setattr("openinvest.db.market_store.CachedMarketPrices.get_history_df",
+                        lambda self, sym, **kwargs: history[sym])
 
     result = rpc("tools/call", name="correlate", arguments={})["structuredContent"]
     assert result["status"] == "ok" and result["days"] == 90
@@ -165,6 +174,7 @@ def test_portfolio_brief_is_offline_and_uses_only_public_ledger_fields(market, m
     today = date.today()
     last_session = pd.bdate_range(end=today - timedelta(days=1), periods=1)[0].date()
     market.save_generic_price("AAA", last_session.isoformat(), 20)
+    market.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     for days, symbol, verdict in [(1, "AAA", "HOLD"), (3, "BBB", "TRIM")]:
         folder = store.root / ".committee" / (today - timedelta(days=days)).isoformat()
         folder.mkdir(parents=True)
@@ -188,6 +198,104 @@ def test_portfolio_brief_is_offline_and_uses_only_public_ledger_fields(market, m
     assert [row["verdict"] for row in result["recent_decisions"]] == ["HOLD", "TRIM"]
     serialized = json.dumps(result)
     assert private_path not in serialized and secret not in serialized
+
+
+def _storage_snapshot(root):
+    return {
+        path.relative_to(root): (path.stat().st_mtime_ns, sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
+        for path in root.rglob("*")
+    }
+
+
+@pytest.mark.parametrize("cache_state", ["missing", "closed", "active_wal"])
+def test_analysis_tools_leave_ledger_and_sqlite_files_untouched(tmp_path, monkeypatch, rpc, cache_state):
+    store = _ledger(_holding("AAA"), cash={"CNY": 200}, watchlist=("BBB",))
+    price_path = tmp_path / "market" / "market_data.db"
+    monkeypatch.setattr("openinvest.db.market_store.DB_PATH", str(price_path))
+    monkeypatch.setattr(account_performance, "_benchmark_symbol", lambda: "BENCH")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Read-only analysis tried to fetch market data or score interventions")
+
+    monkeypatch.setattr(account_performance, "get_history_data", forbidden)
+    monkeypatch.setattr("openinvest.utils.exchange_fee.get_history_data", forbidden)
+    monkeypatch.setattr("openinvest.jobs.intervention_review.score", forbidden)
+    dreams = store.root / ".dreams"
+    dreams.mkdir()
+    (dreams / "interventions.jsonl").write_text('{"asset":"AAA","date":"2026-01-05"}\n')
+
+    sessions = pd.bdate_range(end=date.today() - timedelta(days=1), periods=26)
+    first_day = sessions[0].date().isoformat()
+    store.append_history({"ts_origin": f"{first_day}T10:00:00", "action": "buy", "symbol": "AAA",
+                          "units": 10, "currency": "CNY", "price": 10, "funding_source": "external_funding"})
+
+    with ExitStack() as connections:
+        if cache_state != "missing":
+            market = MarketStore()
+            connections.enter_context(closing(market.conn))
+            for i, stamp in enumerate(sessions):
+                day = stamp.date().isoformat()
+                value = 100 + i + i % 2
+                for symbol, price in (("AAA", value), ("BBB", 2 * value), ("BENCH", value + 5)):
+                    market.save_generic_price(symbol, day, price)
+            market.mark_fetched("SENTINEL")
+            source_path = store.data_root / "db" / "source_snapshots.sqlite"
+            source_path.parent.mkdir()
+            news = connections.enter_context(closing(sqlite3.connect(source_path)))
+            news.execute("PRAGMA journal_mode=WAL").fetchall()
+            news.execute("CREATE TABLE raw_input_snapshots (id TEXT, url TEXT, status TEXT, payload TEXT)")
+            entry = {"url": "https://example.invalid/brief", "title": "Synthetic pending news",
+                     "queued_at": datetime.now(timezone.utc).isoformat(), "source_snapshot_id": "synthetic-news"}
+            entry["content_sha256"] = agent_queue.news_content_hash(entry)
+            news.execute("INSERT INTO raw_input_snapshots VALUES (?, ?, 'pending', ?)",
+                         (entry["source_snapshot_id"], entry["url"], json.dumps(entry)))
+            news.commit()
+            if cache_state == "active_wal":
+                market.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                news.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                market.mark_fetched("PENDING_REFRESH")
+                news.execute("CREATE TABLE producer_progress (id INTEGER)")
+                news.commit()
+                assert price_path.with_name("market_data.db-wal").stat().st_size > 0
+            else:
+                connections.close()
+
+        # Compare the ledger, directory entries, database pages, WAL and SHM after each RPC.
+        before = _storage_snapshot(tmp_path)
+        performance = rpc("tools/call", name="performance", arguments={})["structuredContent"]
+        assert _storage_snapshot(tmp_path) == before
+        correlation = rpc("tools/call", name="correlate", arguments={"symbols": ["AAA", "BBB", "NONE"]})["structuredContent"]
+        assert _storage_snapshot(tmp_path) == before
+        brief = rpc("tools/call", name="portfolio_brief", arguments={})["structuredContent"]
+        assert _storage_snapshot(tmp_path) == before
+        assert brief["discipline"]["interventions"] == 1
+        assert brief["pending"]["news"] == (0 if cache_state == "missing" else 1)
+        assert correlation["skipped_symbols"]["NONE"] == "no_daily_prices"
+        if cache_state == "missing":
+            assert not price_path.parent.exists()
+            assert performance["status"] == "insufficient_history"
+            assert correlation["status"] == "insufficient_data"
+            assert brief["allocation"]["cost_fallback_count"] == 1
+        else:
+            assert performance["benchmark"]["symbol"] == "BENCH"
+            assert correlation["correlation_matrix"]["AAA"]["BBB"] == 1.0
+            assert brief["allocation"]["cost_fallback_count"] == 0
+
+
+def test_cold_analysis_tools_do_not_create_a_data_directory(tmp_path):
+    data_root = tmp_path / "unused-tenant"
+    before = _storage_snapshot(tmp_path)
+    env = {**os.environ, "INVEST_HOME": str(data_root), "PYTHONDONTWRITEBYTECODE": "1"}
+    run = subprocess.run([sys.executable, "-c", """
+from openinvest.connectors import mcp_server
+from openinvest.utils import exchange_fee
+
+assert mcp_server.performance()['status'] == 'needs_setup'
+assert mcp_server.correlate()['status'] == 'needs_setup'
+assert mcp_server.portfolio_brief()['status'] == 'needs_setup'
+"""], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+    assert _storage_snapshot(tmp_path) == before
 
 
 def test_ledger_errors_preserve_sqlite_failure_without_exposing_path(monkeypatch, rpc):
@@ -224,6 +332,43 @@ def test_delete_holding_previews_then_deletes_the_normalized_symbol_and_audits(r
     assert audit["reason"] == args["reason"] and audit["source"] == "mcp"
     assert tools.delete_holding("510300.SS", confirm=True)["reason"] == "holding_not_found"
     assert store.read_history() == [audit]
+
+
+@pytest.mark.parametrize("failed_file", ["portfolio_history.jsonl", "portfolio.md"])
+def test_delete_audit_and_portfolio_failures_allow_the_same_key_to_retry(rpc, monkeypatch, failed_file):
+    store = _ledger(_holding("AAA"), cash={"CNY": 120})
+    store.append_history({"action": "deposit", "symbol": "CNY", "units": 120})
+    history_before = store.read_history()
+    portfolio_before = store.path_of("portfolio").read_bytes()
+    history_file = store.root / "portfolio_history.jsonl"
+    history_bytes = history_file.read_bytes()
+    original_write = memory_store._atomic_write_text
+
+    def fail(path, *args, **kwargs):
+        if path.name == failed_file:
+            raise OSError("/private/test-ledger")
+        return original_write(path, *args, **kwargs)
+
+    arguments = {"symbol": "AAA", "confirm": True, "idempotency_key": "transaction-retry", "reason": "Duplicate row"}
+    with monkeypatch.context() as rejected_write:
+        rejected_write.setattr(memory_store, "_atomic_write_text", fail)
+        failure = rpc("tools/call", name="delete_holding", arguments=arguments)
+        assert failure["isError"] and "/private/test-ledger" not in json.dumps(failure)
+
+    assert store.path_of("portfolio").read_bytes() == portfolio_before
+    assert PortfolioManager().holdings.find("AAA") is not None
+    assert store.read_history() == history_before
+    if failed_file == "portfolio_history.jsonl":
+        assert history_file.read_bytes() == history_bytes
+    else:
+        assert json.loads(history_file.read_bytes().splitlines()[-1])["action"] == "delete_holding_intent"
+
+    assert rpc("tools/call", name="delete_holding", arguments=arguments)["structuredContent"]["status"] == "ok"
+    assert not PortfolioManager().holdings and PortfolioManager().cash == {"CNY": 120}
+    assert rpc("tools/call", name="delete_holding", arguments=arguments)["structuredContent"]["status"] == "duplicate"
+    deposit, deletion = store.read_history()
+    assert deposit == history_before[0]
+    assert (deletion["action"], deletion["symbol"], deletion["reason"]) == ("delete_holding", "AAA", "Duplicate row")
 
 
 def test_delete_requires_literal_confirmation_and_symbol(rpc):

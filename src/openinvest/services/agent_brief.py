@@ -91,7 +91,7 @@ def _account_view(pm: Any, brief: Dict[str, Any]) -> Dict[str, Any]:
     decisions = [{"date": row["date"], "symbol": row["symbol"], "verdict": row["parsed"]["verdict"]}
                  for row in recent if row["date"] <= today.isoformat() and is_ticker(row["symbol"])
                  and row["parsed"]["verdict"] in _VERDICTS]
-    discipline = discipline_summary()
+    discipline = discipline_summary(include_outcomes=False)
     return {
         "status": brief["status"], "pending": brief["pending"],
         "holdings": holdings[:MAX_SYMBOLS], "holdings_count": len(holdings),
@@ -105,9 +105,7 @@ def _account_view(pm: Any, brief: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _allocation_snapshot(pm: Any, day: str) -> Dict[str, Any]:
-    from contextlib import closing
-
-    from openinvest.db.market_store import MarketStore
+    from openinvest.db.market_store import market_price_snapshot
     from openinvest.services.account_performance import GOLD_PROXY_KIND, _at, _fx_series, _price_series
     from openinvest.services.review_plan_conditions import _BANK_GOLD_SYMBOL
     from openinvest.utils.base_currency import base_currency
@@ -129,8 +127,7 @@ def _allocation_snapshot(pm: Any, day: str) -> Dict[str, Any]:
 
     currencies = set(cash) | {str(row.get("cost_currency") or "CNY").upper() for row in positions}
     currencies.update(str(row.get("currency") or "CNY").upper() for row in pending)
-    store = MarketStore()
-    with closing(store.conn):
+    with market_price_snapshot() as store:
         rates = {currency: _at(_fx_series(store, currency, base), day)[0] for currency in currencies if currency != base}
         prices = {h["symbol"]: _at(_price_series(store, h["symbol"], h, since=day)[0], day)[0]
                   for h in positions}

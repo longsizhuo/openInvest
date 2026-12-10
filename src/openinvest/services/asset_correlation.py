@@ -123,8 +123,8 @@ def _market_context(returns: pd.DataFrame, load_history: Callable[[str], pd.Data
 
 def build_portfolio_correlation(symbols: list[str] | None, days: int) -> dict[str, Any]:
     from openinvest.core.portfolio_manager import MemoryNotInitialized, PortfolioManager
+    from openinvest.db.market_store import market_price_snapshot
     from openinvest.utils.eastmoney_fund import canonical_fund_symbol
-    from openinvest.utils.exchange_fee import get_history_data
 
     if type(days) is not int or not MIN_CORRELATION_DAYS <= days <= MAX_CORRELATION_DAYS:
         return {"status": "error", "reason": "days_out_of_range"}
@@ -143,7 +143,7 @@ def build_portfolio_correlation(symbols: list[str] | None, days: int) -> dict[st
     unique = list(dict.fromkeys(canonical_symbol(s) for s in symbols))
     end = date.today()
     start = end - timedelta(days=days - 1)
-    load_history = lambda symbol: get_history_data(symbol, "2y")
-    out = build_correlation(unique[:MAX_CORRELATION_SYMBOLS], load_history, start=start, end=end)
+    with market_price_snapshot() as prices:
+        out = build_correlation(unique[:MAX_CORRELATION_SYMBOLS], prices.get_history_df, start=start, end=end)
     out["skipped_symbols"].update(dict.fromkeys(unique[MAX_CORRELATION_SYMBOLS:], "symbol_limit"))
     return {**out, "days": days, "start": start.isoformat(), "end": end.isoformat()}

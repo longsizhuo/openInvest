@@ -46,7 +46,7 @@ from openinvest.calc.gold import GOLD_OZ_PER_GRAM
 from openinvest.calc.ledger_replay import PENDING_SIGN, external_flow, later_split_factors, replay_ledger
 from openinvest.core.portfolio_manager import MemoryNotInitialized, PortfolioManager
 from openinvest.core.schemas import Activity
-from openinvest.db.market_store import MarketStore
+from openinvest.db.market_store import CachedMarketPrices, MarketStore
 from openinvest.utils.base_currency import base_currency
 from openinvest.utils.eastmoney_fund import canonical_fund_symbol, extract_fund_code
 from openinvest.utils.exchange_fee import get_history_data
@@ -223,7 +223,7 @@ def _at(series: Optional[pd.Series], day: str) -> Tuple[Optional[float], bool]:
 _INSUFFICIENT_MSG = "账户历史不足 2 个交易日，记满后出现"
 
 def build_account_performance(pm: Optional[PortfolioManager] = None, *, today: Optional[str] = None,
-                              base: Optional[str] = None) -> Dict[str, Any]:
+                              base: Optional[str] = None, cached_prices: CachedMarketPrices | None = None) -> Dict[str, Any]:
     """status["performance"] / 日报"账户业绩"段共用的业绩块。
 
     缺账本文件返回 needs_setup，历史不足 2 个估值日返回 insufficient_history。
@@ -253,7 +253,7 @@ def build_account_performance(pm: Optional[PortfolioManager] = None, *, today: O
     _register_ledger_symbols(by_sym, activities)   # 账本里有、持仓里已没有的 symbol：元数据从流水推
 
     # 价格序列（只读库）与价格口径先定——下面要据此决定哪些收入类事件进回放
-    store = MarketStore()
+    store = cached_prices if cached_prices is not None else MarketStore()
     first_day = events[0]["date"]
     symbols = set(by_sym) | {ev["symbol"] for ev in events if ev["symbol"] or ev["units"]}   # 无 symbol 的利息 / 费用只动现金
     basis_gaps: Dict[str, Any] = {}
@@ -378,7 +378,7 @@ def build_account_performance(pm: Optional[PortfolioManager] = None, *, today: O
         rows.append((day, nav, round(inflow, 2), round(outflow, 2)))
 
     cfg_symbol = _benchmark_symbol()
-    bench = _benchmark_closes(store, cfg_symbol, today) if cfg_symbol else {}
+    bench = _benchmark_closes(store, cfg_symbol, today, refresh=cached_prices is None) if cfg_symbol else {}
     out = account_metrics(rows, opening_nav, today, benchmark_symbol=cfg_symbol if bench else "",
                           benchmark_closes=bench)
     bench_missing = None
@@ -427,9 +427,9 @@ def _benchmark_symbol() -> str:
 _BENCH_REFRESHED: Dict[str, str] = {}
 
 
-def _benchmark_closes(store: MarketStore, symbol: str, today: str) -> Dict[str, float]:
+def _benchmark_closes(store: MarketStore | CachedMarketPrices, symbol: str, today: str, *, refresh=True) -> Dict[str, float]:
     """基准收盘 {date: close}：每进程每天最多经 get_history_data 刷一次，之后只读行情库；失败返回空。"""
-    if _BENCH_REFRESHED.get(symbol) != today:
+    if refresh and _BENCH_REFRESHED.get(symbol) != today:
         try:
             get_history_data(symbol, "max")
             _BENCH_REFRESHED[symbol] = today

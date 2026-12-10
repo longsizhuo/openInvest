@@ -130,6 +130,7 @@ jobs:
         run: |
           uv run python -c "from openinvest.services.finbert_sentiment import score_news"
           uv run python -c "from openinvest.services.asset_correlation import build_correlation"
+          uv run python -c "from openinvest.utils.read_only import read_only_storage"
           uv run python -c "import openinvest.calc.user_alpha, openinvest.services.action_plan, openinvest.services.user_alpha"
           uv run python -c "from openinvest.services.research_bundle import get_research_bundle, resolve_research_view; from openinvest.services.research_publisher import publish_research_bundle; from openinvest.calc.research_distribution import compute_research_fields; from openinvest.calc.research_plan import preview_constrained_plan"
           uv run python -c "import openinvest.calc.research_allocation, openinvest.calc.research_evaluation, openinvest.calc.signal_statistics, openinvest.calc.technical_signals"

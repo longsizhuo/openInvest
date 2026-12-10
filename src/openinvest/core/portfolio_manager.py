@@ -18,11 +18,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+from uuid import uuid4
 
 from pydantic import ValidationError
 
 from openinvest.calc.symbols import is_ticker
-from openinvest.core.memory_store import MemoryStore, _DocTx
+from openinvest.core.memory_store import HOLDING_DELETION_COMMITS, HOLDING_DELETION_ID, MemoryStore, _DocTx
 from openinvest.core.schemas import validate_portfolio
 from openinvest.services.symbol_map import canonical_symbol, resolve_symbol
 
@@ -583,14 +584,16 @@ class PortfolioManager:
                 if not is_tracking and units > 0 and not force:
                     raise ValueError(f"{symbol} 持仓 {units} > 0，请先 sell 或加 --force 强删")
                 p["holdings"] = [h for h in holdings if h.get("symbol") != symbol]
+                deletion_id = uuid4().hex
+                p[HOLDING_DELETION_COMMITS] = [*(p.get(HOLDING_DELETION_COMMITS) or []), deletion_id]
+                self.store.append_history({
+                    "ts_origin": _now_iso_local(), "action": "delete_holding", "symbol": symbol,
+                    "source": source, HOLDING_DELETION_ID: deletion_id,
+                    **({"reason": reason} if reason else {}),
+                })
         except _DuplicateKey:
             return _duplicate(idempotency_key)
         self._reload()
-        self.store.append_history({
-            "ts_origin": _now_iso_local(), "action": "delete_holding",
-            "symbol": symbol, "source": source,
-            **({"reason": reason} if reason else {}),
-        })
         return {"status": "ok", "deleted": symbol}
 
     def buy(

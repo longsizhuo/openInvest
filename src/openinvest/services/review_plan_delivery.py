@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 
 from openinvest.core.evidence_eligibility import (
     EvidenceIntegrityError,
@@ -14,6 +13,7 @@ from openinvest.core.evidence_eligibility import (
     read_sealed_record,
 )
 from openinvest.services.review_plan_conditions import _BANK_GOLD_SYMBOL, _uses_fx_reference
+from openinvest.utils.read_only import sqlite_reader, storage_is_read_only
 
 
 def _next_posting_already_reviewed(store, symbol, record):
@@ -137,10 +137,12 @@ def plan_notice_current(store, payload, *, scope=None, now=None):
         return False
     if scope is None:
         # Queued host work may be inspected without opening a writable outbox.
-        from contextlib import closing
-
         path = (store.data_root / "db/notification_outbox.sqlite").resolve()
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        with sqlite_reader(path) as db:
+            if db is None or (storage_is_read_only() and not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='notification_meta'"
+            ).fetchone()):
+                return False
             row = db.execute("SELECT value FROM notification_meta WHERE key='scope'").fetchone()
             if row is None:
                 raise ValueError("notification_outbox_scope_missing")

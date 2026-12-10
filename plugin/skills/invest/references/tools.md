@@ -16,6 +16,8 @@
 | `delete_holding` | Pass `symbol` and `confirm=false` to preview. Pass `confirm=true` to delete the row, including a positive balance. An optional `reason` is recorded in the private ledger history. Pending fund orders block deletion. |
 | `import_holdings` | Pass either `rows` or literal `csv_text` with a header. Both use `symbol`, `units` and optional `kind`, `avg_cost`, `cost_currency`, `unit_label`, `channel` and `display_name` fields. The limit is 500 rows and 256 KiB. The default `dry_run=true` previews additions, conflicts and row errors. Explicit `dry_run=false` adds missing symbols atomically after validation. |
 
+The three read tools use the most recent completed database checkpoint. Market updates still in the write-ahead log become visible after a market-data writer checkpoints them.
+
 For Hosted calls to the two write tools, use distinct `idempotency_key` values for previews and commits. Reuse a key when retrying the same call. Local MCP accepts the same keys as optional arguments.
 
 ## Subcommand overview
