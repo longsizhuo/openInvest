@@ -40,16 +40,19 @@ ENTITY_CANONICAL_PATTERNS: List[Tuple[re.Pattern, str]] = [
 # 高严重度事件）。
 # 规则：去前导零后不足 4 位补到 4 位；本身 >4 位（如 80737.HK 人民币柜台）原样保留。
 _HK_TICKER_RE = re.compile(r"^0*(\d{1,5})\.HK$", re.I)
+# Common US class A/B spellings. Do not replace arbitrary single-letter suffixes:
+# .L / .T / .V / .F also identify exchanges, not share classes.
+_US_CLASS_SHARE_RE = re.compile(r"^([A-Z]{1,5})\.([AB])$")
 
 
 def normalize_symbol(symbol: str) -> str:
-    """把 ticker 归一成 yfinance canonical 写法。非港股原样返回（仅 strip + upper）。"""
+    """归一港股补零和美股 A/B 类别股（BRK.B → BRK-B）；其余仅 strip + upper。"""
     s = str(symbol or "").strip().upper()
     m = _HK_TICKER_RE.match(s)
-    if not m:
-        return s
-    digits = m.group(1)
-    return f"{digits.zfill(4) if len(digits) < 4 else digits}.HK"
+    if m:
+        digits = m.group(1)
+        return f"{digits.zfill(4) if len(digits) < 4 else digits}.HK"
+    return _US_CLASS_SHARE_RE.sub(r"\1-\2", s)
 
 
 def canonical_symbol(symbol: str, kind: Optional[str] = None) -> str:
@@ -110,7 +113,7 @@ def resolve_cn_code(symbol: str, *, is_fund: Optional[Callable[[str], bool]] = N
     """把不完整的中国代码补成行情层认的写法；其余同 :func:`normalize_symbol`。
 
     ``110011`` → ``FUND:110011``（东方财富查得到）/ ``603083`` → ``603083.SS``；
-    ``600519.SH`` → ``600519.SS``；``FUND:``、带后缀、港美股原样（只 strip + upper）。
+    ``600519.SH`` → ``600519.SS``；其余按 normalize_symbol 处理（含港股补零、美股 A/B 类别股）。
     ``is_fund`` 可注入（测试 / 离线）；默认查东方财富，查询失败时抛出异常，保留代码的歧义。
     """
     s = normalize_symbol(symbol)

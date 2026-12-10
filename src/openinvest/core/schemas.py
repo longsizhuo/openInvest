@@ -112,7 +112,7 @@ class StrategyData(BaseModel):
 
     target_allocation_stock: float = Field(..., ge=0, le=1)
     target_allocation_cash: float = Field(..., ge=0, le=1)
-    target_assets: List[TargetAsset] = Field(..., min_length=1)
+    target_assets: List[TargetAsset] = Field(default_factory=list)
 
     analyze_held_positions: bool = Field(default=False, strict=True)
     action_plan_policy: ActionPlanPolicy | None = None
@@ -387,3 +387,4 @@ def _validated_dict(model_cls: type[BaseModel], metadata: Dict[str, Any]) -> Dic
     cleaned = {k: v for k, v in metadata.items() if k not in {"name", "type", "updated"}}
     instance = model_cls.model_validate(cleaned)
     return instance.model_dump(exclude_none=True)
+

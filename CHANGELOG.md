@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.71.1](https://github.com/longsizhuo/openInvest/compare/v0.71.0...v0.71.1) (2026-12-10)
+
+
+### Docs
+
+* **readme:** add CLI vs Local MCP vs Hosted MCP comparison table ([12e8bbc](https://github.com/longsizhuo/openInvest/commit/12e8bbc3eb843428d0a06e0a5889885781382cd9))
+
 ## [0.71.0](https://github.com/longsizhuo/openInvest/compare/v0.70.1...v0.71.0) (2026-12-09)
 
 

@@ -53,6 +53,31 @@ def test_get_quote_direct(monkeypatch):
     assert q.extra["day_change_pct"] == pytest.approx(1.9417, rel=1e-3)
 
 
+@pytest.mark.parametrize("symbol,proxy,expected", [
+    ("BRK.B", None, "BRK-B"), ("BF.B", None, "BF-B"),
+    ("CWEN.A", None, "CWEN-A"), ("BRK-B", None, "BRK-B"),
+    ("BRK.B", "BRK-B", "BRK-B"), ("BRK-B", "brk.b", "BRK-B"),
+    ("SHEL.L", None, "SHEL.L"),
+])
+def test_class_share_quote_uses_provider_symbol_but_keeps_ledger_identity(monkeypatch, symbol, proxy, expected):
+    def history(ticker, period):
+        assert ticker == expected
+        assert period == "5d"
+        return _fake_df(symbol=expected)
+    monkeypatch.setattr(quotes, "get_history_data", history)
+    holding = {"symbol": symbol, "yfinance_proxy": proxy, "cost_currency": "USD"}
+    quote = quotes.get_quote(holding)
+    assert quote is not None
+    assert quote.symbol == symbol
+    assert quote.price == 52.5
+    assert holding["symbol"] == symbol
+
+
+def test_class_share_proxy_cannot_substitute_another_share_class(monkeypatch):
+    monkeypatch.setattr(quotes, "get_history_data", lambda *args: pytest.fail("wrong listing must not be fetched"))
+    assert quotes.get_quote({"symbol": "BRK.B", "yfinance_proxy": "BRK-A"}) is None
+
+
 def test_get_quote_gold(monkeypatch):
     """gold_cny_per_gram: 走 get_gold_snapshot 反推"""
     monkeypatch.setattr(quotes, "get_gold_snapshot", lambda offset_pct=0.0: FakeGoldSnap(offset_pct=offset_pct))

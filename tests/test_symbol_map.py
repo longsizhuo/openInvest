@@ -150,6 +150,26 @@ def test_normalize_symbol_hk_zero_padding():
     assert normalize_symbol("") == ""
 
 
+@pytest.mark.parametrize("raw,expected", [
+    ("BRK.B", "BRK-B"), (" brk.a ", "BRK-A"),
+    ("BF.B", "BF-B"), ("CWEN.A", "CWEN-A"), ("BRK-B", "BRK-B"),
+    ("SHEL.L", "SHEL.L"), ("7203.T", "7203.T"), ("ABC.V", "ABC.V"),
+    ("BMW.F", "BMW.F"), ("NDQ.AX", "NDQ.AX"), ("0700.HK", "0700.HK"),
+    ("BTC-USD", "BTC-USD"), ("GC=F", "GC=F"), ("FUND:110020", "FUND:110020"),
+])
+def test_class_share_normalization_preserves_exchange_suffixes(raw, expected):
+    from openinvest.services.symbol_map import canonical_symbol, normalize_symbol
+    assert normalize_symbol(raw) == expected
+    assert normalize_symbol(expected) == expected
+    assert canonical_symbol(raw) == expected
+
+
+def test_class_share_resolution_preserves_existing_ledger_spelling():
+    from openinvest.services.symbol_map import resolve_symbol
+    assert resolve_symbol("BRK-B", [{"symbol": "BRK.B"}]) == "BRK.B"
+    assert resolve_symbol("BRK.B", [{"symbol": "BRK-B"}]) == "BRK-B"
+
+
 def test_normalizer_writes_canonical_hk_symbol():
     """归一化管道出口必须已经是 canonical 写法（入库前修，不留两种拼法）。"""
     from openinvest.services.event_normalizer import _sanitize_event
