@@ -394,6 +394,23 @@ def test_exit_sells_position_not_in_targets(home, monkeypatch):
     assert out["placed"][0]["exit"] is True
 
 
+@pytest.mark.parametrize("strategy", [{"target_assets": []}, {}], ids=["empty", "missing"])
+def test_empty_target_strategy_skips_automatic_orders(home, monkeypatch, strategy):
+    _enable(monkeypatch)
+    _seed(home)
+    home.write("strategy", "strategy", strategy, "账户背景：测试")
+    skip = {"status": "skipped", "reason": "no_target_assets"}
+    assert ia.decide(TODAY, agent=object()) == skip
+    assert not ia._decisions_path(TODAY).exists()
+
+    _orders(home, [("QQQM", "BUY", 60)])
+    _prices(monkeypatch, {"XLE": 30.0, "QQQM": 40.0})
+    broker = FakeBroker(positions={"XLE": 3, "QQQM": 1})
+    assert ia._actions(PortfolioManager(), broker.positions(), TODAY) == []
+    assert ia.submit(TODAY, broker=broker) == skip
+    assert broker.placed == broker.whatifs == []
+
+
 def test_sell_capped_and_no_short(home, monkeypatch):
     _enable(monkeypatch)
     _seed(home)

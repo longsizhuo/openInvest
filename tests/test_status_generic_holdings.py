@@ -187,6 +187,22 @@ def test_status_entries_disclose_failed_valuation(monkeypatch, capfd, entry, avg
         assert out["total_assets_cny"] == (1000.0 if rate is None else 1070.0)
 
 
+def test_status_discloses_missing_cash_fx_with_same_ticker(monkeypatch):
+    _seed({"CNY": 1000.0, "USD": 10.0}, [
+        {"symbol": "USD", "kind": "etf", "units": 0.0, "is_tracking_only": True},
+    ])
+    monkeypatch.setattr("openinvest.utils.fx.get_fx_rate", lambda q, b="CNY", **kw: 1.0 if q == b else None)
+
+    out = skill_views.build_status_view()
+
+    assert out["total_assets_cny"] == 1000.0
+    assert out["total_assets_valuation_status"] == {
+        "CNY": "ok", "cash:USD": "missing_fx", "USD": "tracking_only",
+    }
+    assert out["total_assets_excludes"] == ["cash:USD"]
+    assert "cash:USD" in out["total_assets_warning"]
+
+
 def test_status_class_share_is_valued_without_changing_existing_holding(monkeypatch):
     _seed({"CNY": 1000.0}, [
         {"symbol": "BRK.B", "kind": "equity", "units": 22.0,
