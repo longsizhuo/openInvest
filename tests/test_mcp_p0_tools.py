@@ -199,11 +199,20 @@ def test_portfolio_brief_is_offline_and_uses_only_public_ledger_fields(market, m
     assert private_path not in serialized and secret not in serialized
 
 
-def _storage_snapshot(root):
-    return {
-        path.relative_to(root): (path.stat().st_mtime_ns, sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
-        for path in root.rglob("*")
-    }
+def _storage_snapshot(root, *, sqlite_databases=()):
+    shared_memory = {p.with_name(p.name + "-shm") for p in sqlite_databases}
+    wal_files = {p.with_name(p.name + "-wal") for p in sqlite_databases}
+    database_dirs = {p.parent for p in sqlite_databases}
+    snapshot = {}
+    for path in root.rglob("*"):
+        stat = path.stat()
+        if path in shared_memory or (path in wal_files and not stat.st_size):
+            continue
+        snapshot[path.relative_to(root)] = (
+            None if path in database_dirs else stat.st_mtime_ns,
+            sha256(path.read_bytes()).hexdigest() if path.is_file() else None,
+        )
+    return snapshot
 
 
 def test_portfolio_brief_counts_news_committed_to_wal_without_warming_market_cache(tmp_path, monkeypatch, rpc):
@@ -269,6 +278,7 @@ def test_portfolio_brief_reads_news_from_read_only_directory(tmp_path, monkeypat
 def test_analysis_tools_leave_ledger_and_sqlite_data_untouched(tmp_path, monkeypatch, rpc, cache_state):
     store = _ledger(_holding("AAA"), cash={"CNY": 200}, watchlist=("BBB",))
     price_path = tmp_path / "market" / "market_data.db"
+    source_path = store.data_root / "db" / "source_snapshots.sqlite"
     monkeypatch.setattr("openinvest.db.market_store.DB_PATH", str(price_path))
     monkeypatch.setattr(account_performance, "_benchmark_symbol", lambda: "BENCH")
 
@@ -297,7 +307,6 @@ def test_analysis_tools_leave_ledger_and_sqlite_data_untouched(tmp_path, monkeyp
                 for symbol, price in (("AAA", value), ("BBB", 2 * value), ("BENCH", value + 5)):
                     market.save_generic_price(symbol, day, price)
             market.mark_fetched("SENTINEL")
-            source_path = store.data_root / "db" / "source_snapshots.sqlite"
             source_path.parent.mkdir()
             news = connections.enter_context(closing(sqlite3.connect(source_path)))
             news.execute("PRAGMA journal_mode=WAL").fetchall()
@@ -315,13 +324,15 @@ def test_analysis_tools_leave_ledger_and_sqlite_data_untouched(tmp_path, monkeyp
             else:
                 connections.close()
 
-        before = _storage_snapshot(tmp_path)
+        # Allow SQLite coordination for these existing writable databases only.
+        sqlite_databases = () if cache_state == "missing" else (price_path, source_path)
+        before = _storage_snapshot(tmp_path, sqlite_databases=sqlite_databases)
         performance = rpc("tools/call", name="performance", arguments={})["structuredContent"]
-        assert _storage_snapshot(tmp_path) == before
+        assert _storage_snapshot(tmp_path, sqlite_databases=sqlite_databases) == before
         correlation = rpc("tools/call", name="correlate", arguments={"symbols": ["AAA", "BBB", "NONE"]})["structuredContent"]
-        assert _storage_snapshot(tmp_path) == before
+        assert _storage_snapshot(tmp_path, sqlite_databases=sqlite_databases) == before
         brief = rpc("tools/call", name="portfolio_brief", arguments={})["structuredContent"]
-        assert _storage_snapshot(tmp_path) == before
+        assert _storage_snapshot(tmp_path, sqlite_databases=sqlite_databases) == before
         assert brief["discipline"]["interventions"] == 1
         assert brief["pending"]["news"] == (0 if cache_state == "missing" else 1)
         assert correlation["skipped_symbols"]["NONE"] == "no_daily_prices"

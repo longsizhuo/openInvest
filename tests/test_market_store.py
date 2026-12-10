@@ -131,6 +131,31 @@ def test_snapshot_reader_reads_committed_wal_and_holds_a_consistent_view(tmp_pat
             assert prices.get_history_df("AAA")["Close"].tolist() == [13.0]
 
 
+def test_snapshot_stays_consistent_when_empty_wal_gets_concurrent_commit_and_checkpoint(tmp_path):
+    path = tmp_path / "pair.db"
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL").fetchall()
+        with writer:
+            writer.execute("CREATE TABLE first_value (value INTEGER)")
+            writer.execute("CREATE TABLE second_value (value INTEGER)")
+            writer.execute("INSERT INTO first_value VALUES (1)")
+            writer.execute("INSERT INTO second_value VALUES (1)")
+        assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+        assert path.with_name(path.name + "-wal").stat().st_size == 0
+
+        with sqlite_snapshot(path) as reader:
+            first = reader.execute("SELECT value FROM first_value").fetchone()[0]
+            with writer:
+                writer.execute("UPDATE first_value SET value=2")
+                writer.execute("UPDATE second_value SET value=2")
+            writer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            second = reader.execute("SELECT value FROM second_value").fetchone()[0]
+            assert (first, second) == (1, 1)
+
+        with sqlite_snapshot(path) as reader:
+            assert reader.execute("SELECT first_value.value, second_value.value FROM first_value, second_value").fetchone() == (2, 2)
+
+
 def test_snapshot_enables_query_only_and_leaves_tables_unchanged(tmp_path):
     path = tmp_path / "market.db"
     with closing(sqlite3.connect(path)) as connection, connection:

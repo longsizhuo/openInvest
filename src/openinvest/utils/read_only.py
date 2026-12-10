@@ -33,42 +33,53 @@ def _wal_unavailable(path: Path, error: sqlite3.OperationalError) -> bool:
     if code in {sqlite3.SQLITE_READONLY_RECOVERY, sqlite3.SQLITE_READONLY_CANTLOCK,
                 sqlite3.SQLITE_READONLY_CANTINIT, sqlite3.SQLITE_CANTOPEN_DIRTYWAL}:
         return True
-    if code not in {sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR_SHMOPEN} or os.access(path.parent, os.W_OK):
+    if code not in {sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR_SHMOPEN,
+                    sqlite3.SQLITE_READONLY, sqlite3.SQLITE_READONLY_DIRECTORY} or os.access(path.parent, os.W_OK):
         return False
     if not path.is_file() or not os.access(path, os.R_OK):
         return False
-    # Some VFSes report CANTOPEN when the read-only directory prevents SHM creation.
+    # Some VFSes report a generic open or read-only error when SHM creation fails.
     with path.open("rb") as file:
         header = file.read(20)
     return header.startswith(b"SQLite format 3\x00") and header[18:20] == b"\x02\x02"
 
 
 @contextmanager
+def _read_transaction(uri: str, **options):
+    with closing(sqlite3.connect(uri, uri=True, **options)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("BEGIN")
+        # BEGIN is deferred. Establish the snapshot here to classify WAL access failures.
+        db.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
+        yield db
+
+
+@contextmanager
 def sqlite_snapshot(path: Path, **options):
-    """Read a snapshot without creating sidecars on checkpointed databases."""
+    """Prefer a normal read transaction, including committed WAL data."""
     path = path.resolve()
     try:
         path.stat()
     except FileNotFoundError:
         yield None
         return
-    try:
-        has_wal = path.with_name(path.name + "-wal").stat().st_size > 0
-    except FileNotFoundError:
-        has_wal = False
-    uri = path.as_uri() + ("?mode=ro" if has_wal else "?mode=ro&immutable=1")
+    uri = path.as_uri() + "?mode=ro"
     with ExitStack() as opened:
         try:
-            db = opened.enter_context(closing(sqlite3.connect(uri, uri=True, **options)))
-            db.execute("PRAGMA query_only=ON")
-            db.execute("PRAGMA temp_store=MEMORY")
-            db.execute("BEGIN")
-            # BEGIN is deferred. Establish the snapshot here to classify WAL access failures.
-            db.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
+            db = opened.enter_context(_read_transaction(uri, **options))
         except sqlite3.OperationalError as exc:
-            if has_wal and _wal_unavailable(path, exc):
+            if not _wal_unavailable(path, exc):
+                raise
+            try:
+                has_wal = path.with_name(path.name + "-wal").stat().st_size > 0
+            except FileNotFoundError:
+                has_wal = False
+            if has_wal:
                 raise ReadOnlyWalUnavailable("The current SQLite WAL is unavailable to the read-only reader") from exc
-            raise
+            if os.access(path.parent, os.W_OK):
+                raise
+            db = opened.enter_context(_read_transaction(uri + "&immutable=1", **options))
         yield db
 
 
