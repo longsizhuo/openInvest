@@ -112,6 +112,31 @@ Fork this repository as **Private** (workflow commits holdings and verdicts back
 
 </details>
 
+### Mode Comparison: CLI vs Local MCP vs Hosted MCP
+
+> **Why Hosted MCP?**
+> - **One ledger across multiple agents & devices**: Connect Claude Code, Codex, Cursor, ChatGPT, and desktop/web clients to the exact same live holdings, cash ledger, and decision audit trail—no manual file syncing.
+> - **Zero self-hosting overhead**: No Python/uv environment, local database maintenance, or backup scripts to manage; your ledger lives in an isolated volume with automated R2 backups.
+> - **Managed extras out of the box**: Built-in OAuth 2.1 login & web portal (revoke any client anytime), server-warmed read-only Chronos-Bolt risk ranges attached automatically with zero local PyTorch setup, and zero extra LLM API keys required (runs on your own agent's reasoning).
+
+| Capability | CLI | Local MCP | Hosted MCP | Notes |
+| --- | :---: | :---: | :---: | --- |
+| Multi-agent / multi-device shared ledger (zero self-hosting & auto backups) | ❌ | ❌ | ✅ | Hosted MCP exclusive: share one live ledger across all your agents |
+| Zero local install / OAuth 2.1 login / Web portal | ❌ | ❌ | ✅ | Google / GitHub sign-in, PAT support, one-click client revocation |
+| Ledger setup & strategy config (`setup_ledger`, `set_allocations`, `track_asset`) | ✅ | ✅ | ✅ | Hosted initializes via `/connect/` or `setup_ledger` in chat |
+| Bookkeeping & cashflows (buy/sell, deposits, dividends, fees, splits, fund orders) | ✅ | ✅ | ✅ | Hosted writes enforce idempotency keys against duplicate retries |
+| Portfolio status, quotes, what-if, discipline & rebalancing (`rebalance_plan`) | ✅ | ✅ | ✅ | Same deterministic calculation engine across all modes |
+| One-shot action plan & behavioral alpha (`user_action_plan`, `user_alpha_scoreboard`) | ✅ | ✅ | ✅ | Surfaces target drift and read-only risk ranges |
+| 4-stage committee & fact verification (`prepare_committee` + `submit_committee`) | ✅ | ✅ | ✅ | Hosted reuses your agent's LLM—no extra API key needed |
+| Chronos-Bolt read-only risk ranges (auto-attached, zero config) | ✅ | ✅ | ✅ | Hosted warms popular tickers after market close; zero local PyTorch |
+| Performance analytics, correlation & compact brief (`performance`, `correlate`, `brief`) | ✅ | 🚧 Planned | 🚧 Planned | P0 roadmap: returns/drawdown, correlation matrix & single-call brief |
+| Bulk import of external holdings & history (`import`) | ✅ | 🚧 Planned | 🚧 Planned | P0 roadmap: paste CSV / structured statement for fast onboarding |
+| Delete mis-entered holding row (`delete_holding`) | ✅ | 🚧 Planned | 🚧 Planned | P0 roadmap: fix entry mistakes without polluting returns or resetting |
+| News collection & local FinBERT scoring (`collect_news`, `ingest_event`) | ✅ | ✅ | ❌ | Hosted omits per-user scrapers (shared public news pool planned) |
+| Research bundle publishing & preview (`research_bundle publish/preview`) | ✅ | ❌ | ❌ | MCP consumes signed refs only (Hosted exposes `cache_research_bundle`) |
+| Paper / IBKR automated execution (`autopilot_daily`, `ibkr_autopilot`) | ✅ | ❌ | ❌ | Hosted MCP is decision-support only; never holds broker credentials |
+| System ops, config & background scheduler (`config`, `maintenance`, `service`) | ✅ | ❌ | ❌ | Host/operator responsibilities managed by the hosted control plane |
+
 ---
 
 ## Architecture

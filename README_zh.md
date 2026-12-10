@@ -110,6 +110,31 @@ claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest-mcp
 
 </details>
 
+### 接入方式对比：CLI vs 本地 MCP vs Hosted MCP
+
+> **为什么推荐 Hosted MCP？**
+> - **多端、多 Agent 共享同一份账本**：同时连上 Claude Code、Codex、Cursor、ChatGPT 或桌面/网页端，所有 Agent 实时读写同一份持仓、流水与决策审计，无需手动同步本地文件。
+> - **零部署、免自托管数据**：不用自己装 Python 环境、管数据库或配定时备份，账本隔离持久化在托管卷并自动定时备份到 R2。
+> - **开箱即用的服务端增强**：内置 OAuth 2.1 一键登录与网页控制台（可随时吊销任意客户端）、服务端收盘后自动预热的 Chronos-Bolt 只读风险区间，且直接复用你客户端自带的 AI 推理，无需额外配置 LLM API Key。
+
+| 能力类别 | CLI | 本地 MCP | Hosted MCP | 说明 |
+| --- | :---: | :---: | :---: | --- |
+| 多端 / 多 Agent 共享同一账本（免自托管 & 自动备份） | ❌ | ❌ | ✅ | Hosted MCP 独有：多工具/多设备无缝共用同一账本 |
+| 零本地安装 / OAuth 2.1 一键登录 / 网页控制台 | ❌ | ❌ | ✅ | Google / GitHub 登录，支持 PAT 与一键断开客户端 |
+| 账本初始化与策略配置（`setup_ledger` / `set_allocations` / `track_asset`） | ✅ | ✅ | ✅ | Hosted 可在网页 `/connect/` 或对话内 `setup_ledger` 建账 |
+| 日常记账与资金流水（买卖、出入金、分红、费用、拆股、基金单） | ✅ | ✅ | ✅ | Hosted 写操作带幂等键保护，防止重试重复入账 |
+| 持仓总览、行情、推演、纪律与再平衡（`status` / `what_if` / `rebalance_plan`） | ✅ | ✅ | ✅ | 全端一致的确定性计算引擎 |
+| 新手一步行动方案 & 行为阿尔法成绩单（`user_action_plan` / `user_alpha_scoreboard`） | ✅ | ✅ | ✅ | 自动附带仓位偏离与只读风险区间 |
+| 四阶段投委会与事实核查（`prepare_committee` + `submit_committee`） | ✅ | ✅ | ✅ | Hosted 复用你的 Agent 推理，免配额外 LLM Key |
+| Chronos-Bolt 只读风险区间（自动无感附带） | ✅ | ✅ | ✅ | Hosted 由服务端收盘后自动预热，客户端零 PyTorch 依赖 |
+| 账户绩效统计、持仓相关性与紧凑摘要（`performance` / `correlate` / `brief`） | ✅ | 🚧 待开发 | 🚧 待开发 | P0 优先补齐：收益率/回撤、相关性矩阵与一跳全局摘要 |
+| 批量导入外部历史持仓与流水（`import`） | ✅ | 🚧 待开发 | 🚧 待开发 | P0 优先补齐：支持粘贴 CSV / 结构化账单批量迁移 |
+| 误录持仓强制删除（`delete_holding`） | ✅ | 🚧 待开发 | 🚧 待开发 | P0 优先补齐：纠错删行，避免污染收益或重置账本 |
+| 新闻采集与本地 FinBERT 情绪打分（`collect_news` / `ingest_event`） | ✅ | ✅ | ❌ | Hosted 暂不开放自建新闻源（规划中：公共新闻池） |
+| 研究包发布与本地预览（`research_bundle publish/preview`） | ✅ | ❌ | ❌ | MCP 仅支持消费研究包引用（Hosted 提供 `cache_research_bundle`） |
+| 模拟盘 / IBKR 自动执行（`autopilot_daily` / `ibkr_autopilot`） | ✅ | ❌ | ❌ | Hosted MCP 定位纯决策支持，不托管券商密钥或代客下单 |
+| 系统运维、配置修改与后台调度（`config` / `maintenance` / `service`） | ✅ | ❌ | ❌ | 属于宿主机/机房运维职责，Hosted 由服务端统一管理 |
+
 ---
 
 ## 系统架构
