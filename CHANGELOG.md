@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.73.0](https://github.com/longsizhuo/openInvest/compare/v0.72.0...v0.73.0) (2026-12-10)
+
+
+### Features
+
+* **mcp:** add portfolio analytics and holding corrections ([4298ac5](https://github.com/longsizhuo/openInvest/commit/4298ac5dbb7258b08b4d3743afc3955d39142f8e))
+
+
+### Bug Fixes
+
+* **mcp:** avoid SQLite sidecars for checkpointed caches ([0f56d62](https://github.com/longsizhuo/openInvest/commit/0f56d62f2a1ad5c767c793ecb51ed723d674e7bb))
+* **mcp:** preserve SQLite snapshots with concurrent writers ([d6bfb7a](https://github.com/longsizhuo/openInvest/commit/d6bfb7a28b612f35ca87582bf76c932e6a5ffc4b))
+* **mcp:** protect read-only analysis and deletion audits ([20f5d07](https://github.com/longsizhuo/openInvest/commit/20f5d07c1f75d19189e4c30b52426065ba7dfce0))
+* **mcp:** read committed SQLite WAL data in analytics ([ab56bf1](https://github.com/longsizhuo/openInvest/commit/ab56bf17c37536c64054d6598ca279be0f752795))
+
 ## [0.72.0](https://github.com/longsizhuo/openInvest/compare/v0.71.2...v0.72.0) (2026-12-10)
 
 
