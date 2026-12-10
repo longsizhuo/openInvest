@@ -1,6 +1,6 @@
 {
   "name": "invest",
-  "version": "0.36.0",
+  "version": "0.37.0",
   "description": "Hosted MCP investment committee, portfolio ledger, and market data for AI agents (https://openinvest.involutionhell.com/mcp via 1-minute OAuth; optional local self-hosting available).",
   "skills": "./skills/",
   "author": {
