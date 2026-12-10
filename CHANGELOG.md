@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.71.2](https://github.com/longsizhuo/openInvest/compare/v0.71.1...v0.71.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **quotes:** 修复类别股取价并披露总资产估值缺口 ([#640](https://github.com/longsizhuo/openInvest/issues/640)) ([97e55f2](https://github.com/longsizhuo/openInvest/commit/97e55f2fb0f07cf0f0b7bdeef2250fb646195fc8))
+* **strategy:** allow empty target_assets in StrategyData to avoid deadlock ([#614](https://github.com/longsizhuo/openInvest/issues/614)) ([6886c0d](https://github.com/longsizhuo/openInvest/commit/6886c0dccd2760d1f64149d4763e28e2f044ac5f))
+
+
+### Docs
+
+* update latest ([ceb8281](https://github.com/longsizhuo/openInvest/commit/ceb82815cb2003f7e9206e27df638eb11ec80066))
+
 ## [0.71.1](https://github.com/longsizhuo/openInvest/compare/v0.71.0...v0.71.1) (2026-12-10)
 
 
