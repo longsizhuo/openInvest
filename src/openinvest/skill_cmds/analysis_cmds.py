@@ -235,7 +235,8 @@ def cmd_correlate(args: argparse.Namespace) -> None:
         else:
             try:
                 from openai import OpenAI
-                client = OpenAI(api_key=api_key, base_url=base_url)
+                from openinvest.utils.llm import openai_client_kwargs
+                client = OpenAI(**openai_client_kwargs(api_key, base_url))
                 ctx = json.dumps({
                     "symbols": symbols, "corr": out["correlation_matrix"],
                     "sectors": sectors, "macro_corr": macro_corr,

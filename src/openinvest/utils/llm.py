@@ -10,14 +10,16 @@
 - `LLM_BASE_URL`     —— 兜底读 `DEEPSEEK_BASE_URL`，再默认 `https://api.deepseek.com`
 - `LLM_MODEL`        —— 兜底读 `DEEPSEEK_MODEL`，再默认 `deepseek-v4-flash`
 - `LLM_PROVIDER`     —— litellm 前缀，默认 `openai`（DeepSeek / 千问 / 智谱都用 openai/* 兼容）
+- `LLM_EXTRA_HEADERS` —— 可选 JSON 对象，给 OpenAI 兼容网关透传自定义请求头（如会话亲和头 `x-opencode-session`、租户头等）
 
 # 向后兼容
 所有现有 `DEEPSEEK_*` env 都保留作 fallback，已部署的用户零迁移。
 """
 from __future__ import annotations
 
+import json
 import os
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 # 默认值常量（多处可能引用，集中一处方便审计）
 _DEFAULT_BASE_URL = "https://api.deepseek.com"
@@ -79,6 +81,59 @@ def get_llm_config_safe(
     return api_key, base_url, model, provider
 
 
+def get_llm_extra_headers(raw: Optional[str] = None) -> Dict[str, str]:
+    """解析 ``LLM_EXTRA_HEADERS`` 环境变量（JSON 对象）为 HTTP 请求头字典。
+
+    未设置或为空白时返回空字典；格式非法、非对象、包含非字符串键值或换行符时抛出
+    ``ValueError``（错误信息不回显原始值，避免敏感头内容泄入日志）。
+    """
+    text = os.getenv("LLM_EXTRA_HEADERS") if raw is None else raw
+    if not text or not text.strip():
+        return {}
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "LLM_EXTRA_HEADERS 不是合法 JSON（应为键值均为字符串的 JSON 对象，"
+            "例如 '{\"x-opencode-session\": \"openinvest\"}'）"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            "LLM_EXTRA_HEADERS 必须是 JSON 对象（例如 '{\"x-opencode-session\": \"openinvest\"}'）"
+        )
+    headers: Dict[str, str] = {}
+    for k, v in parsed.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError("LLM_EXTRA_HEADERS 的 header 名必须是非空字符串")
+        if not isinstance(v, str):
+            raise ValueError(f"LLM_EXTRA_HEADERS 中 header {k!r} 的值必须是字符串")
+        key = k.strip()
+        if "\r" in key or "\n" in key or "\r" in v or "\n" in v:
+            raise ValueError(f"LLM_EXTRA_HEADERS 中 header {key!r} 不能包含换行符")
+        headers[key] = v
+    return headers
+
+
+def openai_client_kwargs(
+    api_key: str,
+    base_url: str,
+    *,
+    extra_headers: Optional[Dict[str, str]] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """构造传给 ``openai.OpenAI(...)`` 的关键字参数。
+
+    未设置 ``LLM_EXTRA_HEADERS``（且未传入 ``extra_headers``）时不附带
+    ``default_headers``，与原有调用签名完全一致。
+    """
+    params: Dict[str, Any] = {"api_key": api_key, "base_url": base_url, **kwargs}
+    headers = get_llm_extra_headers() if extra_headers is None else extra_headers
+    if headers:
+        existing = params.get("default_headers")
+        params["default_headers"] = {**headers, **(existing or {})}
+    return params
+
+
 
 def reasoning_by_agent() -> bool:
     """需要推理的活由宿主 Agent 做（后端不调模型）？2026-10-18 插件不持 key（P2）。
@@ -117,12 +172,18 @@ def get_dspy_lm(temperature: float = 0.2, max_tokens: int = 1500):
     import dspy
     api_key, base_url, model, provider = get_llm_config()
     api_base = base_url + "/v1" if not base_url.endswith("/v1") else base_url
+    extra_headers = get_llm_extra_headers()
+    lm_kwargs: Dict[str, Any] = {
+        "api_key": api_key,
+        "api_base": api_base,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if extra_headers:
+        lm_kwargs["extra_headers"] = extra_headers
     return dspy.LM(
         f"{provider}/{model}",
-        api_key=api_key,
-        api_base=api_base,
-        temperature=temperature,
-        max_tokens=max_tokens,
+        **lm_kwargs,
     )
 
 

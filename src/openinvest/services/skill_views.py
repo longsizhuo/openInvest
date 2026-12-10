@@ -814,14 +814,15 @@ def build_doctor_view(root: Path) -> Dict[str, Any]:
     if has_llm_key:
         try:
             import requests
-            from openinvest.utils.llm import get_llm_config_safe
+            from openinvest.utils.llm import get_llm_config_safe, get_llm_extra_headers
             _llm_key, _llm_base, _llm_model, _llm_provider = get_llm_config_safe()
+            _llm_headers = {**get_llm_extra_headers(), "Authorization": f"Bearer {_llm_key}"}
             # base_url 可能已含 /v1（如 MiMo Token Plan），也可能不含（如 DeepSeek 默认）
             _base_clean = _llm_base.rstrip("/")
             _models_path = "/models" if _base_clean.endswith("/v1") else "/v1/models"
             r = requests.get(
                 f"{_base_clean}{_models_path}",
-                headers={"Authorization": f"Bearer {_llm_key}"},
+                headers=_llm_headers,
                 timeout=8,
             )
             if r.status_code == 200:

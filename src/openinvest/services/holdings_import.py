@@ -71,6 +71,7 @@ def _parse_holdings_with_llm(
     api_key: str,
     base_url: Optional[str] = None,
     model: Optional[str] = None,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """调 LLM（默认 DeepSeek，可换千问/智谱）把"510300 ETF 3000股 4.2元 + 余额宝 5万"
     这种自然语言转成 v2 持仓 JSON。
@@ -82,12 +83,18 @@ def _parse_holdings_with_llm(
     """
     from openai import OpenAI
 
-    from openinvest.utils.llm import get_llm_config_safe, json_object_kwargs, needs_thinking_disabled, sampling_kwargs
+    from openinvest.utils.llm import (
+        get_llm_config_safe,
+        json_object_kwargs,
+        needs_thinking_disabled,
+        openai_client_kwargs,
+        sampling_kwargs,
+    )
     _ak, _bu, _m, _p = get_llm_config_safe()
     base_url = base_url or _bu
     model = model or _m
 
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    client = OpenAI(**openai_client_kwargs(api_key, base_url, extra_headers=extra_headers))
     # DeepSeek v4 默认 thinking 模式，关掉走旧 chat 行为；千问/智谱不需要
     extra_body = {}
     if needs_thinking_disabled(model):

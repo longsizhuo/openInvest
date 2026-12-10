@@ -229,7 +229,8 @@ def _call_flash_batch(
         f"<news_items>\n{json.dumps(payload_items, ensure_ascii=False)}\n</news_items>"
     )
 
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    from openinvest.utils.llm import openai_client_kwargs
+    client = OpenAI(**openai_client_kwargs(api_key, base_url))
     meta = TelemetryMeta(
         agent_role="event_normalizer",
         provider="deepseek",
