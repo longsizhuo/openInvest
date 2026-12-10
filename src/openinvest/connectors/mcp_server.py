@@ -227,7 +227,7 @@ def performance() -> dict[str, Any]:
     """Read account returns, drawdown, volatility, XIRR, benchmark and valuation dates.
 
     This uses the same ledger replay as `openinvest performance` and reads the
-    checkpointed market cache. Inspect `status`,
+    existing market cache. Inspect `status`,
     `data_quality` and `price_basis` before quoting results. An empty or short history
     returns `insufficient_history`. An uninitialized ledger returns `needs_setup`.
     """
@@ -251,7 +251,7 @@ def correlate(
     """Compare daily returns with a Pearson matrix and an alert for each |r| >= 0.7 pair.
 
     Includes per-symbol and pairwise sample counts and reasons for missing results.
-    Reads the checkpointed market cache. Each pair needs at least 20 shared
+    Reads the existing market cache. Each pair needs at least 20 shared
     return dates. Undefined coefficients are null.
     """
     _check_advisory()
@@ -267,7 +267,9 @@ def portfolio_brief() -> dict[str, Any]:
 
     Includes holdings, watchlist, cash and invested allocation drift from strategy
     targets, discipline counts, recent verdicts and pending work. Valuation uses
-    checkpointed closes and FX with recorded cost as a fallback for missing prices.
+    cached closes and FX with recorded cost as a fallback for missing prices.
+    If the current SQLite WAL is inaccessible, affected pending counts are null
+    and `pending_stale` is true.
     """
     _check_advisory()
     from openinvest.paths import INVEST_ROOT

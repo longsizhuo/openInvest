@@ -1,21 +1,17 @@
 """Storage access for analyses that must leave the ledger and its caches untouched."""
 from __future__ import annotations
 
+import os
 import sqlite3
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import NamedTuple
 
 _READ_ONLY = ContextVar[ExitStack | None]("openinvest_read_only_storage", default=None)
 
 
-class _FileVersion(NamedTuple):
-    device: int
-    inode: int
-    size: int
-    modified_ns: int
-    changed_ns: int
+class ReadOnlyWalUnavailable(sqlite3.OperationalError):
+    """SQLite cannot read the current WAL with its read-only access."""
 
 
 def storage_is_read_only() -> bool:
@@ -32,61 +28,50 @@ def read_only_storage():
             _READ_ONLY.reset(token)
 
 
-def _file_version(path: Path) -> _FileVersion | None:
-    try:
-        info = path.stat()
-    except FileNotFoundError:
-        return None
-    return _FileVersion(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-
-def _checkpoint_version(path: Path) -> bytes:
-    journal = _file_version(path.with_name(path.name + "-journal"))
-    if journal and journal.size:
-        raise sqlite3.OperationalError("SQLite cache has an active rollback journal")
-    wal = _file_version(path.with_name(path.name + "-wal"))
-    if not wal or not wal.size:
-        return b""
-    try:
-        with path.with_name(path.name + "-shm").open("rb", buffering=0) as index:
-            header = index.read(100)
-            index.seek(128)  # Skip shared lock bytes, which can be mandatory locks on Windows.
-            backfill_attempted = index.read(4)
-    except FileNotFoundError as exc:
-        raise sqlite3.OperationalError("SQLite cache checkpoint state is unavailable") from exc
-    # https://sqlite.org/walformat.html#the_wal_index_header
-    # Check nBackfill against nBackfillAttempted so an interrupted checkpoint
-    # cannot be mistaken for a complete main-file snapshot.
-    if len(header) != 100 or header[12] != 1 or header[96:100] != backfill_attempted:
-        raise sqlite3.OperationalError("SQLite cache checkpoint is incomplete")
-    return header[32:40] + header[96:100]
+def _wal_unavailable(path: Path, error: sqlite3.OperationalError) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    if code in {sqlite3.SQLITE_READONLY_RECOVERY, sqlite3.SQLITE_READONLY_CANTLOCK,
+                sqlite3.SQLITE_READONLY_CANTINIT, sqlite3.SQLITE_CANTOPEN_DIRTYWAL}:
+        return True
+    if code not in {sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR_SHMOPEN} or os.access(path.parent, os.W_OK):
+        return False
+    if not path.is_file() or not os.access(path, os.R_OK):
+        return False
+    # Some VFSes report CANTOPEN when the read-only directory prevents SHM creation.
+    with path.open("rb") as file:
+        header = file.read(20)
+    return header.startswith(b"SQLite format 3\x00") and header[18:20] == b"\x02\x02"
 
 
 @contextmanager
-def cached_sqlite(path: Path, **options):
-    """Read checkpointed pages without opening WAL or shared-memory sidecars.
-
-    Reject a snapshot if a checkpoint or replacement changed the main file
-    during the read. Missing databases have no cached rows.
-    """
+def sqlite_snapshot(path: Path, **options):
+    """Read an existing database and its committed WAL in one read transaction."""
     path = path.resolve()
-    version = _file_version(path)
-    if version is None:
+    try:
+        path.stat()
+    except FileNotFoundError:
         yield None
         return
-    checkpoint = _checkpoint_version(path)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, **options)) as db:
-        db.execute("PRAGMA temp_store=MEMORY")
+    with ExitStack() as opened:
+        try:
+            db = opened.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, **options)))
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA temp_store=MEMORY")
+            db.execute("BEGIN")
+            # BEGIN is deferred. Open the WAL here so only access failures are classified.
+            db.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
+        except sqlite3.OperationalError as exc:
+            if _wal_unavailable(path, exc):
+                raise ReadOnlyWalUnavailable("The current SQLite WAL is unavailable to the read-only reader") from exc
+            raise
         yield db
-    if version != _file_version(path) or checkpoint != _checkpoint_version(path):
-        raise sqlite3.OperationalError("SQLite cache changed during the read")
 
 
 @contextmanager
 def sqlite_reader(path: Path):
-    """Open the usual live reader, or a checkpointed reader for read-only analyses."""
+    """Open the usual reader, or hold a read-only transaction for an analysis."""
     if storage_is_read_only():
-        with cached_sqlite(path) as db:
+        with sqlite_snapshot(path) as db:
             yield db
         return
     with closing(connect_sqlite_reader(path)) as db:
@@ -97,7 +82,7 @@ def connect_sqlite_reader(path: Path, **options):
     """Open a reader for stores that already manage their own connection lifetime."""
     snapshots = _READ_ONLY.get()
     if snapshots is not None:
-        connection = snapshots.enter_context(cached_sqlite(path, **options))
+        connection = snapshots.enter_context(sqlite_snapshot(path, **options))
         if connection is None:
             raise sqlite3.OperationalError("SQLite cache is missing")
         return connection

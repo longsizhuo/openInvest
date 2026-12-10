@@ -6,7 +6,7 @@ from pathlib import Path
 
 from openinvest.calc.symbols import is_closed_weekend
 from openinvest.paths import INVEST_ROOT
-from openinvest.utils.read_only import cached_sqlite, storage_is_read_only
+from openinvest.utils.read_only import sqlite_snapshot, storage_is_read_only
 
 DB_PATH = str(INVEST_ROOT / "db" / "market_data.db")
 
@@ -62,7 +62,7 @@ def _history_frame(connection, symbol, columns, days):
 
 
 class CachedMarketPrices:
-    """Read prices from the existing checkpoint, including pre-OHLCV databases."""
+    """Read prices from the existing cache, including pre-OHLCV databases."""
 
     def __init__(self, connection):
         self._connection = connection
@@ -92,7 +92,7 @@ class CachedMarketPrices:
 
 @contextmanager
 def market_price_snapshot():
-    with cached_sqlite(Path(DB_PATH)) as connection:
+    with sqlite_snapshot(Path(DB_PATH)) as connection:
         yield CachedMarketPrices(connection)
 
 

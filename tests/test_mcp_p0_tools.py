@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from openinvest.core.memory_store import MemoryStore
 from openinvest.core.portfolio_manager import PortfolioManager
 from openinvest.db.market_store import MarketStore
 from openinvest.services import account_performance, agent_queue
+from openinvest.services.news_collection import RawCollection
 
 
 def _holding(symbol: str, **fields) -> dict:
@@ -85,7 +87,6 @@ def test_performance_reports_return_drawdown_benchmark_and_dates(market, monkeyp
     store.append_history({"ts_origin": "2026-01-05T10:00:00", "action": "buy", "symbol": "AAA",
                           "units": 10, "currency": "CNY", "price": 10, "funding_source": "external_funding"})
     market.save_generic_price("AAA", "2026-01-05", 10)
-    market.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     first = tools.performance()
     assert first["status"] == "insufficient_history" and first["reason"] == "fewer_than_2_valuation_days"
     assert first["data_quality"]["days"] == 1 and first["as_of"] == "2026-01-05"
@@ -94,7 +95,6 @@ def test_performance_reports_return_drawdown_benchmark_and_dates(market, monkeyp
         market.save_generic_price("AAA", day, price)
     market.save_generic_price("BENCH", "2026-01-05", 100)
     market.save_generic_price("BENCH", "2026-01-07", 110)
-    market.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     monkeypatch.setattr(account_performance, "_benchmark_symbol", lambda: "BENCH")
     monkeypatch.setattr(account_performance, "get_history_data", lambda *_: pd.DataFrame())
     monkeypatch.setattr(account_performance, "_BENCH_REFRESHED", {})
@@ -174,7 +174,6 @@ def test_portfolio_brief_is_offline_and_uses_only_public_ledger_fields(market, m
     today = date.today()
     last_session = pd.bdate_range(end=today - timedelta(days=1), periods=1)[0].date()
     market.save_generic_price("AAA", last_session.isoformat(), 20)
-    market.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     for days, symbol, verdict in [(1, "AAA", "HOLD"), (3, "BBB", "TRIM")]:
         folder = store.root / ".committee" / (today - timedelta(days=days)).isoformat()
         folder.mkdir(parents=True)
@@ -200,15 +199,75 @@ def test_portfolio_brief_is_offline_and_uses_only_public_ledger_fields(market, m
     assert private_path not in serialized and secret not in serialized
 
 
-def _storage_snapshot(root):
-    return {
-        path.relative_to(root): (path.stat().st_mtime_ns, sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
-        for path in root.rglob("*")
-    }
+def _storage_snapshot(root, *, allow_sqlite_coordination=False):
+    snapshot = {}
+    for path in root.rglob("*"):
+        stat = path.stat()
+        if allow_sqlite_coordination and (path.name.endswith("-shm") or (path.name.endswith("-wal") and not stat.st_size)):
+            continue
+        snapshot[path.relative_to(root)] = (
+            (stat.st_mtime_ns, sha256(path.read_bytes()).hexdigest()) if path.is_file()
+            else (None if allow_sqlite_coordination else stat.st_mtime_ns)
+        )
+    return snapshot
+
+
+def test_portfolio_brief_counts_news_committed_to_wal_without_warming_market_cache(tmp_path, monkeypatch, rpc):
+    store = _ledger(_holding("AAA"))
+    market_path = tmp_path / "market" / "market_data.db"
+    monkeypatch.setattr("openinvest.db.market_store.DB_PATH", str(market_path))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Portfolio brief tried to update the market cache")
+
+    monkeypatch.setattr(MarketStore, "mark_fetched", forbidden)
+    monkeypatch.setattr("openinvest.utils.exchange_fee.get_history_data", forbidden)
+    collection = RawCollection(store.data_root)
+    with closing(collection.db):
+        collection.register_input({"url": "https://example.invalid/new", "title": "Fresh pending news",
+                                   "queued_at": datetime.now(timezone.utc).isoformat()})
+        wal = collection.path.with_name(collection.path.name + "-wal")
+        assert wal.stat().st_size > 0
+        assert len(agent_queue.pending_news_items()) == 1
+        before = collection.path.read_bytes(), wal.read_bytes()
+
+        brief = rpc("tools/call", name="portfolio_brief", arguments={})["structuredContent"]
+
+        assert brief["pending"]["news"] == 1
+        assert not brief.get("pending_stale")
+        assert (collection.path.read_bytes(), wal.read_bytes()) == before
+        assert not market_path.parent.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX directory write permissions")
+def test_portfolio_brief_marks_pending_unknown_when_read_only_directory_blocks_shm(tmp_path, monkeypatch, rpc):
+    store = _ledger()
+    market_path = tmp_path / "market" / "market_data.db"
+    monkeypatch.setattr("openinvest.db.market_store.DB_PATH", str(market_path))
+    collection = RawCollection(tmp_path / "producer")
+    source = store.data_root / "db" / collection.path.name
+    source.parent.mkdir(exist_ok=True)
+    with closing(collection.db):
+        collection.register_input({"url": "https://example.invalid/unavailable", "title": "Pending news",
+                                   "queued_at": datetime.now(timezone.utc).isoformat()})
+        shutil.copyfile(collection.path, source)
+        shutil.copyfile(collection.path.with_name(collection.path.name + "-wal"),
+                        source.with_name(source.name + "-wal"))
+    source.parent.chmod(0o555)
+    try:
+        if os.access(source.parent, os.W_OK):
+            pytest.skip("The test user can bypass directory permissions")
+        before = _storage_snapshot(tmp_path)
+        brief = rpc("tools/call", name="portfolio_brief", arguments={})["structuredContent"]
+        assert brief["pending_stale"] is True
+        assert brief["pending"] == {"news": None, "committees": 0}
+        assert _storage_snapshot(tmp_path) == before
+    finally:
+        source.parent.chmod(0o755)
 
 
 @pytest.mark.parametrize("cache_state", ["missing", "closed", "active_wal"])
-def test_analysis_tools_leave_ledger_and_sqlite_files_untouched(tmp_path, monkeypatch, rpc, cache_state):
+def test_analysis_tools_leave_ledger_and_sqlite_data_untouched(tmp_path, monkeypatch, rpc, cache_state):
     store = _ledger(_holding("AAA"), cash={"CNY": 200}, watchlist=("BBB",))
     price_path = tmp_path / "market" / "market_data.db"
     monkeypatch.setattr("openinvest.db.market_store.DB_PATH", str(price_path))
@@ -251,23 +310,19 @@ def test_analysis_tools_leave_ledger_and_sqlite_files_untouched(tmp_path, monkey
                          (entry["source_snapshot_id"], entry["url"], json.dumps(entry)))
             news.commit()
             if cache_state == "active_wal":
-                market.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-                news.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
                 market.mark_fetched("PENDING_REFRESH")
-                news.execute("CREATE TABLE producer_progress (id INTEGER)")
-                news.commit()
                 assert price_path.with_name("market_data.db-wal").stat().st_size > 0
             else:
                 connections.close()
 
-        # Compare the ledger, directory entries, database pages, WAL and SHM after each RPC.
-        before = _storage_snapshot(tmp_path)
+        # SQLite may use SHM and empty WAL sidecars. Committed pages and WAL contents stay unchanged.
+        before = _storage_snapshot(tmp_path, allow_sqlite_coordination=True)
         performance = rpc("tools/call", name="performance", arguments={})["structuredContent"]
-        assert _storage_snapshot(tmp_path) == before
+        assert _storage_snapshot(tmp_path, allow_sqlite_coordination=True) == before
         correlation = rpc("tools/call", name="correlate", arguments={"symbols": ["AAA", "BBB", "NONE"]})["structuredContent"]
-        assert _storage_snapshot(tmp_path) == before
+        assert _storage_snapshot(tmp_path, allow_sqlite_coordination=True) == before
         brief = rpc("tools/call", name="portfolio_brief", arguments={})["structuredContent"]
-        assert _storage_snapshot(tmp_path) == before
+        assert _storage_snapshot(tmp_path, allow_sqlite_coordination=True) == before
         assert brief["discipline"]["interventions"] == 1
         assert brief["pending"]["news"] == (0 if cache_state == "missing" else 1)
         assert correlation["skipped_symbols"]["NONE"] == "no_daily_prices"

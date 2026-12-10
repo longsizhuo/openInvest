@@ -20,6 +20,7 @@ from typing import Any, Dict, List
 
 from openinvest.calc.symbols import is_ticker
 from openinvest.utils.advisory import is_advisory_mode
+from openinvest.utils.read_only import ReadOnlyWalUnavailable
 
 MAX_SYMBOLS = 15
 MAX_RECENT_DECISIONS = 8
@@ -49,12 +50,17 @@ def build_brief(root: Path, *, account_view: bool = False) -> Dict[str, Any]:
     watchlist = [a["symbol"] for a in (pm.strategy.get("target_assets") or [])
                  if a.get("symbol") and a["symbol"] not in held]
 
+    pending: dict[str, int | None] = {}
+    for name, load in (("news", agent_queue.pending_news_items), ("committees", agent_queue.pending_committee_items)):
+        try:
+            pending[name] = len(load())
+        except ReadOnlyWalUnavailable:
+            pending[name] = None
     brief = {
         "status": "ok",
         "holdings": holdings,
         "watchlist": watchlist,
-        "pending": {"news": len(agent_queue.pending_news_items()),
-                    "committees": len(agent_queue.pending_committee_items())},
+        "pending": pending,
     }
     if account_view:
         return _account_view(pm, brief)
@@ -92,11 +98,16 @@ def _account_view(pm: Any, brief: Dict[str, Any]) -> Dict[str, Any]:
                  for row in recent if row["date"] <= today.isoformat() and is_ticker(row["symbol"])
                  and row["parsed"]["verdict"] in _VERDICTS]
     discipline = discipline_summary(include_outcomes=False)
+    try:
+        allocation = _allocation_snapshot(pm, today.isoformat())
+    except ReadOnlyWalUnavailable:
+        allocation = {"status": "unavailable", "reason": "market_wal_unavailable"}
     return {
         "status": brief["status"], "pending": brief["pending"],
+        **({"pending_stale": True} if None in brief["pending"].values() else {}),
         "holdings": holdings[:MAX_SYMBOLS], "holdings_count": len(holdings),
         "watchlist": watchlist[:MAX_SYMBOLS], "watchlist_count": len(watchlist),
-        "allocation": _allocation_snapshot(pm, today.isoformat()),
+        "allocation": allocation,
         "discipline": {"verdict_count": discipline["inaction"]["total_verdicts"],
                        "hold_rate": discipline["inaction"]["hold_rate"],
                        "interventions": discipline["interventions"]["total"]},

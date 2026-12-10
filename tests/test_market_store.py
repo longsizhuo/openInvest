@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from openinvest.db import market_store
-from openinvest.utils.read_only import read_only_storage
+from openinvest.utils.read_only import read_only_storage, sqlite_snapshot
 
 def test_wal_truncated_on_new_connection(tmp_path, monkeypatch):
     """#104：进程启动（新 MarketStore）自动 wal_checkpoint(TRUNCATE) 回收膨胀。"""
@@ -100,7 +100,7 @@ def test_migration_only_ignores_a_verified_concurrent_addition(tmp_path, column_
                 store._migrate_ohlcv_columns()
 
 
-def test_checkpoint_reader_supports_legacy_close_schema_without_migrating(tmp_path, monkeypatch):
+def test_snapshot_reader_supports_legacy_close_schema_without_migrating(tmp_path, monkeypatch):
     path = tmp_path / "legacy.db"
     monkeypatch.setattr(market_store, "DB_PATH", str(path))
     with closing(sqlite3.connect(path)) as connection, connection:
@@ -114,29 +114,38 @@ def test_checkpoint_reader_supports_legacy_close_schema_without_migrating(tmp_pa
     assert path.read_bytes() == before and list(tmp_path.iterdir()) == [path]
 
 
-def test_checkpoint_reader_rejects_a_change_during_the_read(tmp_path, monkeypatch):
+def test_snapshot_reader_reads_committed_wal_and_holds_a_consistent_view(tmp_path, monkeypatch):
     path = tmp_path / "market.db"
     monkeypatch.setattr(market_store, "DB_PATH", str(path))
-    with closing(sqlite3.connect(path)) as connection, connection:
-        connection.execute("CREATE TABLE daily_prices (symbol TEXT, date TEXT, close REAL)")
-        connection.execute("INSERT INTO daily_prices VALUES ('AAA', '2026-01-05', 12.5)")
-    with pytest.raises(sqlite3.OperationalError, match="changed during the read"):
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL").fetchall()
+        with writer:
+            writer.execute("CREATE TABLE daily_prices (symbol TEXT, date TEXT, close REAL)")
+            writer.execute("INSERT INTO daily_prices VALUES ('AAA', '2026-01-05', 12.5)")
         with market_store.market_price_snapshot() as prices:
             assert prices.get_history_df("AAA")["Close"].tolist() == [12.5]
-            with closing(sqlite3.connect(path)) as writer, writer:
+            with writer:
                 writer.execute("UPDATE daily_prices SET close=13.0")
+            assert prices.get_history_df("AAA")["Close"].tolist() == [12.5]
+        with market_store.market_price_snapshot() as prices:
+            assert prices.get_history_df("AAA")["Close"].tolist() == [13.0]
 
 
-def test_checkpoint_reader_refuses_an_incomplete_backfill(tmp_path, monkeypatch):
+def test_snapshot_enables_query_only_and_leaves_tables_unchanged(tmp_path):
     path = tmp_path / "market.db"
-    monkeypatch.setattr(market_store, "DB_PATH", str(path))
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE TABLE daily_prices (symbol TEXT, date TEXT, close REAL)")
-    header = bytearray(136)
-    header[12] = 1
-    header[128:132] = (1).to_bytes(4, byteorder="little")
-    path.with_name("market.db-shm").write_bytes(header)
-    path.with_name("market.db-wal").write_bytes(b"synthetic outstanding WAL")
-    with pytest.raises(sqlite3.OperationalError, match="checkpoint is incomplete"):
-        with market_store.market_price_snapshot():
-            pytest.fail("An incomplete checkpoint was used")
+    before = path.read_bytes()
+    with sqlite_snapshot(path) as reader:
+        assert reader.execute("PRAGMA query_only").fetchone() == (1,)
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            reader.execute("DELETE FROM daily_prices")
+    assert path.read_bytes() == before
+
+
+def test_snapshot_propagates_corrupt_database_errors(tmp_path):
+    path = tmp_path / "market.db"
+    path.write_bytes(b"not a SQLite database\n" * 200)
+    with pytest.raises(sqlite3.DatabaseError, match="file is not a database"):
+        with sqlite_snapshot(path):
+            pytest.fail("An invalid database was used")
