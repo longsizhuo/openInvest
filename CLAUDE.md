@@ -8,20 +8,20 @@ openInvest 有三个调用层，每层服务不同对象：
 
 | 层 | 服务对象 | 目的 |
 |----|---------|------|
-| ~~GUI~~（已退役 2026-07-05，等重做） | ~~小白用户~~ | 前端不再由后端 serve；重做时走独立前端直连 MCP |
-| **CLI / Skill**（`src/openinvest/cli.py`〔console script `openinvest`；`scripts/skill.py` 只是兼容 shim〕+ `skills/invest/scripts/run.sh`）| **AI agent**（Claude / Codex / Hermes / OpenClaw / Gemini / Cursor / Cline / 任意脚本）| Agent 跑全链路：查询 + 记账 + 改持仓 + 触发委员会 |
-| **Web API**（deprecated）| remote hub 模式 | 存量端点服务 INVEST_API_BASE 转发与内部触发；不再新增端点，待 MCP 覆盖 remote 后退役 |
+| **MCP**（`src/openinvest/connectors/mcp_server.py`〔console script `openinvest-mcp`；默认 stdio，支持 `--http` streamable-HTTP〕）| **AI agent**（Claude Code / Codex / Hermes / OpenClaw 等）与独立外部前端（如 `openinvest-site`）| 统一能力接入层：高频持仓读写、行情查询、账本记录与委员会流程 |
+| **CLI / Skill**（`src/openinvest/cli.py`〔console script `openinvest`；`scripts/skill.py` 只是兼容 shim〕+ `plugin/skills/invest/scripts/run.sh`）| **AI agent / 脚本 / cron**（本地调试、定时任务 `daily_report`、非 MCP 环境）| 跑全链路：查询 + 记账 + 改持仓 + 触发委员会 + 运维 |
+| **Web API**（deprecated，`src/openinvest/connectors/web_api/`）| remote hub 模式 | 存量端点服务 INVEST_API_BASE 转发与内部触发；不再新增端点，待 MCP 覆盖 remote 后退役 |
 
 ### 关键原则
 
-1. **Agent 必须拥有全部功能**——CLI 不能"只能读不能写"。任何用户能用 GUI 做的事，agent 都能用 CLI 做。
-2. **GUI 只是面对用户的展示层**——不是必需。fork 用户可以完全不部署 GUI，只用 CLI 走 agent 路径。
-3. **CLI / GUI 都共用 Web API 底层**——所有写操作走 `with_portfolio_tx`（fcntl 锁 + atomic write）保证一致性。
+1. **Agent 必须拥有全部功能**——CLI 不能"只能读不能写"，所有核心能力都要能通过 CLI（以及高频场景通过 MCP）由 agent 完整调用。
+2. **本仓库不含前端展示层**——只做核心运行时与协议接口，外部面板（如 `openinvest-site`）通过独立前端直连 MCP。
+3. **所有调用层共用底层 service / core**——MCP、CLI 与存量 Web API 同源复用 `PortfolioManager` / `decision_ledger` / `committee_runner`，写操作统一走 `with_portfolio_tx`（fcntl 锁 + atomic write）保证一致性。
 
 ### 写代码时
 
-- 加新功能，问自己：**agent 怎么调？** 如果只是给 GUI 加按钮，没补 CLI 子命令 / Web API 端点，**你做错了**——agent 用不上
-- CLI 子命令缺写操作时，**优先补 CLI 子命令**而不是只让 agent 调 web API curl
+- 加新功能，问自己：**agent 怎么调？** 应补齐 CLI 子命令（`cli.py` / `skill_cmds/`）及对应的高频 MCP 工具（`mcp_server.py`），不要往已废弃的 Web API 加新端点
+- CLI 子命令缺写操作时，**优先补 CLI 子命令 / MCP 工具**而不是让 agent 调 web API curl
 - 不要在 SKILL.md 写"CLI 只读 / 写操作走 web API"——这是反产品哲学的措辞
 
 ## 测试纪律
