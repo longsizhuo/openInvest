@@ -1,12 +1,22 @@
-# Tool Catalog (CLI subcommands + Web API endpoints)
+# Tool Catalog (CLI subcommands, MCP account tools and Web API endpoints)
 
 > This file is the **tool documentation** — SKILL.md only covers workflow (issue #133 Decision 6:
 > Tool Usage is delegated to MCP schema auto-discovery; the Skill shrinks to the orchestration protocol).
 >
-> - **MCP users** (Claude Code plugin / codex mcp): the tools come with auto-discovered schemas,
->   so you usually don't need this file; only consult this table for the long-tail endpoints MCP
->   doesn't cover (trades/config/events/...)
-> - **CLI/REST agents** (Gemini / Cursor / scripts): this file is the complete reference
+> - **MCP users** (Claude Code plugin / Codex MCP) get auto-discovered schemas. Use them with the notes below.
+> - **CLI/REST agents** (Gemini / Cursor / scripts) can use the command and endpoint references in this file.
+
+## MCP account analytics and corrections
+
+| MCP tool | Arguments and result |
+| --- | --- |
+| `performance` | Account TWR for 30 days, year to date and since inception, XIRR, drawdown, benchmark and valuation boundaries. Check `status` and `data_quality` for missing or insufficient history. |
+| `correlate` | Optional `symbols` defaults to holdings and watchlist. Up to 30 symbols and 30–365 calendar days, with 90 days by default. Returns the Pearson matrix, sample counts, pairs with absolute correlation at least 0.7, and reasons for unavailable results. Each pair needs 20 shared return dates. |
+| `portfolio_brief` | Offline digest with holdings, watchlist, recent verdicts, pending work and discipline counts. Allocation drift is measured against the strategy's invested and cash targets using cached valuations. |
+| `delete_holding` | Pass `symbol` and `confirm=false` to preview. Pass `confirm=true` to delete the row, including a positive balance. An optional `reason` is recorded in the private ledger history. Pending fund orders block deletion. |
+| `import_holdings` | Pass either `rows` or literal `csv_text` with a header. Both use `symbol`, `units` and optional `kind`, `avg_cost`, `cost_currency`, `unit_label`, `channel` and `display_name` fields. The limit is 500 rows and 256 KiB. The default `dry_run=true` previews additions, conflicts and row errors. Explicit `dry_run=false` adds missing symbols atomically after validation. |
+
+For Hosted calls to the two write tools, use distinct `idempotency_key` values for previews and commits. Reuse a key when retrying the same call. Local MCP accepts the same keys as optional arguments.
 
 ## Subcommand overview
 

@@ -129,9 +129,9 @@ Fork this repository as **Private** (workflow commits holdings and verdicts back
 | One-shot action plan & behavioral alpha (`user_action_plan`, `user_alpha_scoreboard`) | ✅ | ✅ | ✅ | Surfaces target drift and read-only risk ranges |
 | 4-stage committee & fact verification (`prepare_committee` + `submit_committee`) | ✅ | ✅ | ✅ | Hosted reuses your agent's LLM—no extra API key needed |
 | Chronos-Bolt read-only risk ranges (auto-attached, zero config) | ✅ | ✅ | ✅ | Hosted warms popular tickers after market close; zero local PyTorch |
-| Performance analytics, correlation & compact brief (`performance`, `correlate`, `brief`) | ✅ | 🚧 Planned | 🚧 Planned | P0 roadmap: returns/drawdown, correlation matrix & single-call brief |
-| Bulk import of external holdings & history (`import`) | ✅ | 🚧 Planned | 🚧 Planned | P0 roadmap: paste CSV / structured statement for fast onboarding |
-| Delete mis-entered holding row (`delete_holding`) | ✅ | 🚧 Planned | 🚧 Planned | P0 roadmap: fix entry mistakes without polluting returns or resetting |
+| Performance analytics, correlation & compact brief (`performance`, `correlate`, `portfolio_brief`) | ✅ | ✅ | 🚧 Gateway enablement | Account returns and drawdown, pairwise daily-return correlation, and an offline ledger digest |
+| Bulk import of external holdings (`import_holdings`) | ✅ | ✅ | 🚧 Gateway enablement | Paste CSV or provide structured rows. The MCP tool previews by default |
+| Delete mis-entered holding row (`delete_holding`) | ✅ | ✅ | 🚧 Gateway enablement | Preview the ledger correction with `confirm=false`. Deletion requires `confirm=true` |
 | News collection & local FinBERT scoring (`collect_news`, `ingest_event`) | ✅ | ✅ | ❌ | Hosted omits per-user scrapers (shared public news pool planned) |
 | Research bundle publishing & preview (`research_bundle publish/preview`) | ✅ | ❌ | ❌ | MCP consumes signed refs only (Hosted exposes `cache_research_bundle`) |
 | Paper / IBKR automated execution (`autopilot_daily`, `ibkr_autopilot`) | ✅ | ❌ | ❌ | Hosted MCP is decision-support only; never holds broker credentials |

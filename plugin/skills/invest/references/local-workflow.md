@@ -220,9 +220,9 @@ add `Authorization: Bearer $INVEST_API_TOKEN` when curling.
 ## Tool lookup (MCP first; long tail in references/tools.md)
 
 **MCP users** (auto-registered once the plugin is installed; same for Claude Code / Codex): doctor / status / strategy /
-history / live_prices / what_if / rebalance_plan / user_action_plan / user_alpha_scoreboard / confirm_position_limits / discipline / decisions / explain_decision /
+history / performance / correlate / portfolio_brief / live_prices / what_if / rebalance_plan / user_action_plan / user_alpha_scoreboard / confirm_position_limits / discipline / decisions / explain_decision /
 record_feedback / record_execution / ingest_event / buy / record_existing_position / record_balance_observation / sell / deposit / withdraw /
-record_dividend / record_fee / record_split / record_return_of_capital /
+record_dividend / record_fee / record_split / record_return_of_capital / delete_holding / import_holdings /
 place_fund_order / confirm_fund_order / cancel_fund_order /
 set_allocations / track_asset / untrack_asset / news_sources / add_news_source / remove_news_source /
 run_committee / prepare_committee / submit_committee / collect_news / event_history / pending_news / pending_committees / daily_report / quality_status — schemas auto-discovered; call them directly, no table lookup needed.

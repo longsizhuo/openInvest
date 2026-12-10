@@ -12,13 +12,18 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+import re
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
+from openinvest.calc.symbols import is_ticker
 from openinvest.utils.advisory import is_advisory_mode
 
 MAX_SYMBOLS = 15
+MAX_RECENT_DECISIONS = 8
+_VERDICTS = {"BUY", "ACCUMULATE", "HOLD", "TRIM", "SELL", "UNCLEAR"}
 # 群聊里 "the user" 指谁说不清（Hermes 群会话也注入，#562 评审）——写成 Agent 的主人
 HEADER = "[openInvest] This agent's owner keeps their investment ledger in openInvest (MCP server `openinvest`)."
 ROUTING = ("For any question about stocks, funds, ETFs, gold, crypto, markets, macro, buying or selling, "
@@ -26,11 +31,9 @@ ROUTING = ("For any question about stocks, funds, ETFs, gold, crypto, markets, m
            "then add web search if needed.")
 
 
-def build_brief(root: Path) -> Dict[str, Any]:
+def build_brief(root: Path, *, account_view: bool = False) -> Dict[str, Any]:
     from openinvest.core.decision_ledger import parse_committee_file
     from openinvest.core.portfolio_manager import MemoryNotInitialized, PortfolioManager
-    from openinvest.scheduler.lock import holder
-    from openinvest.scheduler.service_unit import unit_path
     from openinvest.services import agent_queue
 
     if is_advisory_mode():
@@ -46,25 +49,120 @@ def build_brief(root: Path) -> Dict[str, Any]:
     watchlist = [a["symbol"] for a in (pm.strategy.get("target_assets") or [])
                  if a.get("symbol") and a["symbol"] not in held]
 
+    brief = {
+        "status": "ok",
+        "holdings": holdings,
+        "watchlist": watchlist,
+        "pending": {"news": len(agent_queue.pending_news_items()),
+                    "committees": len(agent_queue.pending_committee_items())},
+    }
+    if account_view:
+        return _account_view(pm, brief)
+
+    from openinvest.scheduler.lock import holder
+    from openinvest.scheduler.service_unit import unit_path
+
     verdicts: List[Dict[str, Any]] = []
     day_dir = pm.store.root / ".committee" / datetime.now().strftime("%Y-%m-%d")
     for md in sorted(day_dir.glob("*.md")) if day_dir.is_dir() else []:
         parsed = parse_committee_file(md)
         if parsed:
             verdicts.append({"symbol": parsed.get("symbol") or md.stem, "verdict": parsed["verdict"]})
-
     sched = holder(root)
     return {
-        "status": "ok",
-        "holdings": holdings,
-        "watchlist": watchlist,
-        "verdicts_today": verdicts,
-        "pending": {"news": len(agent_queue.pending_news_items()),
-                    "committees": len(agent_queue.pending_committee_items())},
+        **brief, "verdicts_today": verdicts,
         # {} = 持有者刚抢到锁、还没写完正文：也算在跑
         "scheduler": (sched.get("mode") or "unknown") if sched is not None else None,
         "service_installed": unit_path().exists(),
     }
+
+
+def _account_view(pm: Any, brief: Dict[str, Any]) -> Dict[str, Any]:
+    from openinvest.core.decision_ledger import decision_transcripts
+    from openinvest.services.discipline import discipline_summary
+
+    holdings = [{"symbol": h["symbol"], "units": float(h.get("units") or 0),
+                 "is_tracking_only": bool(h.get("is_tracking_only"))}
+                for h in pm.holdings if is_ticker(h.get("symbol"))]
+    watchlist = [symbol for symbol in brief["watchlist"] if is_ticker(symbol)]
+    today = date.today()
+    recent = decision_transcripts(pm.store.root, cutoff=(today - timedelta(days=30)).isoformat(),
+                                  known_symbols=[*watchlist, *(h["symbol"] for h in holdings)])
+    decisions = [{"date": row["date"], "symbol": row["symbol"], "verdict": row["parsed"]["verdict"]}
+                 for row in recent if row["date"] <= today.isoformat() and is_ticker(row["symbol"])
+                 and row["parsed"]["verdict"] in _VERDICTS]
+    discipline = discipline_summary()
+    return {
+        "status": brief["status"], "pending": brief["pending"],
+        "holdings": holdings[:MAX_SYMBOLS], "holdings_count": len(holdings),
+        "watchlist": watchlist[:MAX_SYMBOLS], "watchlist_count": len(watchlist),
+        "allocation": _allocation_snapshot(pm, today.isoformat()),
+        "discipline": {"verdict_count": discipline["inaction"]["total_verdicts"],
+                       "hold_rate": discipline["inaction"]["hold_rate"],
+                       "interventions": discipline["interventions"]["total"]},
+        "recent_decisions": decisions[:MAX_RECENT_DECISIONS],
+    }
+
+
+def _allocation_snapshot(pm: Any, day: str) -> Dict[str, Any]:
+    from contextlib import closing
+
+    from openinvest.db.market_store import MarketStore
+    from openinvest.services.account_performance import GOLD_PROXY_KIND, _at, _fx_series, _price_series
+    from openinvest.services.review_plan_conditions import _BANK_GOLD_SYMBOL
+    from openinvest.utils.base_currency import base_currency
+    from openinvest.utils.fx import total_portfolio_value, unvalued
+
+    base = base_currency()
+    if not re.fullmatch(r"[A-Z]{3,5}", base):
+        return {"status": "unavailable", "reason": "invalid_base_currency"}
+    cash = {key: value for key, value in pm.cash.items() if value}
+    positions = [h for h in pm.holdings if not h.get("is_tracking_only") and float(h.get("units") or 0) > 0]
+    pending = pm.pending_fund_orders()
+    if not (cash or positions or pending):
+        return {"status": "empty", "base_currency": base}
+    if any(h["symbol"].upper() == _BANK_GOLD_SYMBOL for h in positions):
+        return {"status": "unavailable", "reason": "native_bank_position_mark_unavailable"}
+    if any(h.get("proxy_kind") == GOLD_PROXY_KIND and str(h.get("cost_currency") or "CNY").upper() != "CNY"
+           for h in positions):
+        return {"status": "unavailable", "reason": "inconsistent_gold_currency"}
+
+    currencies = set(cash) | {str(row.get("cost_currency") or "CNY").upper() for row in positions}
+    currencies.update(str(row.get("currency") or "CNY").upper() for row in pending)
+    store = MarketStore()
+    with closing(store.conn):
+        rates = {currency: _at(_fx_series(store, currency, base), day)[0] for currency in currencies if currency != base}
+        prices = {h["symbol"]: _at(_price_series(store, h["symbol"], h, since=day)[0], day)[0]
+                  for h in positions}
+
+    account = SimpleNamespace(cash=cash, holdings=positions, pending_fund_orders=lambda: pending)
+    total, quality = total_portfolio_value(account, prices, base, rate_override=rates)
+    out: Dict[str, Any] = {
+        "base_currency": base, "as_of": day, "valuation_basis": "cached_closes_with_cost_fallback",
+        "cost_fallback_count": sum(value == "cost_fallback" for value in quality.values()),
+        "unvalued_count": len(unvalued(quality)),
+    }
+    if out["unvalued_count"] or total <= 0:
+        return {**out, "status": "unavailable", "reason": "incomplete_valuation" if out["unvalued_count"]
+                else "nonpositive_account_value"}
+
+    cash_value, _ = total_portfolio_value(SimpleNamespace(cash=cash, holdings=[]), {}, base, rate_override=rates)
+    current_cash = cash_value / total
+    return {
+        **out, "status": "ok", "total_value": total,
+        "invested": _allocation_weight(1.0 - current_cash, pm.strategy.get("target_allocation_stock")),
+        "cash": _allocation_weight(current_cash, pm.strategy.get("target_allocation_cash")),
+    }
+
+
+def _allocation_weight(current: float, target: Any) -> Dict[str, Any]:
+    try:
+        target = float(target)
+    except (TypeError, ValueError):
+        target = -1.0
+    return {"current_pct": round(current * 100, 2),
+            "target_pct": round(target * 100, 2) if 0 <= target <= 1 else None,
+            "drift_pp": round((current - target) * 100, 2) if 0 <= target <= 1 else None}
 
 
 def _symbols(items: List[str]) -> str:

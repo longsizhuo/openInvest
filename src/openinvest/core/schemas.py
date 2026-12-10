@@ -18,6 +18,8 @@ from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from openinvest.calc.symbols import SYMBOL_MAX_LENGTH, SYMBOL_PATTERN
+
 
 # ============ strategy.md ============
 
@@ -160,8 +162,8 @@ class Holding(BaseModel):
     symbol: str = Field(
         ...,
         min_length=1,
-        max_length=32,
-        pattern=r"^[A-Za-z0-9._=^:\-]+$",
+        max_length=SYMBOL_MAX_LENGTH,
+        pattern=SYMBOL_PATTERN,
         description="yfinance symbol（AAPL, NDQ.AX, GC=F, BTC-USD 等）",
     )
     kind: HoldingKind = Field(..., description="资产类型")

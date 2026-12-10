@@ -593,6 +593,9 @@ class _FakeMarket:
         df.index.name = "Date"
         return df
 
+    def get_close_pair_df(self, symbol):
+        return pd.DataFrame()
+
 
 def _fork_world(monkeypatch, tmp_path, *, extra_holdings=(), ledger=True):
     """虚构 fork 用户 + 假行情；返回可变价格表（测试里改它模拟盘中价格变化）。"""

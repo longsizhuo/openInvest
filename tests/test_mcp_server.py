@@ -10,6 +10,7 @@ EXPECTED_TOOLS = {
     # 健康自检：纯 MCP agent（无 Bash 权限）的第一步，与 CLI `doctor` 同源（#444）
     "doctor", "quality_status",
     "status", "strategy", "history", "live_prices", "what_if", "discipline",
+    "performance", "correlate", "portfolio_brief", "delete_holding", "import_holdings",
     "decisions", "explain_decision", "record_feedback", "record_execution", "ingest_event",
     "buy", "sell", "deposit", "withdraw", "run_committee",
     # Agent 自己编排委员会（Coordinator）：出题 / 收卷，后端不调模型（2026-10-18 插件不持 key）
@@ -107,13 +108,14 @@ READONLY_TOOLS = {
     "event_history",
     "committee_review",
     "doctor", "quality_status", "status", "strategy", "history", "live_prices", "what_if", "discipline",
+    "performance", "correlate", "portfolio_brief",
     "decisions", "explain_decision", "news_sources", "rebalance_plan", "user_action_plan", "user_alpha_scoreboard",
 }
 # destructive 桶：动钱 4 件 + 账本活动 4 件（动现金 / 改持仓数量与成本）+ 场外基金两段式 3 件 + untrack_asset / remove_news_source（删配置条目，client 该弹确认）
 MONEY_TOOLS = {"buy", "sell", "deposit", "withdraw", "record_existing_position", "record_balance_observation",
                "record_dividend", "record_fee", "record_split", "record_return_of_capital",
                "place_fund_order", "confirm_fund_order", "cancel_fund_order",
-               "untrack_asset", "remove_news_source"}
+               "untrack_asset", "remove_news_source", "delete_holding", "import_holdings"}
 
 
 # 写、非资金、但重复调用会累加记录（反事实干预 / dream 事件）
@@ -194,6 +196,8 @@ def test_advisory_mode_blocks_non_whitelisted_tools(monkeypatch):
 
     calls = {
         "doctor": {}, "status": {}, "history": {}, "strategy": {}, "discipline": {}, "decisions": {},
+        "performance": {}, "correlate": {}, "portfolio_brief": {},
+        "delete_holding": {"symbol": "AAPL", "confirm": False}, "import_holdings": {},
         "what_if": {"symbol": "GC=F"},
         "rebalance_plan": {}, "user_action_plan": {}, "user_alpha_scoreboard": {},
         "confirm_position_limits": {"symbol": "AAA", "kind": "equity", "currency": "USD", "held_units": 0,
@@ -257,6 +261,8 @@ def test_cli_mcp_subcommand_strips_argv(monkeypatch):
 
 # MCP 工具名 → (CLI 子命令, 必须存在的 flag)：只收"改名映射"，同名的不用登记
 CLI_ALIASES = {
+    "portfolio_brief": ("brief", None),
+    "import_holdings": ("import", "--commit"),
     "record_existing_position": ("buy", "--existing-position"),
     "add_news_source": ("news_sources", "--add"),
     "remove_news_source": ("news_sources", "--remove"),

@@ -44,13 +44,14 @@ import pandas as pd
 from openinvest.calc.account_metrics import XIRR_MIN_SPAN_DAYS, account_metrics
 from openinvest.calc.gold import GOLD_OZ_PER_GRAM
 from openinvest.calc.ledger_replay import PENDING_SIGN, external_flow, later_split_factors, replay_ledger
-from openinvest.core.portfolio_manager import PortfolioManager
+from openinvest.core.portfolio_manager import MemoryNotInitialized, PortfolioManager
 from openinvest.core.schemas import Activity
 from openinvest.db.market_store import MarketStore
 from openinvest.utils.base_currency import base_currency
 from openinvest.utils.eastmoney_fund import canonical_fund_symbol, extract_fund_code
 from openinvest.utils.exchange_fee import get_history_data
 from openinvest.utils.fx import total_portfolio_value, unvalued
+from openinvest.utils.market_transport import MARKET_TRANSPORT_ERRORS
 from openinvest.utils.quotes import is_eastmoney_fund
 
 log = logging.getLogger(__name__)
@@ -113,11 +114,7 @@ def _register_ledger_symbols(by_sym: Dict[str, Dict[str, Any]], activities: List
 
 def _db_closes(store: MarketStore, symbol: str) -> Optional[pd.Series]:
     """行情库里该 symbol 的收盘序列（index=YYYY-MM-DD 字符串，升序）；没有 → None。"""
-    try:
-        df = store.get_history_df(symbol, days=_ALL_ROWS)
-    except Exception as e:  # noqa: BLE001
-        log.warning("account_performance: 读 %s 行情失败: %s", symbol, e)
-        return None
+    df = store.get_history_df(symbol, days=_ALL_ROWS)
     if df is None or df.empty or "Close" not in df:
         return None
     s = pd.to_numeric(df["Close"], errors="coerce").dropna()
@@ -129,13 +126,8 @@ def _db_closes(store: MarketStore, symbol: str) -> Optional[pd.Series]:
 
 
 def _raw_closes(store: MarketStore, symbol: str) -> Optional[pd.Series]:
-    """行情库该 symbol 的原始价序列（index 同 _db_closes；NaN = 该日没有 close_raw）；没有 / 读不了 → None。
-    读失败按「没有 raw」处理（回退复权价），不拖垮估值。"""
-    try:
-        df = store.get_close_pair_df(symbol)
-    except Exception as e:  # noqa: BLE001
-        log.debug("account_performance: 读 %s close_raw 失败（按无原始价处理）: %s", symbol, e)
-        return None
+    """行情库该 symbol 的原始价序列（index 同 _db_closes；NaN = 该日没有 close_raw）。"""
+    df = store.get_close_pair_df(symbol)
     if df is None or df.empty or "CloseRaw" not in df:
         return None
     s = pd.to_numeric(df["CloseRaw"], errors="coerce")
@@ -234,9 +226,13 @@ def build_account_performance(pm: Optional[PortfolioManager] = None, *, today: O
                               base: Optional[str] = None) -> Dict[str, Any]:
     """status["performance"] / 日报"账户业绩"段共用的业绩块。
 
-    历史不足 2 个估值日（或没有账本）→ ``{"status": "insufficient_history", ...}``。
+    缺账本文件返回 needs_setup，历史不足 2 个估值日返回 insufficient_history。
     """
-    pm = pm or PortfolioManager()
+    if pm is None:
+        try:
+            pm = PortfolioManager()
+        except MemoryNotInitialized:
+            return {"status": "needs_setup", "reason": "ledger_not_initialized"}
     base = (base or base_currency()).upper()
     from openinvest.services.ledger_evidence import account_source_status
     ledger_evidence=account_source_status(pm)
@@ -246,8 +242,6 @@ def build_account_performance(pm: Optional[PortfolioManager] = None, *, today: O
                 'base_currency':base,'ledger_evidence':ledger_evidence,'financial_performance_eligible':False,
                 'message':'记录包含未核对的自动估算，不能据此报告实际TWR/XIRR。原始记录和跟踪投影保留。'}
     today = today or date.today().strftime("%Y-%m-%d")
-    store = MarketStore()
-
     holdings = [dict(h) for h in pm.holdings if not h.get("is_tracking_only")]
     by_sym = {str(h.get("symbol")): h for h in holdings}
     alias = {GOLD_LEDGER_SYMBOL: s for s, h in by_sym.items() if str(h.get("proxy_kind") or "") == GOLD_PROXY_KIND}
@@ -259,6 +253,7 @@ def build_account_performance(pm: Optional[PortfolioManager] = None, *, today: O
     _register_ledger_symbols(by_sym, activities)   # 账本里有、持仓里已没有的 symbol：元数据从流水推
 
     # 价格序列（只读库）与价格口径先定——下面要据此决定哪些收入类事件进回放
+    store = MarketStore()
     first_day = events[0]["date"]
     symbols = set(by_sym) | {ev["symbol"] for ev in events if ev["symbol"] or ev["units"]}   # 无 symbol 的利息 / 费用只动现金
     basis_gaps: Dict[str, Any] = {}
@@ -317,7 +312,8 @@ def build_account_performance(pm: Optional[PortfolioManager] = None, *, today: O
     grid = sorted({d for s in prices.values() if s is not None for d in s.index if first_day <= d <= today})
     if len(grid) < 2:
         return {"status": "insufficient_history", "reason": "fewer_than_2_valuation_days",
-                "base_currency": base, "since": first_day, "message": _INSUFFICIENT_MSG}
+                "base_currency": base, "since": first_day, "as_of": grid[-1] if grid else None,
+                "data_quality": {"days": len(grid)}, "message": _INSUFFICIENT_MSG}
     # 事件挂到 ≥ 事件日的第一个网格日（周末记的交易在下一交易日估值）；晚于网格的挂末日
     by_day: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for ev in events:
@@ -437,8 +433,8 @@ def _benchmark_closes(store: MarketStore, symbol: str, today: str) -> Dict[str, 
         try:
             get_history_data(symbol, "max")
             _BENCH_REFRESHED[symbol] = today
-        except Exception as e:  # noqa: BLE001
-            log.warning("account_performance: 基准 %s 刷新失败，用库里已有的: %s", symbol, e)
+        except MARKET_TRANSPORT_ERRORS as exc:
+            log.warning("account_performance: 基准 %s 刷新失败，用库里已有的: %s", symbol, type(exc).__name__)
     s = _db_closes(store, symbol)
     return {} if s is None else {d: float(v) for d, v in s.items()}
 

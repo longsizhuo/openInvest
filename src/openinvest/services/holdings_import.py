@@ -1,21 +1,30 @@
 """holdings_import —— 自由文本 / CSV 持仓描述 → 结构化 v2 持仓（单一可信源）。
 
-被三个 entry 复用，避免 prompt / 解析逻辑漂移：
+供各入口复用，避免解析与入账规则漂移：
   - onboarding：scripts/skill_cmds/lifecycle_cmds.py:cmd_init（re-export 本模块的
     _HOLDINGS_PARSE_SYSTEM_PROMPT / _parse_holdings_with_llm，保持历史 monkeypatch 命中）
   - Web API：connectors/web_api/routers/holdings_write.py:POST /api/holdings/import
   - CLI：scripts/skill.py `import` 子命令
+  - MCP：`import_holdings` 解析结构化行或粘贴的 CSV，共用持仓归一化与入账规则
 
 设计：parse 只读不写（返回预览给用户确认）；commit 走 with_portfolio_tx 且**非破坏**
 （只加 portfolio 里还没有的 symbol、cash 只填当前为 0 的币种），重复导入幂等、不覆盖已有数据。
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
 from typing import Any, Dict, List, Optional
 
-from openinvest.core.portfolio_manager import gold_booking
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+
+from openinvest.core.portfolio_manager import _DuplicateKey, _duplicate, gold_booking
+from openinvest.core.schemas import Holding
 from openinvest.services.symbol_map import canonical_symbol, resolve_symbol
+
+MAX_IMPORT_ROWS = 500
+MAX_IMPORT_BYTES = 256 * 1024
 
 _HOLDINGS_PARSE_SYSTEM_PROMPT = """你是金融数据解析助手。把用户的自然语言持仓描述解析成严格 JSON。
 
@@ -230,60 +239,186 @@ def _normalize_holding(h: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def commit_parsed(pm: Any, parsed: Dict[str, Any]) -> Dict[str, Any]:
-    """把 parse 结果**非破坏**写入 portfolio：
-      - holdings：只加 portfolio 里**还没有**的 symbol；已存在的跳过并报告（不覆盖 units/均价）
-      - cash：每个币种只在当前余额为 0 时填入；已有余额的跳过并报告（不覆盖）
-    重复导入因此幂等，绝不撕裂已有真实数据。返回 summary 给调用方展示。
-      - 黄金（GC=F）必须 CNY/克（同 buy 的 gold_booking）；USD/盎司等被拒的行进
-        ``rejected_holdings: {symbol: 正确写法}``，不入账、不影响其他行，用户照提示 `buy` 手记。
-    """
-    holdings_in = parsed.get("holdings") or []
-    cash_in = parsed.get("cash") or {}
-    added: List[str] = []
+def _apply_gold_booking(holding: Dict[str, Any]) -> None:
+    holding.update(gold_booking(holding["symbol"], holding["cost_currency"], holding["unit_label"],
+                                None, existing=True) or {})
+
+
+def _plan_import(portfolio: Any, parsed: Dict[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    from openinvest.utils.eastmoney_fund import canonical_fund_symbol
+
+    holdings = list(portfolio.get("holdings") or [])
+    existing = {str(h.get("symbol")) for h in holdings}
+    existing_funds = {canonical_fund_symbol(str(h.get("symbol") or "")) for h in holdings
+                      if h.get("kind") == "fund"}
+    additions: List[Dict[str, Any]] = []
     skipped: List[str] = []
     rejected: Dict[str, str] = {}
+    for row in parsed.get("holdings") or []:
+        norm = _normalize_holding(row)
+        symbol = norm["symbol"]
+        if not symbol:
+            continue
+        if symbol in existing_funds or resolve_symbol(symbol, holdings, norm["kind"]) in existing:
+            skipped.append(symbol)
+            continue
+        try:
+            _apply_gold_booking(norm)
+        except ValueError as exc:
+            rejected[symbol] = str(exc)
+            continue
+        holdings.append(norm)
+        existing.add(symbol)
+        additions.append(norm)
+
+    cash = dict(portfolio.get("cash") or {})
     cash_set: Dict[str, float] = {}
     cash_skipped: Dict[str, float] = {}
+    for ccy, amt in (parsed.get("cash") or {}).items():
+        c = str(ccy).upper()
+        if float(cash.get(c, 0) or 0) > 0:
+            cash_skipped[c] = float(amt or 0)
+        else:
+            cash[c] = round(float(amt or 0), 2)
+            cash_set[c] = cash[c]
 
-    with pm.with_portfolio_tx() as p:
-        holdings = list(p.get("holdings") or [])
-        existing = {str(h.get("symbol")) for h in holdings}
-        for h in holdings_in:
-            norm = _normalize_holding(h)
-            if not norm["symbol"]:
-                continue
-            if resolve_symbol(norm["symbol"], holdings, norm["kind"]) in existing:   # 老账本的裸码 510300 也算已有
-                skipped.append(norm["symbol"])
-                continue
-            try:
-                # 黄金口径与 buy / record_existing_position 同一道闸（#457）；非 GC=F → None
-                # existing=True：导入的是已有仓位，示例给 --existing-position / record_existing_position（不扣现金，CR #499）
-                norm.update(gold_booking(norm["symbol"], norm["cost_currency"], norm["unit_label"], None,
-                                         existing=True) or {})
-            except ValueError as e:
-                rejected[norm["symbol"]] = str(e)   # 只拒这一行，其余持仓照常入账
-                continue
-            holdings.append(norm)
-            existing.add(norm["symbol"])
-            added.append(norm["symbol"])
-        p["holdings"] = holdings
-
-        cash = dict(p.get("cash") or {})
-        for ccy, amt in cash_in.items():
-            c = str(ccy).upper()
-            if float(cash.get(c, 0) or 0) > 0:
-                cash_skipped[c] = float(amt or 0)
-            else:
-                cash[c] = round(float(amt or 0), 2)
-                cash_set[c] = cash[c]
-        p["cash"] = cash
-
-    pm._reload()
-    return {
-        "added_holdings": added,
+    return {"holdings": holdings, "cash": cash}, {
+        "added_holdings": [h["symbol"] for h in additions],
+        "added_rows": [{k: h[k] for k in ("symbol", "kind", "units", "avg_cost", "cost_currency")}
+                       for h in additions],
         "skipped_holdings": skipped,
         "rejected_holdings": rejected,
         "cash_set": cash_set,
         "cash_skipped": cash_skipped,
     }
+
+
+def commit_parsed(
+    pm: Any, parsed: Dict[str, Any], *, dry_run: bool = False, idempotency_key: str | None = None,
+) -> Dict[str, Any]:
+    """Plan from a snapshot for previews and from the locked ledger for commits.
+
+    Existing holdings and positive cash balances are preserved. Legacy CLI and REST callers
+    still receive gold row rejections and can commit the remaining rows.
+    """
+    if dry_run:
+        _, summary = _plan_import(pm.portfolio, parsed)
+        return summary
+    transaction = pm._ledger_tx(idempotency_key) if idempotency_key else pm.with_portfolio_tx()
+    try:
+        with transaction as portfolio:
+            updates, summary = _plan_import(portfolio, parsed)
+            portfolio.update(**updates)
+    except _DuplicateKey:
+        return _duplicate(idempotency_key)
+    pm._reload()
+    return summary
+
+
+class HoldingsInputError(ValueError):
+    """Invalid in-memory request, with a public error code as its message."""
+
+
+class _ImportRow(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+
+    symbol: str
+    units: float
+    avg_cost: float = 0.0
+    kind: str | None = None
+    unit_label: str | None = None
+    cost_currency: str | None = None
+    channel: str | None = None
+    display_name: str | None = None
+
+    @field_validator("units", "avg_cost", mode="before")
+    @classmethod
+    def _check_number(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("expected a number")
+        return value
+
+
+def _csv_import_rows(text: str) -> list[dict[str, str]]:
+    reader = csv.reader(io.StringIO(text.removeprefix("\ufeff"), newline=""), strict=True)
+    rows = []
+    try:
+        columns = [field.strip().lower() for field in next(reader, [])]
+        fields = set(columns)
+        if len(fields) != len(columns) or not {"symbol", "units"} <= fields <= set(_ImportRow.model_fields):
+            raise HoldingsInputError("invalid_csv_header")
+        for cells in reader:
+            if not cells:
+                continue
+            if len(rows) == MAX_IMPORT_ROWS:
+                raise HoldingsInputError("too_many_rows")
+            if len(cells) != len(columns):
+                raise HoldingsInputError("invalid_csv_column_count")
+            rows.append({key: value for key, value in zip(columns, cells) if value.strip()})
+    except csv.Error as exc:
+        raise HoldingsInputError("invalid_csv") from exc
+    return rows
+
+
+def _bounded_import_rows(rows: list[dict[str, Any]] | None, csv_text: str | None) -> list[dict[str, Any]]:
+    if (rows is None) == (csv_text is None):
+        raise HoldingsInputError("provide_rows_or_csv_text")
+    if rows is not None and not isinstance(rows, list):
+        raise HoldingsInputError("invalid_rows")
+    if rows is not None and len(rows) > MAX_IMPORT_ROWS:
+        raise HoldingsInputError("too_many_rows")
+    if csv_text is not None and not isinstance(csv_text, str):
+        raise HoldingsInputError("invalid_csv_text")
+    try:
+        payload = csv_text if csv_text is not None else json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+        payload_size = len(payload.encode("utf-8"))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise HoldingsInputError("invalid_input_encoding") from exc
+    if payload_size > MAX_IMPORT_BYTES:
+        raise HoldingsInputError("payload_too_large")
+    records = _csv_import_rows(csv_text) if csv_text is not None else rows
+    if not records:
+        raise HoldingsInputError("empty_import")
+    return records
+
+
+def parse_import_rows(
+    rows: list[dict[str, Any]] | None, csv_text: str | None,
+) -> tuple[Dict[str, Any], list[Dict[str, Any]]]:
+    """Validate literal MCP data before taking a write lock, without a file or LLM."""
+    from openinvest.utils.eastmoney_fund import extract_fund_code
+
+    normalized = []
+    errors = []
+    for i, record in enumerate(_bounded_import_rows(rows, csv_text), start=1):
+        try:
+            row = _ImportRow.model_validate(record)
+            raw = row.model_dump()
+            kind = (row.kind or ("fund" if row.symbol.upper().startswith("FUND:") else "other")).lower()
+            if kind not in _VALID_KINDS and kind not in _KIND_MAP:
+                errors.append({"row": i, "field": "kind", "code": "invalid_kind"})
+                continue
+            if (kind == "fund" or row.symbol.upper().startswith("FUND:")) and (
+                kind != "fund" or extract_fund_code(row.symbol) is None
+            ):
+                errors.append({"row": i, "field": "symbol", "code": "invalid_fund_symbol"})
+                continue
+            if kind == "fund" and (row.cost_currency or "CNY").upper() != "CNY":
+                errors.append({"row": i, "field": "cost_currency", "code": "fund_requires_cny"})
+                continue
+            raw["kind"] = kind
+            holding = _normalize_holding(raw)
+            Holding.model_validate(holding)
+        except ValidationError as exc:
+            for error in exc.errors(include_input=False, include_context=False, include_url=False):
+                field = error["loc"][0] if error["loc"] else None
+                errors.append({"row": i, "code": error["type"],
+                               **({"field": field} if field in _ImportRow.model_fields else {})})
+            continue
+        try:
+            _apply_gold_booking(holding)
+        except ValueError:
+            errors.append({"row": i, "code": "gold_requires_cny_per_gram"})
+            continue
+        normalized.append(holding)
+    return {"holdings": normalized}, errors

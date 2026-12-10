@@ -43,6 +43,9 @@ class _FakeStore:
     def get_history_df(self, symbol, days=730):
         return _df(self.table[symbol]) if symbol in self.table else pd.DataFrame()
 
+    def get_close_pair_df(self, symbol):
+        return pd.DataFrame()
+
 
 def _pm(tmp_path, cash, holdings, targets=None) -> PortfolioManager:
     store = MemoryStore(tmp_path / "memory")

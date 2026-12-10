@@ -10,7 +10,7 @@
 
 写安全与 CLI / web API 并存同一模型（with_portfolio_tx fcntl 锁）。
 
-工具刻意克制在高频能力（现 36 个）（80+ REST 端点全暴露会撑爆 agent context），
+工具刻意克制在高频能力（80+ REST 端点全暴露会撑爆 agent context），
 全部复用 service 层 / PortfolioManager / decision_ledger——与 CLI、REST 同源，
 防三 adapter 漂移。委员会 Coordinator 的出题/收卷（prepare_committee /
 submit_committee）2026-10-18 起也在此暴露：方向改为"插件不持模型 key、推理由宿主
@@ -27,19 +27,27 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from datetime import datetime
 from functools import partial, wraps
 from inspect import iscoroutinefunction
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 import anyio
+from pandas.errors import DatabaseError
 from pydantic import Field, StrictBool, StrictInt, StrictStr
+from yaml import YAMLError
 
 from mcp.server.fastmcp import Context, FastMCP
-from mcp.types import ToolAnnotations
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import Tool, ToolAnnotations
 from openinvest.calc.news_reaction import ReleaseComparison
 from openinvest.core.decision_calc import FeedbackReason, FeedbackStatus, FillStatus
 from openinvest.core.schemas import ActionPlanPolicy, ReportedFill
+from openinvest.services.asset_correlation import (
+    DEFAULT_CORRELATION_DAYS, MAX_CORRELATION_DAYS, MAX_CORRELATION_SYMBOLS, MIN_CORRELATION_DAYS,
+)
+from openinvest.services.holdings_import import MAX_IMPORT_BYTES, MAX_IMPORT_ROWS
 from openinvest.utils.advisory import is_advisory_mode, require_research_account
 from openinvest.utils.symbols import safe_symbol
 
@@ -58,8 +66,28 @@ _IDEM_FIELD = Field(description=(
 _ResearchRef = Annotated[dict[str, str] | None, Field(
     description="Optional cached reference from research_bundle get with universe_id, version and sha256."
 )]
+_CLOSED_ARGUMENT_TOOLS = frozenset({"performance", "correlate", "portfolio_brief", "delete_holding", "import_holdings"})
 
-mcp = FastMCP(
+
+class OpenInvestMCP(FastMCP):
+    """Reject undeclared arguments for ledger tools whose schemas must be closed."""
+
+    async def list_tools(self) -> list[Tool]:
+        tools = await super().list_tools()
+        for tool in tools:
+            if tool.name in _CLOSED_ARGUMENT_TOOLS:
+                tool.inputSchema = {**tool.inputSchema, "additionalProperties": False}
+        return tools
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]):
+        if name in _CLOSED_ARGUMENT_TOOLS:
+            tool = self._tool_manager.get_tool(name)
+            if tool is not None and arguments.keys() - tool.parameters.get("properties", {}).keys():
+                raise ToolError("Unexpected tool arguments. Use only the fields in the tool schema.")
+        return await super().call_tool(name, arguments)
+
+
+mcp = OpenInvestMCP(
     "openinvest",
     instructions=(
         "openInvest — an investment decision runtime built for AI agents. "
@@ -136,6 +164,19 @@ def _check_advisory():
         )
 
 
+def _ledger_errors(fn):
+    """Preserve the error cause without sending filesystem or provider details to MCP clients."""
+    @wraps(fn)
+    def run(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (sqlite3.Error, DatabaseError) as exc:
+            raise ToolError("Could not access the ledger or market database.") from exc
+        except (OSError, YAMLError, ValueError) as exc:
+            raise ToolError("Could not complete the ledger operation.") from exc
+    return run
+
+
 # ---------- 只读 ----------
 
 @_tool(annotations=_RO)
@@ -177,6 +218,55 @@ def status() -> Dict[str, Any]:
     _check_advisory()
     from openinvest.services.skill_views import build_status_view
     return build_status_view()
+
+
+@_tool(annotations=_RO)
+@_ledger_errors
+def performance() -> dict[str, Any]:
+    """Read account returns, drawdown, volatility, XIRR, benchmark and valuation dates.
+
+    This uses the same ledger replay as `openinvest performance`. Inspect `status`,
+    `data_quality` and `price_basis` before quoting results. An empty or short history
+    returns `insufficient_history`. An uninitialized ledger returns `needs_setup`.
+    """
+    _check_advisory()
+    from openinvest.services.account_performance import build_account_performance
+    return build_account_performance()
+
+
+@_tool(annotations=_RO)
+@_ledger_errors
+def correlate(
+    symbols: Annotated[Optional[list[StrictStr]], Field(
+        max_length=MAX_CORRELATION_SYMBOLS, description="Tickers. Omit to use this ledger's holdings and watchlist.",
+    )] = None,
+    days: Annotated[StrictInt, Field(
+        ge=MIN_CORRELATION_DAYS, le=MAX_CORRELATION_DAYS, description="Calendar days ending today.",
+    )] = DEFAULT_CORRELATION_DAYS,
+) -> dict[str, Any]:
+    """Compare daily returns with a Pearson matrix and an alert for each |r| >= 0.7 pair.
+
+    Includes per-symbol and pairwise sample counts and reasons for missing results.
+    Each pair needs at least 20 shared return dates. Undefined coefficients are null.
+    """
+    _check_advisory()
+    from openinvest.services.asset_correlation import build_portfolio_correlation
+    return build_portfolio_correlation(symbols, days)
+
+
+@_tool(annotations=_RO)
+@_ledger_errors
+def portfolio_brief() -> dict[str, Any]:
+    """Get a compact, offline ledger summary for this account.
+
+    Includes holdings, watchlist, cash and invested allocation drift from strategy
+    targets, discipline counts, recent verdicts and pending work. Valuation uses
+    cached closes and FX with recorded cost as a fallback for missing prices.
+    """
+    _check_advisory()
+    from openinvest.paths import INVEST_ROOT
+    from openinvest.services.agent_brief import build_brief
+    return build_brief(INVEST_ROOT, account_view=True)
 
 
 @_tool(annotations=_RO)
@@ -824,6 +914,84 @@ def record_existing_position(
                          idempotency_key=idempotency_key)
     except ValueError as e:
         return {"status": "error", "error": str(e)}
+
+
+@_tool(annotations=_MONEY)
+@_ledger_errors
+def delete_holding(
+    symbol: Annotated[StrictStr, Field(min_length=1, max_length=64, description="Exact ticker or its ledger alias.")],
+    confirm: Annotated[StrictBool, Field(description="False previews the row. True authorizes deletion.")],
+    reason: Annotated[Optional[StrictStr], Field(max_length=512, description="Optional private audit note.")] = None,
+    idempotency_key: Annotated[Optional[StrictStr], _IDEM_FIELD] = None,
+) -> dict[str, Any]:
+    """Delete a mis-entered holding row, including one with a positive balance.
+
+    This is a ledger correction. Cash and past trade records are retained. Pending
+    fund orders must be confirmed or cancelled before deletion can succeed.
+    """
+    _check_advisory()
+    from openinvest.core.portfolio_manager import HoldingDeletionError, MemoryNotInitialized
+
+    if type(confirm) is not bool:
+        return {"status": "error", "reason": "confirm_must_be_boolean"}
+    if reason is not None and (not isinstance(reason, str) or len(reason) > 512):
+        return {"status": "error", "reason": "invalid_reason"}
+    try:
+        pm = _pm()
+        if confirm is False:
+            return pm.preview_delete_holding(symbol)
+        return pm.delete_holding(symbol, force=True, source="mcp", reason=reason.strip() if reason else None,
+                                 idempotency_key=idempotency_key)
+    except MemoryNotInitialized:
+        return {"status": "needs_setup", "reason": "ledger_not_initialized"}
+    except HoldingDeletionError as exc:
+        return {"status": "error", "reason": exc.reason}
+
+
+@_tool(annotations=_MONEY)
+@_ledger_errors
+def import_holdings(
+    rows: Annotated[Optional[list[dict[str, Any]]], Field(
+        max_length=MAX_IMPORT_ROWS,
+        description="Holding records with symbol, units and optional avg_cost, cost_currency, kind, unit_label, channel, display_name.",
+    )] = None,
+    csv_text: Annotated[Optional[StrictStr], Field(
+        max_length=MAX_IMPORT_BYTES, description="Pasted comma-separated text with the same column names and a header row.",
+    )] = None,
+    dry_run: Annotated[StrictBool, Field(description="True previews the import. Explicit false commits the import.")] = True,
+    idempotency_key: Annotated[Optional[StrictStr], _IDEM_FIELD] = None,
+) -> dict[str, Any]:
+    """Preview or add existing positions using exactly one of rows or literal CSV text.
+
+    Input is limited to 500 rows and 256 KiB of UTF-8. The preview shows proposed
+    additions, conflicts with existing or repeated symbols and row validation errors.
+    A valid confirmed import adds only missing symbols and preserves cash. Validation
+    errors reject the entire write. File and URL arguments are unsupported.
+    """
+    _check_advisory()
+    from openinvest.core.portfolio_manager import MemoryNotInitialized
+    from openinvest.services.holdings_import import HoldingsInputError, commit_parsed, parse_import_rows
+
+    if type(dry_run) is not bool:
+        return {"status": "error", "reason": "dry_run_must_be_boolean", "committed": False}
+    try:
+        parsed, errors = parse_import_rows(rows, csv_text)
+    except HoldingsInputError as exc:
+        return {"status": "error", "reason": str(exc), "committed": False}
+    try:
+        pm = _pm()
+    except MemoryNotInitialized:
+        return {"status": "needs_setup", "reason": "ledger_not_initialized", "committed": False, "errors": errors}
+
+    preview = dry_run or bool(errors)
+    summary = commit_parsed(pm, parsed, dry_run=preview, idempotency_key=idempotency_key)
+    if summary.get("status") == "duplicate":
+        return {**summary, "committed": False, "dry_run": dry_run}
+    return {
+        "status": "validation_failed" if errors else ("preview" if dry_run else "ok"),
+        "dry_run": dry_run, "committed": not preview, "errors": errors,
+        **{key: summary[key] for key in ("added_rows", "added_holdings", "skipped_holdings")},
+    }
 
 
 @_tool(annotations=_MONEY)
