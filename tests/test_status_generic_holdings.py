@@ -146,6 +146,71 @@ def test_status_foreign_currency_sections_follow_currencies_in_use(monkeypatch):
     assert out["total_assets_cny"] == pytest.approx(100 + 10 * 7.0 + 100 * 320.0 * 0.9)
 
 
+# ---------- status：类别股与估值失败披露 ----------
+
+@pytest.mark.parametrize("entry", ["cli", "mcp"])
+@pytest.mark.parametrize("avg_cost,rate,reason", [
+    (0.0, 7.0, "missing_price"),
+    (326.092, 7.0, "cost_fallback"),
+    (326.092, None, "missing_fx"),
+])
+def test_status_entries_disclose_failed_valuation(monkeypatch, capfd, entry, avg_cost, rate, reason):
+    import argparse
+    import json
+
+    _seed({"CNY": 1000.0, "USD": 10.0}, [
+        {"symbol": "BRK.B", "kind": "equity", "units": 22.0,
+         "avg_cost": avg_cost, "cost_currency": "USD"},
+        {"symbol": "WATCH", "units": 0.0, "is_tracking_only": True},
+    ])
+    monkeypatch.setattr("openinvest.utils.quotes.get_quote", lambda h: None)
+    monkeypatch.setattr("openinvest.utils.fx.get_fx_rate",
+                        lambda q, b="CNY", **kw: 1.0 if q == b else rate)
+    if entry == "cli":
+        from openinvest.skill_cmds.analysis_cmds import cmd_status
+        cmd_status(argparse.Namespace())
+        out = json.loads(capfd.readouterr().out)
+    else:
+        from openinvest.connectors.mcp_server import status
+        out = status()
+
+    assert out["all_holdings"][0]["current_price"] is None
+    assert out["total_assets_valuation_status"]["BRK.B"] == reason
+    assert "BRK.B" in out["total_assets_warning"]
+    assert "WATCH" not in out["total_assets_warning"]
+    if reason == "cost_fallback":
+        assert "成本价" in out["total_assets_warning"]
+        assert "total_assets_excludes" not in out
+        assert out["total_assets_cny"] == pytest.approx(round(1000 + 70 + 22 * avg_cost * 7, 2))
+    else:
+        assert out["total_assets_excludes"] == (["BRK.B", "USD"] if rate is None else ["BRK.B"])
+        assert out["total_assets_cny"] == (1000.0 if rate is None else 1070.0)
+
+
+def test_status_class_share_is_valued_without_changing_existing_holding(monkeypatch):
+    _seed({"CNY": 1000.0}, [
+        {"symbol": "BRK.B", "kind": "equity", "units": 22.0,
+         "avg_cost": 326.092, "cost_currency": "USD"},
+    ])
+    def history(symbol, period):
+        assert symbol == "BRK-B"
+        frame = pd.DataFrame({"Close": [570.89]}, index=pd.to_datetime(["2026-11-06"]))
+        frame.attrs["source_observation"] = {"symbol": "BRK-B", "currency": "USD", "instrument_type": "EQUITY"}
+        return frame
+    monkeypatch.setattr("openinvest.utils.quotes.get_history_data", history)
+    monkeypatch.setattr("openinvest.utils.fx.get_fx_rate", lambda q, b="CNY", **kw: 1.0 if q == b else 7.0)
+
+    out = skill_views.build_status_view()
+    holding = out["all_holdings"][0]
+    assert holding["symbol"] == "BRK.B"
+    assert holding["current_price"] == 570.89
+    assert holding["market_value"] == pytest.approx(12559.58)
+    assert out["total_assets_cny"] == pytest.approx(88917.06)
+    assert out["total_assets_valuation_status"]["BRK.B"] == "ok"
+    assert "total_assets_excludes" not in out
+    assert "total_assets_warning" not in out
+
+
 # ---------- _safe_close：拉不到 → None ----------
 
 def test_safe_close_returns_none_when_unavailable(monkeypatch):

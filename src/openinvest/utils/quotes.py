@@ -110,9 +110,12 @@ def get_quote(holding: Dict[str, Any]) -> Optional[QuoteSnapshot]:
     - yfinance_proxy: Optional[str]（不填则用 symbol）
     - price_offset_pct: Optional[float]（gold proxy 用）
     """
+    from openinvest.services.symbol_map import normalize_symbol
+
     symbol = str(holding.get("symbol", ""))
     proxy_kind = str(holding.get("proxy_kind") or "direct")
-    proxy_symbol = str(holding.get("yfinance_proxy") or symbol)
+    # Normalize only the provider request; keep legacy ledger keys in the result.
+    proxy_symbol = normalize_symbol(holding.get("yfinance_proxy") or symbol)
 
     if proxy_kind == "gold_cny_per_gram":
         return _quote_gold(symbol, holding)
