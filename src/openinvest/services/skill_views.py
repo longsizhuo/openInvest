@@ -834,19 +834,24 @@ def build_doctor_view(root: Path) -> Dict[str, Any]:
                 f"{_base_clean}{_models_path}",
                 headers=_llm_headers,
                 timeout=8,
+                allow_redirects=False,
             )
             if r.status_code == 200:
                 llm_reachable = "ok"
-                llm_detail = f"LLM API ({_llm_base}) 响应 200，key 有效"
+                llm_detail = "LLM API 响应 200，key 有效"
             elif r.status_code == 401:
                 llm_reachable = "auth_failed"
-                llm_detail = f"LLM API ({_llm_base}) 返回 401，key 无效或已过期"
+                llm_detail = "LLM API 返回 401，key 无效或已过期"
             else:
                 llm_reachable = "unreachable"
-                llm_detail = f"LLM API ({_llm_base}) 返回 HTTP {r.status_code}"
+                llm_detail = f"LLM API 返回 HTTP {r.status_code}"
+        except ValueError:
+            llm_reachable = "network_error"
+            llm_detail = "LLM API 配置无效，请检查 LLM_BASE_URL、API key 和 LLM_EXTRA_HEADERS"
         except Exception as e:
             llm_reachable = "network_error"
-            llm_detail = f"无法连接 LLM API: {type(e).__name__}: {e}"
+            # requests 的异常文本可能包含请求头、凭据或完整 URL。
+            llm_detail = f"无法连接 LLM API（{type(e).__name__}）"
     checks.append({
         "name": "llm_reachable",
         "status": llm_reachable if llm_reachable in ("ok", "skipped") else "optional_for_coordinator",

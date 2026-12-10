@@ -19,12 +19,29 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Dict, Optional, Tuple
 
 # 默认值常量（多处可能引用，集中一处方便审计）
 _DEFAULT_BASE_URL = "https://api.deepseek.com"
 _DEFAULT_MODEL = "deepseek-v4-flash"
 _DEFAULT_PROVIDER = "openai"
+
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_HEADER_VALUE_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+_RESERVED_HEADERS = frozenset({
+    "authorization",
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+})
 
 
 def get_llm_config() -> Tuple[str, str, str, str]:
@@ -84,32 +101,40 @@ def get_llm_config_safe(
 def get_llm_extra_headers(raw: Optional[str] = None) -> Dict[str, str]:
     """解析 ``LLM_EXTRA_HEADERS`` 环境变量（JSON 对象）为 HTTP 请求头字典。
 
-    未设置或为空白时返回空字典；格式非法、非对象、包含非字符串键值或换行符时抛出
-    ``ValueError``（错误信息不回显原始值，避免敏感头内容泄入日志）。
+    未设置或为空白时返回空字典。非法格式、重复名称和保留头均会抛出
+    ``ValueError``，错误信息不回显原始值。Authorization 统一由 API key 生成。
     """
     text = os.getenv("LLM_EXTRA_HEADERS") if raw is None else raw
     if not text or not text.strip():
         return {}
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
+        # 保留 JSON 对象中的原始键值对，避免同名键在校验前被覆盖。
+        parsed = json.loads(text, object_pairs_hook=tuple)
+    except json.JSONDecodeError:
         raise ValueError(
             "LLM_EXTRA_HEADERS 不是合法 JSON（应为键值均为字符串的 JSON 对象，"
             "例如 '{\"x-opencode-session\": \"openinvest\"}'）"
-        ) from exc
-    if not isinstance(parsed, dict):
+        ) from None
+    if not isinstance(parsed, tuple):
         raise ValueError(
             "LLM_EXTRA_HEADERS 必须是 JSON 对象（例如 '{\"x-opencode-session\": \"openinvest\"}'）"
         )
     headers: Dict[str, str] = {}
-    for k, v in parsed.items():
-        if not isinstance(k, str) or not k.strip():
-            raise ValueError("LLM_EXTRA_HEADERS 的 header 名必须是非空字符串")
-        if not isinstance(v, str):
-            raise ValueError(f"LLM_EXTRA_HEADERS 中 header {k!r} 的值必须是字符串")
-        if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
-            raise ValueError(f"LLM_EXTRA_HEADERS 中 header {k.strip()!r} 不能包含换行符")
-        headers[k.strip()] = v
+    seen = set()
+    for name, value in parsed:
+        if not _HEADER_NAME.fullmatch(name):
+            raise ValueError("LLM_EXTRA_HEADERS 含非法 HTTP 请求头名称")
+        lower_name = name.lower()
+        if lower_name in seen:
+            raise ValueError("LLM_EXTRA_HEADERS 含重复的 HTTP 请求头名称")
+        if lower_name in _RESERVED_HEADERS:
+            raise ValueError(f"LLM_EXTRA_HEADERS 不允许设置 {lower_name} 请求头")
+        if not isinstance(value, str):
+            raise ValueError("LLM_EXTRA_HEADERS 的 HTTP 请求头值必须是字符串")
+        if value != value.strip() or _HEADER_VALUE_CONTROL.search(value):
+            raise ValueError("LLM_EXTRA_HEADERS 的 HTTP 请求头值不能含首尾空白或控制字符")
+        seen.add(lower_name)
+        headers[name] = value
     return headers
 
 
@@ -122,14 +147,38 @@ def openai_client_kwargs(
 ) -> Dict[str, Any]:
     """构造传给 ``openai.OpenAI(...)`` 的关键字参数。
 
-    未设置 ``LLM_EXTRA_HEADERS``（且未传入 ``extra_headers``）时不附带
-    ``default_headers``，与原有调用签名完全一致。
+    ``extra_headers`` 可传入 ``get_llm_extra_headers`` 的解析结果。
+    自定义请求头只发往 ``base_url`` 的来源。请求头为空时沿用原有 SDK 参数。
     """
     params: Dict[str, Any] = {"api_key": api_key, "base_url": base_url, **kwargs}
     headers = get_llm_extra_headers() if extra_headers is None else extra_headers
-    if headers:
-        existing = params.get("default_headers")
-        params["default_headers"] = {**headers, **(existing or {})}
+    if not headers:
+        return params
+
+    from httpx import Request, URL
+    from openai import DefaultHttpxClient
+
+    existing = params.get("default_headers") or {}
+    existing_names = {name.lower() for name in existing}
+    params["default_headers"] = {
+        **{name: value for name, value in headers.items() if name.lower() not in existing_names},
+        **existing,
+    }
+    base = URL(base_url)
+    origin = (base.scheme, base.netloc)
+    protected_headers = (*headers, "Authorization")
+
+    def strip_cross_origin_headers(request: Request) -> None:
+        # HTTPX runs request hooks for the initial request and every redirect.
+        if (request.url.scheme, request.url.netloc) != origin:
+            for name in protected_headers:
+                request.headers.pop(name, None)
+
+    http_client = params.get("http_client")
+    if http_client is None:
+        http_client = DefaultHttpxClient(base_url=base_url)
+    http_client.event_hooks["request"].append(strip_cross_origin_headers)
+    params["http_client"] = http_client
     return params
 
 
