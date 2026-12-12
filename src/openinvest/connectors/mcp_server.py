@@ -1597,6 +1597,41 @@ def _apply_scope(scope: str) -> None:
             mcp.remove_tool(t.name)
 
 
+def _claim_stdout_for_jsonrpc():
+    """stdio 模式下 fd 1 只许走 JSON-RPC：复制一份真 stdout 留给 transport，再把 fd 1 指到 stderr。
+
+    业务代码里散着 print（exchange_fee 的 "🔄 [yfinance] Refreshing ..." 等），C 扩展和继承 stdout 的
+    子进程也会写 fd 1——这些字节进了 JSON-RPC 通道，宿主逐行解析：单独成行时报错丢弃，偶尔粘在真回包
+    前面，整行连同回包一起被丢，调用干等到宿主超时（2026-10-27 Hermes 上 submit_committee /
+    prepare_committee 各卡满 1200s）。在 fd 层改道一次兜住所有来源，不去逐个改 print。
+
+    stdout 没有真 fd（被测试框架替换等）时返回 None，调用方退回 FastMCP 默认 transport。
+    """
+    import os
+    import sys
+
+    try:
+        out_fd, err_fd = sys.stdout.fileno(), sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+    sys.stdout.flush()
+    proto = os.fdopen(os.dup(out_fd), "wb")
+    os.dup2(err_fd, out_fd)
+    return proto
+
+
+async def _run_stdio(proto) -> None:
+    """同 FastMCP.run_stdio_async，只是 transport 写 `_claim_stdout_for_jsonrpc` 留下的那份真 stdout。"""
+    from io import TextIOWrapper
+
+    import anyio
+    from mcp.server.stdio import stdio_server
+
+    out = anyio.wrap_file(TextIOWrapper(proto, encoding="utf-8"))
+    async with stdio_server(stdout=out) as (read_stream, write_stream):
+        await mcp._mcp_server.run(read_stream, write_stream, mcp._mcp_server.create_initialization_options())
+
+
 def main() -> None:
     import argparse
     import os
@@ -1609,11 +1644,17 @@ def main() -> None:
     if p.parse_args().http:
         _serve_http()  # hub 上常驻的服务：调度器由 hub 自己的 daemon 管，不内嵌
     else:
+        proto = _claim_stdout_for_jsonrpc()
         scope = os.getenv("INVEST_MCP_SCOPE", "").strip().lower()
         _apply_scope(scope)
         if scope != "ledger":  # 拆成两条时只让 agent 那条去拉调度器
             _start_embedded_scheduler()
-        mcp.run()  # stdio transport
+        if proto is None:
+            mcp.run()  # stdio transport
+        else:
+            import anyio
+
+            anyio.run(_run_stdio, proto)
 
 
 if __name__ == "__main__":
