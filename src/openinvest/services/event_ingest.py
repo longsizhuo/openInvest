@@ -18,6 +18,8 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
+from openinvest.services.source_reporting import reporting_batch
+
 log = logging.getLogger(__name__)
 
 # 宿主 agent 自报身份（落 events.ingested_by，之后渲染进 Macro brief 头行）只放行这几类字符，
@@ -27,6 +29,7 @@ _STANCES = {"risk", "opportunity", "neutral"}
 _SEVERITIES = {"low", "mid", "high"}
 
 
+@reporting_batch()
 def ingest_events(items: List[Dict[str, Any]], *, ingested_by: str = "host-agent", authorize_source_use=None) -> Dict[str, Any]:
     """把 agent 提供的原始新闻批量走归一化管道入库。
 
@@ -152,35 +155,34 @@ def ingest_events(items: List[Dict[str, Any]], *, ingested_by: str = "host-agent
     audit_only=[]
     source_conflicts=[]
     new_events: List[Dict[str, Any]] = []
-    for ne in normalized:
-        ne.event["ingested_by"] = ingested_by  # normalizer 输出全来自 LLM——溯源在入库前注入
-        options={'embedding':ne.embedding}
-        if getattr(ne,'reused',False):options['reuse_extraction']=True
-        if authorize_source_use:
-            authorize_source_use([ne.raw_item])
-        observation=store.write_news_observation(ne.event,ne.raw_item,**options)
-        from openinvest.services.agent_queue import acknowledge_news_source
-        snapshot=(getattr(ne.raw_item,"raw_meta",{}) or {}).get("source_snapshot_id")
-        acknowledge_news_source(snapshot,(observation.get("event") or {}).get("event_id") or observation.get("blocked_event_id"),
-                                "audit_only" if observation.get("audit_only") else "stored_or_duplicate")
-        if observation.get("audit_only"):
-            audit_only.append(observation["blocked_event_id"])
-            if observation.get("source_conflict"):source_conflicts.append(observation["blocked_event_id"])
-            continue
-        if not observation["changed"]:
-            duplicates += 1
-            continue
-        ev=observation["event"]
-        eid=ev["event_id"]
-        new_events.append({**ev,"revision_previous":observation["previous"] if not observation["inserted"] else None})
-        out.append({
-            "event_id": eid,
-            "one_line_claim": ev.get("one_line_claim"),
-            "event_type": ev.get("event_type"),
-            "stance": ev.get("stance"),
-            "severity": ev.get("severity"),
-            "affected_symbols": ev.get("affected_symbols") or [],
-        })
+    from openinvest.services.agent_queue import news_receipts
+    with news_receipts() as record:
+        for ne in normalized:
+            ne.event["ingested_by"] = ingested_by  # normalizer 输出全来自 LLM——溯源在入库前注入
+            options={'embedding':ne.embedding}
+            if getattr(ne,'reused',False):options['reuse_extraction']=True
+            if authorize_source_use:
+                authorize_source_use([ne.raw_item])
+            observation=store.write_news_observation(ne.event,ne.raw_item,**options)
+            record(ne.raw_item, observation)
+            if observation.get("audit_only"):
+                audit_only.append(observation["blocked_event_id"])
+                if observation.get("source_conflict"):source_conflicts.append(observation["blocked_event_id"])
+                continue
+            if not observation["changed"]:
+                duplicates += 1
+                continue
+            ev=observation["event"]
+            eid=ev["event_id"]
+            new_events.append({**ev,"revision_previous":observation["previous"] if not observation["inserted"] else None})
+            out.append({
+                "event_id": eid,
+                "one_line_claim": ev.get("one_line_claim"),
+                "event_type": ev.get("event_type"),
+                "stance": ev.get("stance"),
+                "severity": ev.get("severity"),
+                "affected_symbols": ev.get("affected_symbols") or [],
+            })
     log.info(f"[event_ingest] agent 投喂 {len(raw)} 条 → 新事件 {len(out)}，去重 {duplicates}")
     task_id = None
     try:

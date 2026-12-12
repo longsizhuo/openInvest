@@ -902,10 +902,13 @@ def plan_qualification(
         code_version,
     )
     from openinvest.core.committee.reasoning_quality import risk_plan_review_candidate, risk_plan_review_qualified
-    from openinvest.core.evidence_eligibility import Eligibility
+    from openinvest.services.source_reporting import event_version_binding, reporting_views
 
     if _audit is None:
         _audit = {"memo": {}, "nodes": 0, "code_version": None}
+    if "views" not in _audit:
+        _audit["views"] = reporting_views()
+    views = _audit["views"]
     try:
         plan_id = record.get("plan_id")
         if not re.fullmatch(r"[0-9a-f]{32}", plan_id or "") or plan_id in _seen or len(_seen) >= 128:
@@ -938,7 +941,7 @@ def plan_qualification(
             if (
                 sealed.get("sha256") != digest(expected_receipt)
                 or sealed.get("payload") != expected_receipt
-                or "gold_reference_trigger:" + path.stem in Eligibility(store.data_root).excluded_ids()
+                or "gold_reference_trigger:" + path.stem in views.get(store.data_root).excluded_ids()
             ):
                 raise EvidenceUnavailable("gold_holder_public_trigger_receipt_changed")
         elif _uses_fx_reference(record.get("spec")) and record.get("state") == "triggered":
@@ -955,7 +958,7 @@ def plan_qualification(
                 or not utc_time(record["created_at"]) <= at < utc_time(record["spec"]["expires_at"])
                 or sealed.get("sha256") != digest(expected_receipt)
                 or sealed.get("payload") != expected_receipt
-                or "gold_reference_trigger:" + path.stem in Eligibility(store.data_root).excluded_ids()
+                or "gold_reference_trigger:" + path.stem in views.get(store.data_root).excluded_ids()
                 or _fx_trigger_inputs(record, trigger["reference"], trigger["other_observations"], at) != trigger
             ):
                 raise EvidenceUnavailable("gold_reference_trigger_unverified")
@@ -995,7 +998,9 @@ def plan_qualification(
             research_trigger = trigger["evidence_mode"] == "research"
         memo_key = (symbol, purpose, plan_id, digest(_plan_payload(record)), digest(record.get("trigger_observation")))
         if memo_key in _audit["memo"]:
-            return _audit["memo"][memo_key]
+            previous, result = _audit["memo"][memo_key]
+            if previous.root == store.data_root.resolve() and views.is_current(previous):
+                return result
         if _audit["nodes"] >= 128:
             raise EvidenceUnavailable("plan_lineage_node_limit")
         _audit["nodes"] += 1
@@ -1107,11 +1112,13 @@ def plan_qualification(
                     raise EvidenceUnavailable("scoped_risk_parent_superseded")
         from openinvest.core.decision_evidence import _check_referenced_audits
 
+        eligibility = views.get(store.data_root)
         if "referenced_audit_records" in context:
-            _check_referenced_audits(store.data_root, context["referenced_audit_records"])
+            _check_referenced_audits(
+                store.data_root, context["referenced_audit_records"], policy=eligibility
+            )
         elif context.get("source_event_versions") or context["inputs"].get("source_plan_refs"):
             raise EvidenceUnavailable("legacy_parent_audit_lineage_requires_review")
-        eligibility = Eligibility(store.data_root)
         excluded = eligibility.excluded_ids()
         if {"decision:" + ident, "context:" + context_id, "review_plan:" + str(record.get("plan_id"))} & excluded:
             raise EvidenceUnavailable("parent_evidence_revoked")
@@ -1180,9 +1187,7 @@ def plan_qualification(
             database = EventStore(str(store.data_root / "db/events.db"), readonly=True)
             try:
                 for eid, version in versions.items():
-                    from openinvest.services.source_reporting import event_version_binding
-
-                    if not event_version_binding(database, eid, version)["allowed"]:
+                    if not event_version_binding(database, eid, version, views=views)["allowed"]:
                         raise EvidenceUnavailable("parent_source_changed_or_revoked")
             finally:
                 database.conn.close()
@@ -1195,7 +1200,8 @@ def plan_qualification(
         }
         if scoped_risk:
             result["qualification_scope"] = "risk_plan_only"
-        _audit["memo"][memo_key] = result
+        views.require_current(eligibility)
+        _audit["memo"][memo_key] = (eligibility, result)
         return result
     except FileNotFoundError:
         return {

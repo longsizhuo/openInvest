@@ -259,3 +259,16 @@ def test_backup_job_registered_with_runner():
     assert cfg["enabled"] is True
     assert cfg["schedule"] == "30 3 * * *" and cfg["timezone"] == "Asia/Shanghai"
     assert runner._resolve_entry(cfg["entry"]) is backup.run
+
+
+def test_backup_does_not_unlink_another_slow_writers_archive(tmp_path):
+    root = tmp_path / "ledger"
+    (root / "memory").mkdir(parents=True)
+    (root / "memory/portfolio.md").write_text("synthetic")
+    out = root / ".backups"
+    out.mkdir()
+    other = out / "auto_20261212_1930_full.zip.tmp"
+    other.write_bytes(b"still writing")
+    backup.run(root=root, now=T0)
+    assert other.read_bytes() == b"still writing"
+    assert list(out.glob("*.tmp")) == [other]

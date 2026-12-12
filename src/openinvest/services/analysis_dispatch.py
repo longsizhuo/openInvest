@@ -276,10 +276,10 @@ def dispatch_followups(outbox, *, now, only_id=None, event_store=None, max_secon
     from openinvest.services.bank_cost_opportunity import STATE as BANK_COST_STATE, request_current, shared_review_current
     from openinvest.services.event_trigger import _trigger_committee, release_unsubmitted_analysis, reserve_analysis
     from openinvest.core.evidence_eligibility import digest,EvidenceIntegrityError
-    from openinvest.services.source_reporting import GovernanceReads, NATIVE_BANK_WITNESS_KINDS
+    from openinvest.services.source_reporting import NATIVE_BANK_WITNESS_KINDS, reporting_views
     from openinvest.services.gold_reference_returns import KIND as FX_REFERENCE_RETURN, evaluate, reference_holding
     from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
-    views=GovernanceReads()
+    views = reporting_views()
     results = []
     started = time.monotonic()
     base_fingerprint = _defer_inputs(outbox.store)

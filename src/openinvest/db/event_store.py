@@ -496,8 +496,8 @@ class EventStore:
                 bound=bind_news_source({"url":str(raw_item.url).strip(),"source_snapshot_id":
                     (getattr(raw_item,"raw_meta",{}) or {}).get("source_snapshot_id")},memory_root=self.data_root/"memory")
                 if bound is None:raise ValueError("backend_source_locator_requires_a_bound_snapshot")
-            from openinvest.core.evidence_eligibility import Eligibility,source_artifact_ids
-            if source_artifact_ids(getattr(raw_item,"raw_meta",{}) or {}) & Eligibility(self.data_root).excluded_ids():
+            from openinvest.core.evidence_eligibility import source_artifact_ids
+            if source_artifact_ids(getattr(raw_item,"raw_meta",{}) or {}) & self._policy().excluded_ids():
                 raise ValueError("source_snapshot_revoked")
         with self._lock,self.conn:
             if not self.conn.in_transaction:
@@ -674,11 +674,11 @@ class EventStore:
         self.conn.execute("INSERT OR REPLACE INTO event_reporting_support VALUES(?,?)",(event_id,json.dumps(payload,ensure_ascii=False)))
 
     def _policy(self):
-        from openinvest.services.source_reporting import ReportingPolicy
+        from openinvest.services.source_reporting import reporting_policy
         if getattr(self,"_reporting_read_depth",0):
-            if self._reporting_policy is None:self._reporting_policy=ReportingPolicy(self.data_root)
+            if self._reporting_policy is None:self._reporting_policy = reporting_policy(self.data_root)
             return self._reporting_policy
-        return ReportingPolicy(self.data_root)
+        return reporting_policy(self.data_root)
 
     def _reporting_allowed(self,event,*,sources=None,support=_CURRENT_SUPPORT,as_of=None):
         from openinvest.services.source_reporting import event_reporting_use
@@ -772,7 +772,6 @@ class EventStore:
             """,
             (cutoff, min_sev_int),
         )
-        from openinvest.core.evidence_eligibility import Eligibility
         rows=cur.fetchall()
         if purpose=="audit":return [_row_to_event(r) for r in rows][:limit]
         excluded = self._policy().excluded_ids()

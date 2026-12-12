@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+from openinvest.services.source_reporting import reporting_batch
 from openinvest.core.evidence_eligibility import EvidenceIntegrityError, read_sealed_record
 from openinvest.core.memory_store import MemoryStore
 from openinvest.services.bank_cost_opportunity import CATEGORY as BANK_COST_REVIEW
@@ -152,30 +153,37 @@ def reconcile_decisions(store, outbox, *, now):
                 continue
         from openinvest.core.decision_evidence import current_decision
 
-        current = bool(trigger) or current_decision(store.root, {"decision_id": p["decision_id"]}, p["symbol"])
-        if requires_trigger and not current:
+        if not quality and not trigger and not current_decision(store.root, {"decision_id": p["decision_id"]}, p["symbol"]):
+            if requires_trigger:
+                continue
+            quality = True
+        if quality:
+            from openinvest.services.notification_outbox import decision_quality_payload
+
+            notice = decision_quality_payload(
+                {"decision_id": p["decision_id"], "context_id": p.get("context_id")}, store=store,
+            )
+            outbox.enqueue(
+                "decision:" + p["decision_id"], notice, category="decision_quality", policy="decision", now=recorded,
+            )
+            queued += 1
             continue
-        quality = quality or not current
         symbol = p["symbol"]
-        message = (
-            f"{symbol} 委员会输入/执行未通过核验，当前没有可执行建议。"
-            if quality
-            else f"{symbol} 委员会结果：{verdict}。这是建议，不代表已下单。"
-        )
-        reason = final.get("hold_reason") if quality else (p.get("raw_proposal") or {}).get("cio_memo")
+        message = f"{symbol} 委员会结果：{verdict}。这是建议，不代表已下单。"
+        reason = (p.get("raw_proposal") or {}).get("cio_memo")
         if trigger or action_trigger:
             subject = {"market_risk": "风险信号", "market_opportunity": "机会信号", "plan_review": "计划"}
             signal = subject[(trigger or action_trigger)["category"]]
             if trigger:
                 message = f"{symbol} {signal}复核完成，本次结论为维持（HOLD）。"
                 reason = "维持理由：" + _hold_explanation(final)
-            elif not quality:
+            else:
                 message = f"{symbol} {signal}复核完成，本次建议：{verdict}。这是建议，不代表已下单。"
         plain = f"{message}\n\n分析记录：{recorded.isoformat()}\n{str(reason or '')[:3500]}\n\n决策编号：{p['decision_id']}"
         from openinvest.services.notifier import render_markdown_email
 
         payload = {
-            "subject": f"openInvest {'质量提醒' if quality else '委员会结果'} — {symbol}",
+            "subject": f"openInvest 委员会结果 — {symbol}",
             "plain": plain,
             "html": render_markdown_email(plain, footer_label="Investment Committee"),
             "discord": plain[:1800],
@@ -183,20 +191,16 @@ def reconcile_decisions(store, outbox, *, now):
             "context_id": p.get("context_id"),
             "symbol": symbol,
             "decision_direction": verdict,
-            "decision_quality": quality,
+            "decision_quality": False,
         }
-        if quality:
-            from openinvest.services.notification_outbox import decision_quality_payload
-
-            payload = decision_quality_payload(payload, store=store)
         if trigger:
             payload.update(reviewed_signal_hold=True, reviewed_signal_trigger=trigger)
-        if action_trigger and not quality:
+        if action_trigger:
             payload.update(reviewed_signal_action=True, reviewed_signal_trigger=action_trigger)
         outbox.enqueue(
             "decision:" + p["decision_id"],
             payload,
-            category="decision_quality" if quality else "committee_result",
+            category="committee_result",
             policy="decision",
             now=recorded,
         )
@@ -204,6 +208,7 @@ def reconcile_decisions(store, outbox, *, now):
     return queued
 
 
+@reporting_batch()
 def run(*, store=None, now=None):
     store = store or MemoryStore()
     if (store.data_root / "integrity/restore_pending.json").exists():

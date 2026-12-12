@@ -184,7 +184,7 @@ class Eligibility:
             return False
         try:
             artifacts, revoked = self._state()
-            revoked.update(excluded_ids)
+            revoked = revoked.union(excluded_ids)
 
             def check(key: str, expected_hash: str, visiting: set[str]) -> bool:
                 if key in revoked or expected_hash in revoked or key in visiting or expected_hash in excluded_hashes:
@@ -252,21 +252,37 @@ class Eligibility:
 
     def record_audit_lineage(self, artifact_id: str, payload: Any, parents: set[str]) -> None:
         """Record negative lineage without granting source, advice or learning approval."""
+        self.record_audit_lineages([(artifact_id, payload, parents)])
+
+    def record_audit_lineages(self, entries: Iterable[tuple[str, Any, set[str]]]) -> None:
+        """Publish one acquisition batch under the existing governance locks."""
         from openinvest.core.memory_store import _file_lock, _atomic_write_text
+
+        prepared = [(key, digest(payload), parents) for key, payload, parents in entries]
+        if not prepared:
+            return
         self.directory.mkdir(parents=True, exist_ok=True)
         path = self.directory / "eligibility.json"
         with _file_lock(self.directory / "governance"), _file_lock(path):
-            if not (self.directory / "exclusions.jsonl").exists():
-                if path.exists():raise EvidenceIntegrityError("DATA_UNTRUSTED: missing exclusion ledger")
-                (self.directory / "exclusions.jsonl").touch()
+            exclusions = self.directory / "exclusions.jsonl"
+            if not exclusions.exists():
+                if path.exists():
+                    raise EvidenceIntegrityError("DATA_UNTRUSTED: missing exclusion ledger")
+                exclusions.touch()
             artifacts, _ = self._state() if path.exists() else ({}, set())
-            previous = artifacts.get(artifact_id, {})
-            parents = sorted(set(previous.get("parents", [])) | (parents - {artifact_id}))
-            if previous.get("sha256") == digest(payload) and previous.get("parents") == parents:
-                return
-            artifacts[artifact_id] = {**previous, "sha256": digest(payload), "parents": parents,
-                "origin": "unverified", "source_validity": "pending_review", "allowed_uses": ["audit"]}
-            _atomic_write_text(path, json.dumps({"schema": 1, "artifacts": artifacts}, ensure_ascii=False))
+            changed = False
+            for key, fingerprint, parents in prepared:
+                previous = artifacts.get(key, {})
+                lineage = sorted(set(previous.get("parents", [])) | (parents - {key}))
+                if previous.get("sha256") == fingerprint and previous.get("parents") == lineage:
+                    continue
+                artifacts[key] = {
+                    **previous, "sha256": fingerprint, "parents": lineage, "origin": "unverified",
+                    "source_validity": "pending_review", "allowed_uses": ["audit"],
+                }
+                changed = True
+            if changed:
+                _atomic_write_text(path, json.dumps({"schema": 1, "artifacts": artifacts}, ensure_ascii=False))
 
     def derive(self, artifact_id: str, payload: Any, parents: dict[str, Any]) -> None:
         """Publish a deterministic projection only from explicitly reviewed parents."""

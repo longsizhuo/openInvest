@@ -7,9 +7,11 @@ from pathlib import Path
 import json
 import re
 
+from openinvest.services.source_reporting import reporting_batch, reporting_policy
 from openinvest.core.decision_ledger import parse_committee_file
 
 
+@reporting_batch()
 def findings(memory_root: Path, *, hold_window: int = 20) -> list[dict]:
     hold_window = max(2, int(hold_window))
     by_symbol = defaultdict(list)
@@ -34,9 +36,9 @@ def findings(memory_root: Path, *, hold_window: int = 20) -> list[dict]:
             out.append({'key':'quality:ledger_sources:'+str(ledger.get('content_sha256','unavailable')),
                         'since':datetime.fromtimestamp((root/'portfolio.md').stat().st_mtime,timezone.utc),
                         'text':'[QUALITY_ALERT] 账本存在未核对的估算/价值代理或来源缺口；当前数量、成本与历史成交须分别核对，不把它们自动当真实成交、实际收益或学习标签。'})
-    from openinvest.core.evidence_eligibility import Eligibility, EvidenceIntegrityError
+    from openinvest.core.evidence_eligibility import EvidenceIntegrityError
     try:
-        Eligibility(root.parent).excluded_ids()
+        reporting_policy(root.parent).excluded_ids()
     except EvidenceIntegrityError:
         files = [root.parent / "integrity" / name for name in ("eligibility.json", "exclusions.jsonl")]
         anchor = max((p.stat().st_mtime for p in files if p.exists()), default=datetime.now(timezone.utc).timestamp())
