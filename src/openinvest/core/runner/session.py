@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 from openinvest.core.runner.event_brief import _get_event_store, _resolve_event_brief, format_event_brief, resolve_event_brief_multi
 from openinvest.core.runner.loaders import _build_default_portfolio_summary, append_event_stance_line, load_prior_insights, load_sentiment_brief, load_valuation_brief
 from openinvest.core.runner.intervention import _extract_regime_label, _save_path_snapshot, gold_defense_dca_plan, record_intervention
+from openinvest.services.symbol_map import find_target_asset, resolve_cn_code
 
 PORTFOLIO_SUMMARY_STUB_MARKER = "portfolio_summary 完整版构建失败"  # loaders._build_default_portfolio_summary 兜底文案
 
@@ -114,12 +115,10 @@ def run_committee_for_symbol(
     _advisory = is_advisory_mode()
     pm = PortfolioManager()
     if _advisory:
+        symbol = resolve_cn_code(symbol)  # 群聊/顾问里常是裸 6 位代码（110011 → FUND:110011）
         target = {"symbol": symbol, "display_name": symbol, "channel": ""}
     else:
-        target = next(
-            (a for a in pm.strategy.get("target_assets", []) if a.get("symbol") == symbol),
-            None,
-        )
+        target, symbol = find_target_asset(pm.strategy.get("target_assets", []), symbol)
         if target is None:
             emit("error", reason=f"asset {symbol} not in strategy.target_assets")
             return {"error": f"asset {symbol} not in strategy.target_assets"}

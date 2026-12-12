@@ -19,7 +19,7 @@ LLM 只标成分股；央行购金类宏观事件常不标 GC=F）→ 用纯代�
 from __future__ import annotations
 
 import re
-from typing import Dict, FrozenSet, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # 第一层：实体 → canonical symbol（事件归一化兜底）
@@ -50,6 +50,68 @@ def normalize_symbol(symbol: str) -> str:
         return s
     digits = m.group(1)
     return f"{digits.zfill(4) if len(digits) < 4 else digits}.HK"
+
+
+# 裸 6 位中国代码补全：用户/LLM 常只说"110011""603083"，而行情层只认 ``FUND:110011`` /
+# ``603083.SS``。规则同 cooldown-demo：先当场外基金查（东方财富），查不到再按 A 股首位
+# 定交易所（沪 6/9/5、深 0/2/3/1；5、1 开头多是场内 ETF/LOF）。000001 这类基金和股票撞号的，想要股票就写 000001.SZ。
+_BARE_CN_CODE_RE = re.compile(r"^\d{6}$")
+_CN_SH_SUFFIX_RE = re.compile(r"^(\d{6})\.SH$")
+_A_SHARE_EXCHANGE = {"6": "SS", "9": "SS", "5": "SS", "0": "SZ", "2": "SZ", "3": "SZ", "1": "SZ"}  # 5=沪市 ETF，1=深市 ETF/LOF
+
+
+def _eastmoney_fund_exists(code: str) -> bool:
+    from openinvest.utils.eastmoney_fund import fetch_fund_profile
+    try:
+        profile = fetch_fund_profile(f"FUND:{code}") or {}
+    except Exception:  # noqa: BLE001 — 查不到就按股票走，不让补全本身报错
+        return False
+    # 不存在的代码东方财富也返回 200，字段全是 "---"（实测 603083）
+    return any(str(v).strip("-— ") for v in profile.values())
+
+
+def cn_code_candidates(symbol: str) -> List[str]:
+    """不联网的候选写法：``110011`` → ``["FUND:110011", "110011.SZ"]``（首位不认识就只给 FUND）；
+    ``600519.SH`` → ``["600519.SS"]``；其余 → ``[normalize_symbol(symbol)]``。"""
+    s = normalize_symbol(symbol)
+    m = _CN_SH_SUFFIX_RE.match(s)
+    if m:
+        return [f"{m.group(1)}.SS"]
+    if not _BARE_CN_CODE_RE.match(s):
+        return [s]
+    exchange = _A_SHARE_EXCHANGE.get(s[0])
+    return [f"FUND:{s}"] + ([f"{s}.{exchange}"] if exchange else [])
+
+
+def resolve_cn_code(symbol: str, *, is_fund: Optional[Callable[[str], bool]] = None) -> str:
+    """把不完整的中国代码补成行情层认的写法；其余同 :func:`normalize_symbol`。
+
+    ``110011`` → ``FUND:110011``（东方财富查得到）/ ``603083`` → ``603083.SS``；
+    ``600519.SH`` → ``600519.SS``；``FUND:``、带后缀、港美股原样（只 strip + upper）。
+    ``is_fund`` 可注入（测试 / 离线）；默认查东方财富，网络失败按股票处理。
+    """
+    s = normalize_symbol(symbol)
+    m = _CN_SH_SUFFIX_RE.match(s)
+    if m:
+        return f"{m.group(1)}.SS"
+    if not _BARE_CN_CODE_RE.match(s):
+        return s
+    if (is_fund or _eastmoney_fund_exists)(s):
+        return f"FUND:{s}"
+    exchange = _A_SHARE_EXCHANGE.get(s[0])
+    return f"{s}.{exchange}" if exchange else s
+
+
+def find_target_asset(assets: Iterable[Dict[str, Any]], symbol: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """在 ``strategy.target_assets`` 里找标的 → ``(target, 实际 symbol)``。先原样精确匹配（已配置的
+    用户行为不变）；找不到再按 :func:`cn_code_candidates` 逐个匹配——用户配的是哪种写法就用哪种
+    （510300 → 配了 510300.SS 就是 510300.SS），不联网。都找不到 → ``(None, 原样)``。"""
+    assets = list(assets or [])
+    for candidate in [symbol, *cn_code_candidates(symbol)]:
+        hit = next((a for a in assets if a.get("symbol") == candidate), None)
+        if hit is not None:
+            return hit, candidate
+    return None, symbol
 
 
 # 同一家公司的跨市场代码：港股上市 ↔ 美股 ADR / OTC。LLM 归一化器常用美股/OTC 代码给

@@ -29,6 +29,7 @@ from openinvest.core.runner.event_brief import resolve_event_brief_multi
 from openinvest.core.runner.loaders import (
     append_event_stance_line, load_prior_insights, load_sentiment_brief, load_valuation_brief,
 )
+from openinvest.services.symbol_map import find_target_asset
 
 # ============================================================================
 # Coordinator 路径 service functions — prepare / save（CLI 与 Web API 共享）
@@ -109,10 +110,7 @@ def prepare_committee_brief(symbol: str) -> Dict[str, Any]:
     from openinvest.utils.gold_price import format_gold_report, get_gold_snapshot
 
     pm = PortfolioManager()
-    target = next(
-        (a for a in pm.strategy.get("target_assets", []) if a["symbol"] == symbol),
-        None,
-    )
+    target, symbol = find_target_asset(pm.strategy.get("target_assets", []), symbol)
     if target is None:
         return {
             "status": "error",
