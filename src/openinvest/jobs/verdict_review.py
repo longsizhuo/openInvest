@@ -811,9 +811,20 @@ def _run_arm_safely() -> None:
 
 
 def qualified_reviews(reviews: List[VerdictReview], use: str = "evaluate") -> List[VerdictReview]:
-    from openinvest.core.evidence_eligibility import Eligibility, digest
-    policy = Eligibility(MemoryStore().data_root)
-    return [r for r in reviews if policy.allows(f"review:{digest(asdict(r))}", asdict(r), use)]
+    from openinvest.core.evidence_eligibility import digest
+    from openinvest.services.source_reporting import GovernanceReads
+
+    if not reviews:
+        return []
+    views = GovernanceReads()
+    policy = views.get(MemoryStore().data_root)
+    result = []
+    for review in reviews:
+        payload = asdict(review)
+        if policy.allows(f"review:{digest(payload)}", payload, use):
+            result.append(review)
+    views.require_current(policy)
+    return result
 
 
 def run(*, include_backtest: bool = False) -> Dict[str, Any]:

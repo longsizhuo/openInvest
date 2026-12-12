@@ -147,3 +147,47 @@ def test_yfinance_news_uses_search_and_keeps_only_related():
     assert [i.title for i in items] == ["hit"]
     assert items[0].src_name == "yfinance:P"
     assert items[0].published_at.startswith("2025-10-09")
+
+
+def test_slow_search_queue_cannot_starve_the_wire_quotes_or_feeds(monkeypatch):
+    from threading import Event
+
+    monkeypatch.delenv("SEARXNG_URL", raising=False)
+    release = Event()
+
+    def slow(**kwargs):
+        release.wait(30)
+        return []
+
+    errors = {}
+    try:
+        with (
+            patch("openinvest.services.news_sources.ddgs_news.fetch_ddgs_news", slow),
+            patch("openinvest.services.news_sources.akshare_news.fetch_cn_wire", return_value=_stub_items("wire", 1)),
+            patch("openinvest.services.news_sources.yfinance_news.fetch_yfinance_news", return_value=_stub_items("yf", 1)),
+            patch("openinvest.services.news_sources.rss_feed.fetch_rss", return_value=_stub_items("rss", 1)),
+        ):
+            items = fetch_all(
+                queries=[f"slow-{i}" for i in range(12)], symbols=["TEST"], cn_wire=True,
+                rss_feeds=[{"name": "fixture", "url": "https://test.invalid/feed"}],
+                timeout_sec=1, source_errors=errors,
+            )
+    finally:
+        release.set()
+    assert {it.src_name for it in items} == {"stub:wire", "stub:yf", "stub:rss"}
+    assert errors == {"ddgs": ["TimeoutError"] * 12, "yfinance": [], "akshare": [], "rss:fixture": []}
+
+
+def test_local_capture_failures_are_not_reported_as_network_timeouts(monkeypatch):
+    import sqlite3
+    import pytest
+
+    monkeypatch.delenv("SEARXNG_URL", raising=False)
+    errors = {}
+    with (
+        patch("openinvest.services.news_sources.ddgs_news.fetch_ddgs_news", return_value=_stub_items("ddgs", 1)),
+        patch("openinvest.services.source_reporting.capture_adapter_items", side_effect=sqlite3.OperationalError("disk full")),
+        pytest.raises(sqlite3.OperationalError, match="disk full"),
+    ):
+        fetch_all(queries=["test"], capture=True, source_errors=errors)
+    assert errors == {"ddgs": []}

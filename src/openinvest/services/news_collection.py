@@ -142,31 +142,60 @@ class RawCollection:
             self.db.execute("INSERT OR REPLACE INTO raw_candidate_heads VALUES(?,?,?)",(key,observation,ident))
             return observation
 
-    def register_input(self,row):
-        from openinvest.services.agent_queue import news_content_hash
-        from openinvest.services.source_reporting import input_contract
-        row={**row,"url":str(row.get("url") or "").strip()}
-        content=news_content_hash(row)
-        contract=input_contract(self.db,row)
-        reserved=urlsplit(row["url"]).scheme.lower()=="openinvest-source"
-        status="pending"
-        if reserved:
-            try:validate_input_snapshot(self.db,row)
-            except ValueError:status="reserved_locator_unverified"
+    def register_input(self, row):
+        return self.register_inputs([row])[0]
+
+    def register_inputs(self, rows):
+        """Write canonical acquisitions in order, including corrections of the same URL."""
+        from openinvest.core.evidence_eligibility import Eligibility, source_artifact_ids
+
+        registered = []
+        lineage = []
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            prior=self.db.execute("SELECT * FROM raw_input_heads WHERE url=?",(row["url"],)).fetchone()
-            if prior and prior["content_hash"]==content:
-                previous=json.loads(self.db.execute("SELECT payload FROM raw_input_snapshots WHERE id=?",(prior["id"],)).fetchone()[0])
-                if input_contract(self.db,previous)==contract:return previous
-            repeated=bool(prior and prior["content_hash"]!=content and self.db.execute("SELECT 1 FROM raw_input_snapshots WHERE url=? AND content_hash=?",(row["url"],content)).fetchone())
-            ident=hashlib.sha256((self.scope+":"+(prior["id"] if prior else "")+":"+content+":"+contract).encode()).hexdigest()
-            value={**row,"source_snapshot_id":ident,"content_sha256":content,"source_regression":repeated,"proof_contract_id":contract}
-            self.db.execute("INSERT INTO raw_input_snapshots(id,url,content_hash,payload,status) VALUES(?,?,?,?,?)",(ident,row["url"],content,json.dumps(value,ensure_ascii=False),status))
-            self.db.execute("INSERT OR REPLACE INTO raw_input_heads VALUES(?,?,?)",(row["url"],ident,content))
-        from openinvest.core.evidence_eligibility import Eligibility,source_artifact_ids
-        Eligibility(self.data_root).record_audit_lineage("source_snapshot:"+ident,value,source_artifact_ids(row.get("raw_meta",{})))
-        return value
+            for row in rows:
+                record, inserted = self._register_input(row)
+                registered.append(record)
+                if inserted:
+                    parents = source_artifact_ids(record.get("raw_meta", {}))
+                    lineage.append(("source_snapshot:" + record["source_snapshot_id"], record, parents))
+            # A failed registry write must not leave a new visible snapshot with
+            # missing ancestry. Audit-only links confer no positive permission.
+            Eligibility(self.data_root).record_audit_lineages(lineage)
+        return registered
+
+    def _register_input(self, row):
+        from openinvest.services.agent_queue import news_content_hash
+        from openinvest.services.source_reporting import input_contract
+
+        row = {**row, "url": str(row.get("url") or "").strip()}
+        content = news_content_hash(row)
+        contract = input_contract(self.db, row)
+        status = "pending"
+        if urlsplit(row["url"]).scheme.lower() == "openinvest-source":
+            try:
+                validate_input_snapshot(self.db, row)
+            except ValueError:
+                status = "reserved_locator_unverified"
+
+        prior = self.db.execute("SELECT * FROM raw_input_heads WHERE url=?", (row["url"],)).fetchone()
+        if prior and prior["content_hash"] == content:
+            previous = json.loads(self.db.execute(
+                "SELECT payload FROM raw_input_snapshots WHERE id=?", (prior["id"],)
+            ).fetchone()[0])
+            if input_contract(self.db, previous) == contract:
+                return previous, False
+        repeated = bool(prior and prior["content_hash"] != content and self.db.execute(
+            "SELECT 1 FROM raw_input_snapshots WHERE url=? AND content_hash=?", (row["url"], content)
+        ).fetchone())
+        parent = prior["id"] if prior else ""
+        ident = hashlib.sha256(f"{self.scope}:{parent}:{content}:{contract}".encode()).hexdigest()
+        value = {**row, "source_snapshot_id": ident, "content_sha256": content,
+                 "source_regression": repeated, "proof_contract_id": contract}
+        self.db.execute("INSERT INTO raw_input_snapshots(id,url,content_hash,payload,status) VALUES(?,?,?,?,?)",
+                        (ident, row["url"], content, json.dumps(value, ensure_ascii=False), status))
+        self.db.execute("INSERT OR REPLACE INTO raw_input_heads VALUES(?,?,?)", (row["url"], ident, content))
+        return value, True
 
     def pending(self):
         cache={};records={}

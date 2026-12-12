@@ -16,6 +16,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import zip_longest
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -91,7 +92,7 @@ def fetch_all(
         cn_wire:          拉中文快讯源（akshare 东财/新浪 7×24）——event_watch 在
                           watched 含 A 股 symbol 时自动开
         max_per_source:   每个源最多返回多少条
-        timeout_sec:      单源超时
+        timeout_sec:      整轮抓取的等待上限，不含本地来源凭据写入
         source_counts:    传入 dict 则填每源抓到的条数（失败/超时记 0），event_watch
                           拿去记单源健康，给 job_watchdog 判断流
     """
@@ -157,40 +158,46 @@ def fetch_all(
     # 新闻哨兵静默死了 21 天（只在日志里每 30 分钟 WARNING 一次，没人看）。
     # 代价：卡死那条线程泄漏（非 daemon，进程退出靠 systemd SIGKILL 收尾）。
     # 上限：真根治要给每个源塞可用的 timeout，akshare 不暴露 → 先按泄漏处理。
+    # Interleave providers so a large search queue cannot occupy every worker
+    # before the first wire, quote or RSS request has even started.
+    by_provider = {}
+    for task in tasks:
+        by_provider.setdefault(task["label"].partition(":")[0], []).append(task)
+    ordered = (task for group in zip_longest(*by_provider.values()) for task in group if task is not None)
     pool = ThreadPoolExecutor(max_workers=min(8, len(tasks)))
-    processed=set()
+    ready = []
     try:
-        futures = {pool.submit(t["fn"], **t["kwargs"]): t for t in tasks}
-        # PR #5 Copilot CR 修复: as_completed(timeout=) 整体 wall-clock 用完后抛
-        # concurrent.futures.TimeoutError，原版没 catch → 一个 slow source 拖
-        # 整个 fetch_all 抛异常丢光其他源 result。改为 try/except + 把没完成的
-        # 那些 future cancel 掉，已收到的 result 保留返回。
+        futures = {pool.submit(task["fn"], **task["kwargs"]): task for task in ordered}
         try:
-            for fut in as_completed(futures, timeout=timeout_sec):
-                processed.add(fut)
-                task=futures[fut];label = task["label"]
-                try:
-                    items = fut.result()
-                    failures[_source_of(label)].extend(str(error) for error in getattr(items,"errors",()))
-                    if capture:
-                        from openinvest.services.source_reporting import capture_adapter_items
-                        items=capture_adapter_items(items,task["fn"],task["kwargs"],data_root=data_root)
-                    counts[_source_of(label)] += len(items)
-                    all_items.extend(items)
-                    log.info(f"[news_sources] {label} → {len(items)} items")
-                except Exception as e:
-                    failures[_source_of(label)].append(type(e).__name__)
-                    log.warning(f"[news_sources] {label} 失败: {type(e).__name__}: {e}")
+            ready.extend(as_completed(futures, timeout=timeout_sec))
         except FuturesTimeoutError:
-            unfinished = [futures[f]["label"] for f in futures if f not in processed]
-            for label in unfinished:failures[_source_of(label)].append("TimeoutError")
-            log.warning(
-                f"[news_sources] fetch_all 超时 ({timeout_sec}s)，"
-                f"未完成 sources={unfinished}；保留已收到 {len(all_items)} 条继续",
-            )
+            completed = set(ready)
+            unfinished = [task["label"] for future, task in futures.items() if future not in completed]
+            for label in unfinished:
+                failures[_source_of(label)].append("TimeoutError")
+            log.warning("[news_sources] fetch deadline %ss, unfinished=%s", timeout_sec, unfinished)
     finally:
-        # wait=False：不等卡死的 worker；cancel_futures=True：还没起跑的直接取消
         pool.shutdown(wait=False, cancel_futures=True)
+
+    # Persistence is local work. A slow disk must never turn completed network
+    # requests into timeouts, or be misreported as a provider outage.
+    for future in ready:
+        task = futures[future]
+        label = task["label"]
+        source = _source_of(label)
+        error = future.exception()
+        if isinstance(error, Exception):
+            failures[source].append(type(error).__name__)
+            log.warning("[news_sources] %s failed (%s)", source, type(error).__name__)
+            continue
+        items = future.result()
+        failures[source].extend(str(code) for code in getattr(items, "errors", ()))
+        if capture and items:
+            from openinvest.services.source_reporting import capture_adapter_items
+            items = capture_adapter_items(items, task["fn"], task["kwargs"], data_root=data_root)
+        counts[source] += len(items)
+        all_items.extend(items)
+        log.info("[news_sources] %s → %s items", label, len(items))
 
     # A URL can carry a correction or a different retained excerpt. Keep those
     # inputs, and keep independent acquisition parents for permission checks.

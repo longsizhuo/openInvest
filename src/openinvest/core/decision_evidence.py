@@ -607,9 +607,18 @@ def _referenced_audit_records(owner: Path, payload: dict) -> dict:
     }
 
 
-def _check_referenced_audits(owner: Path, expected: dict) -> None:
-    path = owner / "integrity/eligibility.json"
-    state = json.loads(path.read_text()).get("artifacts", {}) if path.exists() else {}
+def _check_referenced_audits(owner: Path, expected: dict, *, policy=None) -> None:
+    if not isinstance(expected, dict):
+        raise EvidenceUnavailable("invalid_referenced_audits")
+    if not expected:
+        return
+    if policy is None:
+        path = owner / "integrity/eligibility.json"
+        state = json.loads(path.read_text()).get("artifacts", {}) if path.exists() else {}
+    else:
+        if policy.root != owner.resolve():
+            raise ValueError("audit policy belongs to a different ledger")
+        state = policy.snapshot[0] if policy.snapshot is not None else {}
     for ident, before in expected.items():
         now = state.get(ident)
         if not isinstance(now, dict) or not set(before.get("parents", [])) <= set(now.get("parents", [])):

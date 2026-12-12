@@ -519,3 +519,48 @@ def test_shipped_ymls_flag_exactly_the_jobs_that_should_alert_on_failure():
     flagged = {n for n, c in cfgs.items() if c.get("alert_on_failure", False) is True}
     assert flagged == {"fund_confirm", "backup", "verdict_review", "price_sentinel", "learning_review", "notification_delivery"}
     assert all(isinstance(c.get("alert_on_failure", False), bool) for c in cfgs.values())
+
+
+def test_summary_does_not_cap_timeouts_or_confuse_them_with_decisions(db):
+    now = _t("2026-12-12T14:07:00")
+    jobs = [EW_JOB, ("notification_delivery", "* * * * *", "Asia/Shanghai")]
+    # Exactly on the *previous* boundary, outside this window.
+    _add(db, "event_watch", now - timedelta(days=1, seconds=5), secs=5, status="timeout")
+    for i in reversed(range(33)):
+        start = now - timedelta(minutes=30 * i + 1)
+        _add_err(db, "event_watch", start.astimezone(ZoneInfo("UTC")), "timeout", "PRIVATE_CONFIG")
+    for i in range(386):
+        _add(db, "notification_delivery", now - timedelta(minutes=386 - i),
+             status="timeout" if i < 129 else "success")
+    _add(db, "disabled", now - timedelta(minutes=1), status="timeout")
+    _add(db, "notification_delivery", now, status="timeout")  # completed after the cutoff
+    found = find_problems(db, jobs, now)
+    assert len(found) == 162
+    assert len({f["key"] for f in found}) == 162
+    stats = job_watchdog._summary_text(found + [
+        {"key": "news_source_error:PRIVATE_CONFIG:time"},
+        {"key": "agent_news_unfinished:time", "active_news": 9, "expired_news": 31},
+        {"key": "quality:reasoning_review:symbol:PRIVATE_CONFIG"},
+        {"key": "quality:ledger_sources:PRIVATE_CONFIG"},
+        *[{"key": f"quality:plan_parent:{i}"} for i in range(3)],
+    ])
+    assert "2 类任务共超时 162 次" in stats
+    assert "新闻监控 33/33，最近一次超时" in stats
+    assert "通知投递 129/386，最近一次成功" in stats
+    assert "新闻来源异常 1 项" in stats
+    assert "新闻待处理 9 条，另有 31 条已过期未处理" in stats
+    assert "未通过核验的分析 1 项" in stats and "历史计划异常记录 3 项" in stats
+    assert "账本来源或数量待核实 1 项" in stats
+    assert "PRIVATE_CONFIG" not in stats and "disabled" not in stats
+
+
+def test_timeout_summary_respects_completion_order_and_does_not_leak_job_names(db):
+    now = _t("2026-12-12T14:07:00")
+    _add(db, "PRIVATE_CUSTOM_JOB", now - timedelta(minutes=10), secs=600, status="timeout")
+    _add(db, "PRIVATE_CUSTOM_JOB", now - timedelta(minutes=5), status="success")
+    _add(db, "PRIVATE_CUSTOM_JOB", now, status="running")
+    summary = job_watchdog._summary_text(find_problems(
+        db, [("PRIVATE_CUSTOM_JOB", "* * * * *", "Asia/Shanghai")], now,
+    ))
+    assert "其他后台任务 1/2，最近一次超时" in summary
+    assert "PRIVATE_CUSTOM_JOB" not in summary

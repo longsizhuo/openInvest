@@ -1,7 +1,9 @@
 """Acquisition evidence permits a source report, never truth or learning by itself."""
 from __future__ import annotations
 
-from datetime import datetime,timedelta,timezone
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib
 import json
@@ -79,6 +81,38 @@ class GovernanceReads:
             raise GovernanceViewChanged('DATA_UNTRUSTED: governance changed before source use')
 
 
+_READ_BATCH = ContextVar("openinvest_reporting_reads", default=None)
+
+
+@contextmanager
+def reporting_batch():
+    """Share parsed files only within one job. Recheck both file identities on every lookup."""
+    if _READ_BATCH.get() is not None:
+        yield
+        return
+    token = _READ_BATCH.set(GovernanceReads())
+    try:
+        yield
+    finally:
+        _READ_BATCH.reset(token)
+
+
+def reporting_views():
+    """Reuse the enclosing job's version checks, or start a standalone check."""
+    return _READ_BATCH.get() or GovernanceReads()
+
+
+def reporting_exclusions(root):
+    views = _READ_BATCH.get()
+    policy = views.get(root) if views is not None else Eligibility(root)
+    return policy.excluded_ids()
+
+
+def reporting_policy(root):
+    views = _READ_BATCH.get()
+    return views.get(root) if views is not None else ReportingPolicy(root)
+
+
 def source_payload(source):
     return {key:(source.get(key) if key=="published_at" else source.get(key) or "") for key in FIELDS}
 
@@ -126,16 +160,25 @@ def capture_adapter_items(items,collector,request,*,data_root=None):
     code_sha=hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
     contract={"module":module_name,"function":function,"code_sha256":code_sha,"upstream_request":request,
               "evidence_kind":"controlled_adapter_received_report_not_verified_publisher_article"}
-    raw=RawCollection(owner)
+    raw = RawCollection(owner)
+    captured = []
     try:
-        for item in items:
-            payload=source_payload(from_item(item));acquired=datetime.now(timezone.utc).isoformat()
-            if _moment(payload["fetched_at"])>_moment(acquired):raise ValueError("future adapter acquisition")
-            packet={"source":payload,"collector":contract,"acquired_at":acquired}
-            sha=digest(packet);ident=digest({"scope":raw.scope,"sha256":sha})
-            with raw.db:raw.db.execute("INSERT OR IGNORE INTO adapter_captures VALUES(?,?,?)",(ident,sha,json.dumps(packet,ensure_ascii=False)))
-            item.raw_meta={**item.raw_meta,"collector_capture_id":ident,"collector_code_sha256":code_sha}
-    finally:raw.db.close()
+        with raw.db:
+            for item in items:
+                payload = source_payload(from_item(item))
+                acquired = datetime.now(timezone.utc).isoformat()
+                if _moment(payload["fetched_at"]) > _moment(acquired):
+                    raise ValueError("future adapter acquisition")
+                packet = {"source": payload, "collector": contract, "acquired_at": acquired}
+                sha = digest(packet)
+                ident = digest({"scope": raw.scope, "sha256": sha})
+                raw.db.execute("INSERT OR IGNORE INTO adapter_captures VALUES(?,?,?)",
+                               (ident, sha, json.dumps(packet, ensure_ascii=False)))
+                captured.append((item, ident))
+    finally:
+        raw.db.close()
+    for item, ident in captured:
+        item.raw_meta = {**item.raw_meta, "collector_capture_id": ident, "collector_code_sha256": code_sha}
     return items
 
 
@@ -205,7 +248,7 @@ def reporting_use(data_root,source,*,as_of=None,policy=None):
     root=Path(data_root);payload=source_payload(source);ident=source_fingerprint(source)
     result={"allowed":False,"source_id":ident,"kind":"acquisition_unverified","reason":"source_acquisition_evidence_missing",
             "claims_verified":False,"learning_granted":False}
-    meta=metadata(source);gate=policy or ReportingPolicy(root);excluded=gate.excluded_ids()
+    meta=metadata(source);gate=policy or reporting_policy(root);excluded=gate.excluded_ids()
     ids=source_artifact_ids(meta)|{"source_report:"+ident}
     if meta.get("upstream_publication") and meta.get("upstream_instance"):
         ids.add("replica_publication:"+meta["upstream_instance"]+":"+meta["upstream_publication"])
@@ -304,7 +347,7 @@ def record_backend_observation(data_root,event,*,producer,inputs):
 def backend_observation_use(data_root,event,ident,*,as_of=None,policy=None,expected_market_witness=None):
     path=Path(data_root)/"db/source_snapshots.sqlite"
     if not path.exists():return False
-    gate=policy or ReportingPolicy(data_root)
+    gate=policy or reporting_policy(data_root)
     if "backend_observation:"+str(ident) in gate.excluded_ids():return False
     with sqlite_reader(path) as connection:
         if connection is None or not connection.execute(
@@ -377,7 +420,7 @@ def backend_observation_use(data_root,event,ident,*,as_of=None,policy=None,expec
 
 
 def event_reporting_use(data_root,event,sources,support,*,as_of=None,policy=None):
-    gate=policy or ReportingPolicy(data_root)
+    gate=policy or reporting_policy(data_root)
     if "event:"+event["event_id"] in gate.excluded_ids():return False
     if gate.allows(event_review_id(event,sources),event_review_payload(event,sources),"advice"):
         if sources and not any(reporting_use(data_root,source,as_of=as_of,policy=gate)["allowed"] for source in sources):return False
@@ -391,7 +434,7 @@ def event_reporting_use(data_root,event,sources,support,*,as_of=None,policy=None
         reporting_use(data_root,source,as_of=as_of,policy=gate)["allowed"] for source in sources)
 
 
-def event_version_binding(index, event_id, version):
+def event_version_binding(index, event_id, version, *, views=None):
     """Validate the original quoted version and its still-qualified current view.
 
     Acquisition metadata may advance, but a changed normalized fact, retained
@@ -402,24 +445,27 @@ def event_version_binding(index, event_id, version):
         return {'allowed': False, 'reason': 'invalid_event_version'}
     row = index.conn.execute('SELECT payload_json FROM event_versions WHERE event_id=? AND id=?',
                              (event_id, version)).fetchone()
-    current = index.get_event(event_id)
+    views = views or reporting_views()
+    policy = views.get(index.data_root)
+    current = index.get_event_with_sources(event_id, policy=policy)
     if row is None or current is None:
         return {'allowed': False, 'reason': 'source_missing_or_unqualified'}
     original = json.loads(row[0]); original['_version_id'] = version
     sources = original.get('sources', [])
     if (original.get('event_id') != event_id
-            or index._source_excluded(event_id, Eligibility(index.data_root).excluded_ids(), sources=sources)
-            or not index._reporting_allowed(original, sources=sources, support=original.get('reporting_support'))):
+            or index._source_excluded(event_id, policy.excluded_ids(), sources=sources)
+            or not event_reporting_use(index.data_root, original, sources, original.get('reporting_support'), policy=policy)):
         return {'allowed': False, 'reason': 'original_source_unqualified'}
     if event_payload(original) != event_payload(current):
         return {'allowed': False, 'reason': 'referenced_event_fact_changed'}
     if sources:
-        qualified = [s for s in sources if reporting_use(index.data_root, s, policy=index._policy())['allowed']]
+        qualified = [s for s in sources if reporting_use(index.data_root, s, policy=policy)['allowed']]
         identity = analysis_identity(original, qualified)
         if identity != (current.get('_analysis_cause_id'), current.get('_analysis_version_id')):
             return {'allowed': False, 'reason': 'referenced_source_content_changed'}
     elif current.get('_version_id') != version:
         return {'allowed': False, 'reason': 'backend_observation_version_changed'}
+    views.require_current(policy)
     return {'allowed': True, 'reason': 'original_and_current_input_qualified', 'original': original}
 
 

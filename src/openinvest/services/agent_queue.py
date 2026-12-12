@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -69,30 +70,41 @@ def last_drained() -> Optional[datetime]:
 def enqueue_news(items: Iterable[Any], *, memory_root=None) -> int:
     """event_watch 用：RawNewsItem 列表入队。已在队里（含已 dismiss）的 url 跳过——没入库的 url
     每轮都会被 event_watch 当成 unseen 再交一遍，不跳过的话队列文件每 30 分钟整批重复增长。"""
-    _compact_news(memory_root=memory_root)
-    known = {news_snapshot_id(r) for r in _read("news.jsonl",memory_root)}
-    now = _now().isoformat(timespec="microseconds")
     from openinvest.services.news_collection import RawCollection
-    owner=MemoryStore(Path(memory_root)) if memory_root is not None else MemoryStore()
-    database=RawCollection(owner.data_root)
-    n = 0
+
+    items = list(items)
+    if not items:
+        return 0
+    _compact_news(memory_root=memory_root)
+    now = _now().isoformat(timespec="microseconds")
+    owner = MemoryStore(Path(memory_root)) if memory_root is not None else MemoryStore()
+    database = RawCollection(owner.data_root)
     try:
-        for it in items:
-            row={"url":it.url,"title":it.title,"snippet":it.snippet,"text":getattr(it,"text",""),
-                 "source":it.src_name,"published_at":it.published_at,"fetched_at":it.fetched_at,
-                 "raw_meta":getattr(it,"raw_meta",{}),"queued_at":now}
-            row=database.register_input(row)
-            snapshot=row["source_snapshot_id"]
-            # Normalization receives exactly this canonical acquisition, even
-            # when a repeated article reuses its original acquisition witness.
-            it.raw_meta={**row.get("raw_meta",{}),"source_snapshot_id":snapshot}
-            it.fetched_at=row["fetched_at"];it.url=row["url"]
-            if snapshot in known:continue
-            known.add(snapshot)
-            append_jsonl(_dir(memory_root) / "news.jsonl",row)
-            n+=1
-    finally:database.db.close()
-    return n
+        records = database.register_inputs(
+            {"url": item.url, "title": item.title, "snippet": item.snippet, "text": getattr(item, "text", ""),
+             "source": item.src_name, "published_at": item.published_at, "fetched_at": item.fetched_at,
+             "raw_meta": getattr(item, "raw_meta", {}), "queued_at": now}
+            for item in items
+        )
+    finally:
+        database.db.close()
+
+    path = _dir(memory_root) / "news.jsonl"
+    with _file_lock(path):
+        known = {news_snapshot_id(r) for r in _read("news.jsonl", memory_root)}
+        additions = []
+        for item, row in zip(items, records, strict=True):
+            snapshot = row["source_snapshot_id"]
+            item.raw_meta = {**row.get("raw_meta", {}), "source_snapshot_id": snapshot}
+            item.fetched_at = row["fetched_at"]
+            item.url = row["url"]
+            if snapshot not in known:
+                known.add(snapshot)
+                additions.append(json.dumps(row, ensure_ascii=False) + "\n")
+        if additions:
+            with path.open("a", encoding="utf-8", newline="\n") as stream:
+                stream.writelines(additions)
+    return len(additions)
 
 
 def news_content_hash(record):
@@ -104,18 +116,26 @@ def news_snapshot_id(record):
     return record.get("source_snapshot_id") or news_content_hash(record)
 
 
-def canonical_news_inputs(*,url=None,snapshot_id=None,processing_status=None,include_excluded=False,memory_root=None):
+def canonical_news_inputs(*, url=None, snapshot_id=None, processing_status=None, include_excluded=False, memory_root=None):
+    return list(_iter_news_inputs(
+        url=url, snapshot_id=snapshot_id, processing_status=processing_status,
+        include_excluded=include_excluded, memory_root=memory_root,
+    ))
+
+
+def _iter_news_inputs(*, url=None, snapshot_id=None, processing_status=None, include_excluded=False, memory_root=None):
     owner=MemoryStore(Path(memory_root)) if memory_root is not None else MemoryStore()
     path=owner.data_root/"db/source_snapshots.sqlite"
-    if not path.exists():return []
-    from openinvest.core.evidence_eligibility import Eligibility,EvidenceIntegrityError,source_artifact_ids
-    denied=Eligibility(owner.data_root).excluded_ids()
+    if not path.exists():return
+    from openinvest.core.evidence_eligibility import EvidenceIntegrityError, source_artifact_ids
+    from openinvest.services.source_reporting import reporting_exclusions
+    denied = reporting_exclusions(owner.data_root)
     with sqlite_reader(path) as connection:
         if connection is None or not connection.execute(
             "SELECT 1 FROM sqlite_master WHERE name='raw_input_snapshots'"
         ).fetchone():
-            return []
-        records=[];clauses=[];values=[]
+            return
+        clauses, values = [], []
         for column,value in (("url",url),("id",snapshot_id),("status",processing_status)):
             if value is not None:clauses.append(column+"=?");values.append(value)
         sql="SELECT payload,status FROM raw_input_snapshots"+(" WHERE "+" AND ".join(clauses) if clauses else "")+" ORDER BY rowid"
@@ -135,8 +155,7 @@ def canonical_news_inputs(*,url=None,snapshot_id=None,processing_status=None,inc
             if snapshot_id is not None or url is not None:
                 from openinvest.services.news_collection import validate_input_snapshot
                 validate_input_snapshot(connection,record)
-            records.append({**record,"processing_status":status,"source_excluded":excluded})
-        return records
+            yield {**record, "processing_status": status, "source_excluded": excluded}
 
 
 def completed_news_statuses(snapshot_ids, *, memory_root):
@@ -152,12 +171,21 @@ def completed_news_statuses(snapshot_ids, *, memory_root):
         return dict(connection.execute(sql, tuple(snapshot_ids)))
 
 
-def set_news_status(snapshot_id,status):
+def _set_news_statuses(statuses):
     import sqlite3
-    path=MemoryStore().data_root/"db/source_snapshots.sqlite"
-    if not path.exists():return
-    with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE raw_input_snapshots SET status=? WHERE id=? AND status='pending'",(status,snapshot_id))
+    from contextlib import closing
+
+    path = MemoryStore().data_root / "db/source_snapshots.sqlite"
+    if not path.exists():
+        return
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.executemany(
+            "UPDATE raw_input_snapshots SET status=? WHERE id=? AND status='pending'", statuses,
+        )
+
+
+def set_news_status(snapshot_id, status):
+    _set_news_statuses([(status, snapshot_id)])
 
 
 def bind_news_source(item,*,memory_root=None):
@@ -195,34 +223,37 @@ def _compact_news(*,memory_root=None) -> None:
                 else:removed.append(line)
             except (ValueError, KeyError):
                 removed.append(line)
-        if removed:
-            from openinvest.core.evidence_eligibility import digest
-            archive=path.parent/"news_archive.jsonl"
-            with _file_lock(archive),archive.open("a",encoding="utf-8",newline="\n") as output:
-                for line in removed:output.write(json.dumps({"raw_line":line,"sha256":digest(line),"use":"audit_only"},ensure_ascii=False)+"\n")
-                output.flush();os.fsync(output.fileno())
+        if not removed:
+            return
+        from openinvest.core.evidence_eligibility import digest
+        archive = path.parent / "news_archive.jsonl"
+        with _file_lock(archive), archive.open("a", encoding="utf-8", newline="\n") as output:
+            for line in removed:
+                row = {"raw_line": line, "sha256": digest(line), "use": "audit_only"}
+                output.write(json.dumps(row, ensure_ascii=False) + "\n")
+            output.flush()
+            os.fsync(output.fileno())
         from openinvest.core.memory_store import _atomic_write_text
         _atomic_write_text(path,"".join(f"{line}\n" for line in keep))
 
 
-def pending_news_items(now: Optional[datetime] = None, *, include_expired=False,memory_root=None) -> List[Dict[str, Any]]:
-    """未入库、未 dismiss、未过期的新闻（按 url 去重，先进先出）。纯读，不记 last_drain。"""
-    rows=canonical_news_inputs(processing_status="pending",memory_root=memory_root)
-    if not rows:  # 空队列不碰 EventStore：它会顺手建 db/events.db，调度器写锁时还要等 5s（brief 每个会话都调）
-        return []
+def iter_pending_news(now=None, *, include_expired=False, memory_root=None):
+    """Read verified versions in queue order without retaining every article body."""
     now = now or _now()
-    seen, out = set(), []
-    for rec in rows:
-        url = rec.get("url")
-        snapshot=news_snapshot_id(rec)
-        if not url or snapshot in seen:
+    seen = set()
+    for rec in _iter_news_inputs(processing_status="pending", memory_root=memory_root):
+        snapshot = news_snapshot_id(rec)
+        if not rec.get("url") or snapshot in seen:
             continue
         seen.add(snapshot)
-        expired=_age(rec,now)>NEWS_TTL
+        expired = _age(rec, now) > NEWS_TTL
         if expired and not include_expired:
             continue
-        out.append({**rec,"source_snapshot_id":snapshot,"status":"expired_unprocessed" if expired else "pending"})
-    return out
+        yield {**rec, "source_snapshot_id": snapshot, "status": "expired_unprocessed" if expired else "pending"}
+
+
+def pending_news_items(now: Optional[datetime] = None, *, include_expired=False, memory_root=None) -> List[Dict[str, Any]]:
+    return list(iter_pending_news(now, include_expired=include_expired, memory_root=memory_root))
 
 
 def legacy_news_items():
@@ -255,17 +286,68 @@ def pending_news(limit: int = 30, dismiss_urls: Iterable[str] = (),dismiss_sourc
     return result
 
 
-def acknowledge_news_source(snapshot_id,event_id,status):
-    if not snapshot_id:return
-    path=_dir()/"news_completions.jsonl"
+@contextmanager
+def news_receipts():
+    """Flush completed observations even if a later item in the batch fails."""
+    completions = []
+
+    def record(item, observation):
+        snapshot = (getattr(item, "raw_meta", None) or {}).get("source_snapshot_id")
+        event_id = (observation.get("event") or {}).get("event_id") or observation.get("blocked_event_id")
+        status = "audit_only" if observation.get("audit_only") else "stored_or_duplicate"
+        completions.append((snapshot, event_id, status))
+
+    try:
+        yield record
+    finally:
+        acknowledge_news_sources(completions)
+
+
+def acknowledge_news_sources(completions):
+    """Append durable receipts once per batch, then advance only pending snapshots."""
+    statuses = {}
+    for snapshot_id, event_id, status in completions:
+        if snapshot_id:
+            if status not in ("audit_only", "stored_or_duplicate"):
+                raise ValueError("invalid_news_completion_status")
+            if snapshot_id not in statuses or status == "audit_only":
+                statuses[snapshot_id] = (event_id, status)
+    if not statuses:
+        return
+    path = _dir() / "news_completions.jsonl"
     with _file_lock(path):
-        if snapshot_id in {r.get("source_snapshot_id") for r in _read("news_completions.jsonl")}:
-            set_news_status(snapshot_id,status)
-            return
-        with path.open("a",encoding="utf-8",newline="\n") as file:
-            file.write(json.dumps({"source_snapshot_id":snapshot_id,"event_id":event_id,"status":status,
-                                   "recorded_at":_now().isoformat(),"qualification_granted":False})+"\n")
-    set_news_status(snapshot_id,status)
+        recorded = {}
+        if path.exists():
+            with path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    record = json.loads(line)
+                    snapshot = record["source_snapshot_id"]
+                    if snapshot in statuses:
+                        # A replay may further restrict, but never promote, a past audit receipt.
+                        status = record["status"]
+                        if status not in ("audit_only", "stored_or_duplicate"):
+                            raise ValueError("invalid_news_completion_status")
+                        if statuses[snapshot][1] == "audit_only":
+                            status = "audit_only"
+                        recorded.setdefault(snapshot, status)
+        additions = []
+        for snapshot, (event_id, status) in statuses.items():
+            if snapshot not in recorded:
+                additions.append(json.dumps({
+                    "source_snapshot_id": snapshot, "event_id": event_id, "status": status,
+                    "recorded_at": _now().isoformat(), "qualification_granted": False,
+                }) + "\n")
+                recorded[snapshot] = status
+        if additions:
+            with path.open("a", encoding="utf-8", newline="\n") as stream:
+                stream.writelines(additions)
+                stream.flush()
+                os.fsync(stream.fileno())
+        _set_news_statuses([(status, snapshot) for snapshot, status in recorded.items()])
+
+
+def acknowledge_news_source(snapshot_id, event_id, status):
+    acknowledge_news_sources([(snapshot_id, event_id, status)])
 
 
 # ---------- committees ----------

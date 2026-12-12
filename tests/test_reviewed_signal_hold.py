@@ -204,6 +204,35 @@ def test_unknown_http_receipt_requires_an_exact_durable_request_and_real_complet
     assert not verified_signal_hold(b.store, b.did, b.symbol, now=b.now)
 
 
+@pytest.mark.parametrize("status, extra, health, reason", [
+    ("REVIEW_REQUIRED", {"scenario_validation": {"errors": [
+        {"code": "unrecognized_cio_json_fields"}, {"code": "scenario_unit_mismatch"},
+    ]}}, {}, "情景报价与持仓的计价单位或币种不一致"),
+    ("DATA_UNTRUSTED", {}, {"input_errors": ["macro_input_unavailable"]}, "缺少有效的宏观行情数据"),
+    ("REVIEW_REQUIRED", {"reasoning_review": {
+        "status": "failed", "checks": {"time_and_units": "failed"},
+        "issues": [{"code": "arithmetic_or_unit_error"}],
+    }}, {}, "时间或计量单位错误"),
+    ("REVIEW_REQUIRED", {"reasoning_review": {
+        "status": "invalid_response", "error": "review_note_scope",
+    }}, {}, "附注未通过格式或原文核验"),
+])
+def test_quality_alert_explains_the_failed_gate_without_repeating_a_hold(bound, status, extra, health, reason):
+    from openinvest.services.notification_outbox import decision_quality_payload
+
+    b = bound
+    b.decision.update(input_health=health, validated_proposal={
+        "verdict": "HOLD", "hold_reason": "wait_for_edge", "decision_status": status, **extra,
+    })
+    b.seal("decisions", b.did, b.decision)
+    notice = decision_quality_payload({"decision_id": b.did, "context_id": b.cid}, store=b.store)
+    assert notice["plain"].startswith(b.symbol + " ")
+    assert reason in notice["plain"] and "当前没有可执行建议" in notice["discord"]
+    assert "HOLD" not in str(notice) and "wait_for_edge" not in str(notice)
+    wrong = decision_quality_payload({"decision_id": b.did, "context_id": "c"*32}, store=b.store)
+    assert reason not in str(wrong)
+
+
 def test_quality_notice_rebuilds_a_specific_reason_from_the_decision_seal(bound):
     from openinvest.services.notification_outbox import validated_delivery_payload
 

@@ -24,6 +24,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from openinvest.services.source_reporting import reporting_batch
 from openinvest.services.analysis_targets import qualified_holdings as _qualified_holdings
 from openinvest.jobs.sentinel_market_data import fetch_frames as _fetch_frames
 from openinvest.utils.market_observation import DEFAULT_QUOTE_MAX_AGE, native_bank_posting_deadline
@@ -945,6 +946,7 @@ def _observe_bank_symbol(store, symbol, *, policy, owned, eligible, dry_run):
         return coverage, detected, queued + market_notices, accepted, lines
 
 
+@reporting_batch()
 def run(dry_run: Optional[bool] = None) -> Dict[str, Any]:
     from openinvest.core.config import load_config
     from openinvest.core.memory_store import MemoryStore

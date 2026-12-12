@@ -28,6 +28,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from openinvest.services.source_reporting import reporting_batch
 from openinvest.core.memory_store import MemoryStore
 from openinvest.db.event_store import EventStore
 from openinvest.services.embeddings import DEFAULT_DIM
@@ -151,6 +152,7 @@ def _record_source_health(counts: Dict[str, int], now: Optional[datetime] = None
         log.warning(f"[event_watch] 源健康记录失败: {type(e).__name__}: {e}")
 
 
+@reporting_batch()
 def run(
     *,
     dry_run: bool = False,
@@ -187,7 +189,7 @@ def run(
     )
     log.info(f"[event_watch] fetched {len(raw_items)} raw items")
     _record_source_health(counts,errors=errors)
-    from openinvest.services.agent_queue import enqueue_news,acknowledge_news_source
+    from openinvest.services.agent_queue import enqueue_news, news_receipts
     all_queued=0 if dry_run else enqueue_news(raw_items)
     if cfg.event.rss_prefilter_enabled:
         before = len(raw_items)
@@ -214,10 +216,10 @@ def run(
         elif available:
             unseen_items.append(available[0][0])
     log.info(f"[event_watch] unseen={len(unseen_items)} / total={len(raw_items)}")
-    for item,event in reused:
-        observation=store.write_news_observation(event,item,reuse_extraction=True)
-        acknowledge_news_source((item.raw_meta or {}).get('source_snapshot_id'),
-            (observation.get('event') or {}).get('event_id'), 'stored_or_duplicate')
+    with news_receipts() as record:
+        for item, event in reused:
+            observation = store.write_news_observation(event, item, reuse_extraction=True)
+            record(item, observation)
     if not unseen_items:
         return {"status": "ok", "fetched": len(raw_items), "new_events": 0, "triggered": 0,
                 'normalization_reused':len(reused),'source_verification_pending':verification_pending}
@@ -238,21 +240,19 @@ def run(
 
     # 入库 + 收集新事件
     new_events: List[Dict[str, Any]] = []
-    for ne in normalized:
-        observation=store.write_news_observation(ne.event,ne.raw_item,embedding=ne.embedding)
-        snapshot=(getattr(ne.raw_item,"raw_meta",{}) or {}).get("source_snapshot_id")
-        acknowledge_news_source(snapshot,(observation.get("event") or {}).get("event_id") or observation.get("blocked_event_id"),
-            "audit_only" if observation.get("audit_only") else "stored_or_duplicate")
-        if observation["changed"]:
-            new_events.append({**observation["event"],"revision_previous":observation["previous"] if not observation["inserted"] else None})
-        if ne.raw_item is not None:
-            for duplicate in groups.get(content_id(item_text(ne.raw_item)),[]):
-                if duplicate is ne.raw_item:continue
-                planned=store.normalization_input(duplicate)
-                if planned['status']=='reuse':
-                    duplicate_result=store.write_news_observation(planned['event'],duplicate,reuse_extraction=True)
-                    acknowledge_news_source((duplicate.raw_meta or {}).get('source_snapshot_id'),
-                        (duplicate_result.get('event') or {}).get('event_id'),'stored_or_duplicate')
+    with news_receipts() as record:
+        for ne in normalized:
+            observation=store.write_news_observation(ne.event,ne.raw_item,embedding=ne.embedding)
+            record(ne.raw_item, observation)
+            if observation["changed"]:
+                new_events.append({**observation["event"],"revision_previous":observation["previous"] if not observation["inserted"] else None})
+            if ne.raw_item is not None:
+                for duplicate in groups.get(content_id(item_text(ne.raw_item)),[]):
+                    if duplicate is ne.raw_item:continue
+                    planned=store.normalization_input(duplicate)
+                    if planned['status']=='reuse':
+                        duplicate_result=store.write_news_observation(planned['event'],duplicate,reuse_extraction=True)
+                        record(duplicate, duplicate_result)
 
     # 闸 + 冷却/日上限 + 触发 + 报警：与 agent 投喂门共用（services/event_trigger）。
     # 事件已入库，触发环节出错只记日志，不能让 job 失败把入库成果一起算成失败

@@ -668,6 +668,14 @@ def _sealed_quality_message(store, payload):
         payload.get("context_id") and payload["context_id"] != decision.get("context_id")
     ):
         return None
+    reason = _quality_reason(decision)
+    symbol = decision.get("symbol")
+    if reason and isinstance(symbol, str) and re.fullmatch(r"[A-Z0-9^][A-Z0-9.=:^-]{0,23}", symbol):
+        return f"{symbol} {reason}"
+    return reason
+
+
+def _quality_reason(decision):
     verdict = decision["validated_proposal"]
     if verdict.get("decision_status") == "DATA_UNTRUSTED":
         if (
@@ -677,12 +685,19 @@ def _sealed_quality_message(store, payload):
             == "bound bank review window ended; prepare again with current evidence"
         ):
             return "本次台银自动复核超过原请求的有效窗口。"
+        if "macro_input_unavailable" in ((decision.get("input_health") or {}).get("input_errors") or []):
+            return "本轮缺少有效的宏观行情数据。"
         return "行情、账户或来源证据未通过核验。"
     if verdict.get("decision_status") != "REVIEW_REQUIRED":
         return None
     review = verdict.get("reasoning_review") or {}
-    citations = (verdict.get("scenario_validation") or {}).get("market_citation_validation") or {}
-    if citations.get("errors"):
+    validation = verdict.get("scenario_validation") or {}
+    errors = {item.get("code") for item in validation.get("errors") or [] if isinstance(item, dict)
+              and isinstance(item.get("code"), str)}
+    if "scenario_unit_mismatch" in errors or "scenario_currency_mismatch" in errors:
+        return "情景报价与持仓的计价单位或币种不一致。"
+    citations = validation.get("market_citation_validation") or {}
+    if citations.get("errors") or "market_citation_quote_not_in_source" in errors:
         return "行情引文与证据的绑定未通过核验。"
     if (
         review.get("contract_error")
@@ -692,12 +707,16 @@ def _sealed_quality_message(store, payload):
     status = review.get("status")
     issues = review.get("issues") or []
     if status in ("failed", "needs_review") and issues:
+        if (review.get("checks") or {}).get("time_and_units") == "failed":
+            return "独立复核发现时间或计量单位错误。"
         if any(issue.get("code") == "arithmetic_or_unit_error" for issue in issues):
             return "独立复核发现计算或计量单位问题。"
         return "独立复核发现论证问题。"
     if status == "unavailable":
         return "独立复核尚无有效回执。"
     if status == "invalid_response":
+        if review.get("error") in ("review_note_scope", "review_note_basis"):
+            return "独立复核的附注未通过格式或原文核验。"
         return "独立复核回执未通过格式或来源绑定核验。"
     if verdict.get("qualification_reason") == "account_execution_only":
         return "执行所需的账户资料尚未核实。"
@@ -789,11 +808,11 @@ def validated_delivery_payload(store, payload, *, now=None):
                 "decision_quality": True,
             }
     if payload.get("events"):
-        from openinvest.core.evidence_eligibility import Eligibility
         from openinvest.db.event_store import EventStore
+        from openinvest.services.source_reporting import reporting_exclusions
 
         events = payload["events"]
-        excluded = Eligibility(store.data_root).excluded_ids()
+        excluded = reporting_exclusions(store.data_root)
         invalid = any("event:" + str(event.get("event_id")) in excluded for event in events)
         opportunity = bool(payload.get("opportunity_review"))
         requires_version = any(event.get("_version_id") for event in events)
