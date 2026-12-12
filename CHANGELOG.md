@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.74.1](https://github.com/longsizhuo/openInvest/compare/v0.74.0...v0.74.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **monitoring:** batch evidence checks and report timeouts by job ([82bacc0](https://github.com/longsizhuo/openInvest/commit/82bacc0268b2c825e15db67047f010269df26039))
+* **monitoring:** batch evidence checks and report timeouts by job ([432a17c](https://github.com/longsizhuo/openInvest/commit/432a17cb0188c1a39b7c4620f75b1abc2fab7f3b))
+
 ## [0.74.0](https://github.com/longsizhuo/openInvest/compare/v0.73.1...v0.74.0) (2026-12-12)
 
 
