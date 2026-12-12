@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.74.0](https://github.com/longsizhuo/openInvest/compare/v0.73.1...v0.74.0) (2026-12-12)
+
+
+### Features
+
+* **colab:** add Google Colab and Drive quant workbench notebook ([94fde3a](https://github.com/longsizhuo/openInvest/commit/94fde3a0850b19e088bb3a81e943775ba748cf1f))
+
 ## [0.73.1](https://github.com/longsizhuo/openInvest/compare/v0.73.0...v0.73.1) (2026-12-10)
 
 
