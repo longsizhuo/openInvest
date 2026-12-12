@@ -95,6 +95,15 @@ def test_patch_released_after_context(seeded_tmp_store):
     assert df.index.max() > _cut_ts, "patch 退出后仍在截断（污染全局）"
 
 
+def test_macro_snapshot_as_of_is_decision_date_not_wall_clock(seeded_tmp_store):
+    """宏观快照的时间应随测试行情截断。"""
+    import json
+    from openinvest.capabilities.tools import execute_tool_call
+    with _patch_tools_to_date(CUT):
+        snap = json.loads(execute_tool_call("get_macro_snapshot", {}))
+    assert snap.get("as_of") == CUT, f"as_of 没跟决议日走: {snap}"
+
+
 # 选 2020-02-14：GC=F 当时 ~$1600，"2020"这个年份串不会撞上任何价位（彼时金价远未到
 # $2020）→ 断言"prompt 不含 2020"才是干净的"无字面日期"检查，不会被价位误伤。
 _LEAK_DATE = "2020-02-14"

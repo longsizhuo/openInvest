@@ -299,7 +299,7 @@ def _patch_tools_to_date(decision_date: str):
 
     # === 2. analyze_multi_timeframe 内部用 get_history_data，已自动截断 ===
 
-    # === 3. get_macro_snapshot 内部用 get_history_data，已自动截断 ===
+    # === 3. get_macro_snapshot 内部用 get_history_data，已自动截断（as_of 取数据末日，跟着截断）===
 
     # === 4. query_dreaming_insights：filter insight 写入时间 ===
     import openinvest.capabilities.tools as tools

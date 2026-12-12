@@ -39,6 +39,19 @@ def test_model_era_of(health, date, want):
     assert rc.model_era_of(health, date) == want
 
 
+def test_model_era_boundaries_with_synthetic_history(monkeypatch):
+    monkeypatch.setattr(rc, "PRE_HEALTH_ERAS", (
+        ("2020-01-31", "direct:example-a"),
+        ("2020-02-29", "direct:example-b"),
+        (rc.MODEL_ERA_CUTOFF, PRE),
+    ))
+    assert rc.model_era_of({}, "2020-01-31") == "direct:example-a"
+    assert rc.model_era_of({}, "2020-02-01") == "direct:example-b"
+    assert rc.model_era_of({}, "2020-02-29") == "direct:example-b"
+    assert rc.model_era_of({}, "2020-03-01") == PRE
+    assert rc.model_era_of({}, "") == "unknown"
+
+
 def test_review_derives_model_era_and_keeps_explicit_one():
     r = rc.VerdictReview(date="2026-10-20", asset="X", verdict="HOLD", confidence=0.6,
                          expected_direction="flat", macro_at_decision={}, input_health=dict(SONNET_H))

@@ -56,11 +56,12 @@ VERDICT_BUCKETS = ["BUY", "ACCUMULATE", "HOLD", "TRIM", "SELL", "UNCLEAR"]
 #   Direct 路径 → "direct:<模型>"（Input Health 的 model，落盘时刻的全局 LLM 配置）
 #   Coordinator → "<provider>:<模型>"（Input Health 的 provider + host 传给 save_committee 的 model，
 #                 没传就是 "<provider>:unknown"，如 "hermes:claude-haiku-5-5" / "claude:unknown"）
-#   老存档没有 Input Health 块 → 只能按日期归：决议日 ≤ MODEL_ERA_CUTOFF = 换模型前唯一的 DeepSeek，
-#                 否则 "unknown"（不猜）
+#   历史记录按决议日匹配有序区间，缺失日期或没有匹配项时返回 unknown。
 # 单一可信源在这里：verdict_review（写 jsonl）与 scripts/export_accuracy（读 jsonl，老行没有 model_era 字段时重算）共用。
 MODEL_ERA_CUTOFF = "2026-10-18"
 PRE_HEALTH_ERA = "direct:deepseek-v4-flash(pre-health)"
+# Keep the legacy default here. Tests supply a synthetic multi-era table.
+PRE_HEALTH_ERAS = ((MODEL_ERA_CUTOFF, PRE_HEALTH_ERA),)
 UNKNOWN_ERA = "unknown"
 MODEL_ERA_MIN_N = 30      # 红线 #2 同阈值：子桶 30d 已成熟可评分 < 30 只给 n
 DEFAULT_LOOKUP_MODEL = "deepseek-v4-flash"   # 包内默认查表只含舰队样本，舰队钉 DeepSeek（docs/wiki/12 8.4）
@@ -75,7 +76,8 @@ def model_era_of(input_health: Optional[Dict[str, Any]], date: str, provider: Op
     if not h:
         if provider:
             return f"{str(provider).strip().lower()}:unknown"
-        return PRE_HEALTH_ERA if str(date or "") <= MODEL_ERA_CUTOFF else UNKNOWN_ERA
+        d = str(date or "")
+        return next((era for end, era in PRE_HEALTH_ERAS if d and d <= end), UNKNOWN_ERA)
     who = (str(h.get("provider") or "").strip().lower() or "coordinator") \
         if h.get("entry") == "coordinator" else "direct"
     return f"{who}:{str(h.get('model') or '').strip() or 'unknown'}"
@@ -511,8 +513,8 @@ def _model_lines(by_model: Dict[str, Any]) -> List[str]:
     lines = ["\n## 按模型（holdout 内按 model_era 分桶；换模型后新旧账分开算，不混）\n",
              "> model_era = 谁跑的:模型名。direct = Direct 路径（模型 = 落盘时刻的全局 LLM 配置）；"
              "hermes / claude 等 = Coordinator 的 host（模型名由 host 传给 save_committee，没传 = unknown）；"
-             "`(pre-health)` = 老存档没有 Input Health 块，按决议日 ≤ "
-             f"{MODEL_ERA_CUTOFF} 归 DeepSeek（有 `Provider: X (skill mode)` 行的是 Coordinator，归 X:unknown）。30d 已成熟可评分 < {MODEL_ERA_MIN_N} 的子桶只给 n（红线 #2）。\n",
+             "`(pre-health)` = 老存档没有 Input Health 块，按决议日估算模型（≤ "
+             f"{MODEL_ERA_CUTOFF}；有 `Provider: X (skill mode)` 行的是 Coordinator，归 X:unknown）。30d 已成熟可评分 < {MODEL_ERA_MIN_N} 的子桶只给 n（红线 #2）。\n",
              "| model_era | N | 30d 已成熟 | 30d 命中率 | 95% CI |", "|---|---|---|---|---|"]
     for era, b in by_model.items():
         if b.get("rates_suppressed_sub30"):
@@ -1457,7 +1459,7 @@ __all__ = [
     "VerdictReview", "K_FLAT", "FLAT_CEILING_PCT",
     "_flat_band", "_is_hit", "_summarize_bucket",
     "summarize_verdict_reviews", "summarize_by_model", "_bucket_lines", "_model_lines",
-    "MODEL_ERA_CUTOFF", "PRE_HEALTH_ERA", "UNKNOWN_ERA", "MODEL_ERA_MIN_N", "DEFAULT_LOOKUP_MODEL",
+    "MODEL_ERA_CUTOFF", "PRE_HEALTH_ERA", "PRE_HEALTH_ERAS", "UNKNOWN_ERA", "MODEL_ERA_MIN_N", "DEFAULT_LOOKUP_MODEL",
     "model_era_of", "era_model", "model_key",
     "CALIBRATION_BINS", "CALIBRATION_MIN_N", "calibration_from_pairs", "calibration_summary",
     "neutrality_summary", "_calibration_lines", "_neutrality_lines",

@@ -18,7 +18,6 @@ Hybrid 设计：调用方仍然在 user prompt 里塞 baseline brief（保 backu
 from __future__ import annotations
 
 import json
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from openinvest.utils.symbols import safe_symbol
@@ -163,7 +162,8 @@ def _impl_analyze_multi_timeframe(symbol: str, label: Optional[str] = None) -> s
 
 def _impl_get_macro_snapshot() -> Dict[str, Any]:
     from openinvest.utils.exchange_fee import get_history_data
-    out: Dict[str, Any] = {"as_of": datetime.now().isoformat(timespec="seconds")}
+    # as_of = 快照里最新一根 K 线的日期，不用墙钟：回测把行情截到决议日，as_of 就跟着是决议日。
+    out: Dict[str, Any] = {"as_of": None}
     # DX-Y.NYB = ICE 美元指数（DX=F 已被 Yahoo 下架）
     for sym, label in [("^VIX", "vix"), ("^TNX", "tnx"),
                        ("USDCNY=X", "usdcny"), ("AUDCNY=X", "audcny"),
@@ -171,6 +171,7 @@ def _impl_get_macro_snapshot() -> Dict[str, Any]:
         df = get_history_data(sym, "5d")
         if df is not None and not df.empty:
             out[label] = round(float(df["Close"].iloc[-1]), 4)
+            out["as_of"] = max(out["as_of"] or "", str(df.index[-1].date()))
         else:
             out[label] = None
     # 实际利率方向代理：TIP（TIPS ETF）近 1 月涨跌。TIP 涨=实际利率降=利好黄金。
