@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
 from email.parser import BytesParser
 from email.policy import default as email_policy
-from hashlib import blake2s
+from hashlib import blake2s, sha256
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -25,10 +25,12 @@ from scripts.colab.bootstrap import (
     DEFAULT_CUDA_INDEX_URL,
     DEFAULT_REPO_URL,
     REMOTE_DATASET,
+    REMOTE_DRIVE_FETCH,
     REMOTE_OUTPUTS,
     build_install_commands,
     plan_dependency_install,
     render_remote_bootstrap,
+    write_deterministic_tar,
     write_tar,
 )
 from scripts.colab.registry import list_jobs, resolve_job
@@ -400,13 +402,56 @@ def test_dry_run_is_offline(tmp_path, monkeypatch, capsys, repo_url):
     assert not ledger.exists() and not results.exists()
 
 
+@pytest.mark.parametrize(("ref", "folder", "file_id"), [
+    ("id:dataset-id", None, "dataset-id"),
+    ("dataset-id", None, None),
+    ("batch.jsonl", "staged/datasets", None),
+])
+def test_drive_dataset_dry_run_is_offline(tmp_path, monkeypatch, capsys, ref, folder, file_id):
+    """Report the dataset reference without reading credentials or calling Google."""
+    def unexpected(*args, **kwargs):
+        pytest.fail("A dry run tried to access Google or read credentials.")
+
+    monkeypatch.setattr(dispatch, "_drive_client", unexpected)
+    monkeypatch.setattr(dispatch.subprocess, "run", unexpected)
+    args = ["--drive-dataset-folder", folder] if folder else []
+    assert dispatch.main([
+        "run", "regret-scoring", "--sha", "main", "--dry-run", "--ledger-path", str(tmp_path / "ledger.json"),
+        "--drive-dataset", ref, "--token-file", str(tmp_path / "missing.json"), *args,
+    ]) == 0
+    captured = capsys.readouterr()
+    plan = json.loads(captured.out)
+    assert plan["dataset"] is None
+    assert plan["drive_dataset"] == ref
+    assert plan["drive_dataset_folder"] == (folder or "openinvest-colab/datasets")
+    assert plan["drive_dataset_file_id"] == file_id
+    assert "missing.json" not in captured.out and captured.err == ""
+
+
+def test_drive_dataset_and_local_dataset_are_mutually_exclusive(capsys):
+    """Reject conflicting data sources during argument parsing."""
+    with pytest.raises(SystemExit) as error:
+        dispatch.main(["run", "regret-scoring", "--dataset", "batch.jsonl", "--drive-dataset", "id:dataset-id"])
+    assert error.value.code == 2
+    assert "--drive-dataset: not allowed with argument --dataset" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(("repo_url", "dry_run", "message"), [
     ("https://fixture-repo-token@github.com/example/repo.git", True, "Repository URL must not contain embedded credentials."),
     ("https://runner:fixture-repo-token@github.com/example/repo.git", False, "Repository URL must not contain embedded credentials."),
     ("https://fixture-repo-token@github.com\uff1a443/example/repo.git", True, "Invalid repository URL."),
     ("https://example.com/repo.git?token=secret", True, "Repository URL must not contain a query or fragment."),
     ("https://example.com/repo.git#fixture-secret", False, "Repository URL must not contain a query or fragment."),
-], ids=["dry-run-token", "live-password", "invalid-url", "dry-run-query", "live-fragment"])
+    ("git@github.com:example/repo.git?fixture-secret", True, "Repository URL must not contain a query or fragment."),
+    ("git@github.com:example/repo.git#fixture-secret", False, "Repository URL must not contain a query or fragment."),
+    ("git@github.com:example/repo.git?", False, "Repository URL must not contain a query or fragment."),
+    ("git@github.com:example/repo.git#", True, "Repository URL must not contain a query or fragment."),
+    ("https://example.com/repo.git?", True, "Repository URL must not contain a query or fragment."),
+    ("https://example.com/repo.git#", False, "Repository URL must not contain a query or fragment."),
+], ids=[
+    "dry-run-token", "live-password", "invalid-url", "dry-run-query", "live-fragment",
+    "scp-query", "scp-fragment", "scp-empty-query", "scp-empty-fragment", "https-empty-query", "https-empty-fragment",
+])
 def test_run_rejects_repo_url_credentials_without_printing_them(tmp_path, monkeypatch, capsys, repo_url, dry_run, message):
     """Reject unsafe repository URLs before invoking Git or Colab or printing a plan."""
     def unexpected_command(*args, **kwargs):
@@ -635,6 +680,36 @@ def test_dispatch_downloads_outputs_and_reports_cleanup(tmp_path, monkeypatch, c
         assert not (outputs / "drive_backup.json").exists()
 
 
+@pytest.mark.parametrize(("exec_code", "status"), [(11, 11), (-9, 137)])
+def test_dispatch_preserves_exec_failure_with_success_manifest(tmp_path, monkeypatch, capsys, exec_code, status):
+    """Keep the Colab failure code while retrieving and preserving the artifacts."""
+    returned = tmp_path / "remote-outputs"
+    returned.mkdir()
+    manifest = {"sha": "resolved-commit", "exit_code": 0}
+    (returned / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    commands = []
+
+    def fake_run(argv, **kwargs):
+        action = argv[1]
+        commands.append(action)
+        if action == "exec":
+            return subprocess.CompletedProcess(argv, exec_code)
+        if action == "download":
+            write_tar(returned, Path(argv[-1]))
+        raw = _EMPTY_SESSIONS if action == "sessions" else _USAGE_OUTPUT
+        return subprocess.CompletedProcess(argv, 0, stdout=raw)
+
+    monkeypatch.setattr(dispatch.subprocess, "run", fake_run)
+    ledger, outputs = tmp_path / "ledger.json", tmp_path / "outputs"
+    assert dispatch.main([
+        "run", "regret-scoring", "--sha", "main", "--ledger-path", str(ledger), "--output-dir", str(outputs),
+    ]) == status
+    assert commands == ["usage", "sessions", "new", "exec", "download", "stop"]
+    assert json.loads((outputs / "run_manifest.json").read_bytes()) == manifest
+    assert budget.load_ledger(ledger)["runs"][0]["exit_code"] == status
+    assert f"Colab exec exited with status {status}" in capsys.readouterr().err
+
+
 def test_dispatch_budget_blocks_allocation(tmp_path, monkeypatch, capsys):
     """Check live balance before sending any VM creation command."""
     def fake_run(argv, **kwargs):
@@ -697,6 +772,64 @@ def test_safe_extract_rejects_existing_symlink(tmp_path):
     assert not (tmp_path / "file").exists()
 
 
+@pytest.mark.parametrize("directory", [True, False])
+def test_deterministic_tar_ignores_mtime_and_output_filename(tmp_path, directory):
+    """Produce identical archives with sorted paths, fixed metadata, and empty directories."""
+    source = tmp_path / "dataset"
+    if directory:
+        (source / "nested").mkdir(parents=True)
+        (source / "nested" / "empty").mkdir()
+        files = [source / "z.txt", source / "nested" / "batch.jsonl", source / "nested.txt"]
+    else:
+        files = [source]
+    for path in files:
+        path.write_text(path.name, encoding="utf-8")
+    first, second = tmp_path / "first.tar.gz", tmp_path / "second.tar.gz"
+    write_deterministic_tar(source, first)
+    for path in (source, *source.rglob("*")):
+        os.utime(path, (1_000_000, 1_000_000))
+    write_deterministic_tar(source, second)
+    assert sha256(first.read_bytes()).digest() == sha256(second.read_bytes()).digest()
+    with tarfile.open(first) as archive:
+        names = archive.getnames()
+        assert names == ([".", "nested", "nested.txt", "nested/batch.jsonl", "nested/empty", "z.txt"] if directory else ["dataset"])
+        for member in archive.getmembers():
+            assert (member.mtime, member.uid, member.gid, member.uname, member.gname) == (0, 0, 0, "", "")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="The fixture uses POSIX links and FIFOs.")
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo"])
+def test_deterministic_tar_rejects_links_and_special_files(tmp_path, kind):
+    """Reject unsupported member types, including a hard link to a file outside the source."""
+    source = tmp_path / "dataset"
+    source.mkdir()
+    other = tmp_path / "external.txt"
+    other.write_text("outside the dataset", encoding="utf-8")
+    member = source / "unsupported"
+    if kind == "symlink":
+        member.symlink_to(other)
+    elif kind == "hardlink":
+        os.link(other, member)
+    else:
+        os.mkfifo(member)
+    archive = tmp_path / "dataset.tar.gz"
+    with pytest.raises(ValueError, match="regular files and directories"):
+        write_deterministic_tar(source, archive)
+    assert not archive.exists()
+    assert set(tmp_path.iterdir()) == {source, other}
+
+
+def test_deterministic_tar_cannot_truncate_a_hardlinked_input(tmp_path):
+    """Reject an archive destination that aliases the input without changing its contents."""
+    source, archive = tmp_path / "batch.jsonl", tmp_path / "batch.tar.gz"
+    source.write_bytes(b"dataset contents")
+    os.link(source, archive)
+    with pytest.raises(ValueError, match="regular files and directories"):
+        write_deterministic_tar(source, archive)
+    assert source.samefile(archive) and source.read_bytes() == b"dataset contents"
+    assert set(tmp_path.iterdir()) == {source, archive}
+
+
 _ACCESS = "fixture-access-token"
 _REFRESH = "fixture-refresh-token"
 _SECRET = "fixture-client-secret"
@@ -712,17 +845,17 @@ def _multipart_parts(request):
     return json.loads(parts[0].get_payload(decode=True)), parts[1].get_payload(decode=True)
 
 
-def _drive_cli_fixture(tmp_path, monkeypatch, handler):
+def _drive_cli_fixture(tmp_path, monkeypatch, handler, credentials=None):
     """Inject a Drive transport and provide a synthetic credential file."""
     for variable in ("OPENINVEST_COLAB_TOKEN_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "OPENINVEST_COLAB_QUOTA_PROJECT"):
         monkeypatch.delenv(variable, raising=False)
     path = tmp_path / "drive-credentials.json"
-    path.write_text(json.dumps({"access_token": _ACCESS}), encoding="utf-8")
-    client = httpx.Client(transport=httpx.MockTransport(handler))
+    path.write_text(json.dumps(credentials or {"access_token": _ACCESS}), encoding="utf-8")
+    client_class = httpx.Client
 
     def make_client():
         """Provide the mock Google HTTP connection to the dispatcher."""
-        return client
+        return client_class(transport=httpx.MockTransport(handler))
 
     monkeypatch.setattr(dispatch.httpx, "Client", make_client)
     return path
@@ -747,6 +880,20 @@ def test_shared_auth_finds_adc_and_reads_token_file(tmp_path, monkeypatch):
     with pytest.raises(auth.AuthError, match="Invalid JSON") as failure:
         auth.read_credentials(path)
     assert _REFRESH not in str(failure.value)
+
+
+@pytest.mark.parametrize("expiry", [{}, {"expires_in": 10800}])
+def test_short_lived_token_requires_bounded_oauth_expiry(expiry):
+    """Reject an OAuth token without a declared short lifetime for handoff."""
+    def handler(request):
+        assert str(request.url) == auth.DEFAULT_TOKEN_URI
+        return httpx.Response(200, json={"access_token": _REFRESHED, **expiry})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        tokens = auth.AccessTokenProvider(http, _OAUTH)
+        assert tokens.get_token() == _REFRESHED
+        with pytest.raises(auth.AuthError, match="Remote handoff requires a short-lived access token with bounded expiry"):
+            tokens.get_short_lived_token()
 
 
 def test_drive_ensure_folder_is_idempotent_and_quotes_query():
@@ -774,6 +921,70 @@ def test_drive_ensure_folder_is_idempotent_and_quotes_query():
         client = drive.DriveClient(http, auth.AccessTokenProvider(http, {"access_token": _ACCESS}))
         assert client.ensure_folder(name, parent) == client.ensure_folder(name, parent) == "folder-fixture"
     assert calls == ["GET", "POST", "GET"]
+
+
+@pytest.mark.parametrize("lookup", ["find_folder_path", "ensure_folder_path"])
+def test_drive_rejects_ambiguous_folder_path(lookup):
+    """Refuse two folder IDs sharing a name under the same parent."""
+    def handler(request):
+        assert request.method == "GET" and request.url.path == "/drive/v3/files"
+        assert request.url.params["pageSize"] == "2"
+        query = request.url.params["q"]
+        assert "mimeType = 'application/vnd.google-apps.folder'" in query
+        if "name = 'staged' and 'root' in parents" in query:
+            return httpx.Response(200, json={"files": [{"id": "staged-id"}]})
+        assert "name = 'datasets' and 'staged-id' in parents" in query
+        return httpx.Response(200, json={"files": [{"id": "folder-1"}, {"id": "folder-2"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = drive.DriveClient(http, auth.AccessTokenProvider(http, {"access_token": _ACCESS}))
+        with pytest.raises(drive.DriveError, match="Ambiguous Google Drive match"):
+            getattr(client, lookup)("staged/datasets")
+
+
+def test_drive_folder_paths_are_resolved_one_level_at_a_time():
+    """Create missing parents in order and resolve existing paths with read-only lookups."""
+    folders = {}
+    calls = []
+
+    def handler(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            metadata = json.loads(request.content)
+            name, parent = metadata["name"], metadata.get("parents", ["root"])[0]
+            assert (name, parent) in [("staged", "root"), ("datasets", "staged-id")]
+            folders[name] = f"{name}-id"
+            return httpx.Response(201, json={"id": folders[name]})
+        query = request.url.params["q"]
+        for name, parent in [("staged", "root"), ("datasets", "staged-id"), ("missing", "staged-id")]:
+            if f"name = '{name}' and '{parent}' in parents" in query:
+                return httpx.Response(200, json={"files": [{"id": folders[name]}] if name in folders else []})
+        pytest.fail(f"Unexpected folder query: {query}")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = drive.DriveClient(http, auth.AccessTokenProvider(http, {"access_token": _ACCESS}))
+        assert client.find_folder_path("staged/datasets") is None
+        assert calls == ["GET"]
+        assert client.ensure_folder_path("staged/datasets") == "datasets-id"
+        assert calls == ["GET", "GET", "POST", "GET", "POST"]
+        calls.clear()
+        assert client.find_folder_path("staged/datasets") == "datasets-id"
+        assert client.ensure_folder_path("staged/datasets") == "datasets-id"
+        assert client.find_folder_path("staged/missing/never-queried") is None
+        assert calls == ["GET"] * 6
+
+
+@pytest.mark.parametrize("path", ["", ".", "..", "/root", "root/", "root//leaf", "root/./leaf", "root/../leaf"])
+def test_drive_rejects_invalid_folder_paths_before_requests(path):
+    """Validate all path components before a lookup or a partial tree creation."""
+    def handler(request):
+        pytest.fail("Invalid folder path caused a Drive request.")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = drive.DriveClient(http, auth.AccessTokenProvider(http, {"access_token": _ACCESS}))
+        for operation in (client.ensure_folder_path, client.find_folder_path):
+            with pytest.raises(drive.DriveError, match="folder paths"):
+                operation(path)
 
 
 @pytest.mark.parametrize(("explicit", "configured", "expected"), [
@@ -844,6 +1055,129 @@ def test_drive_multipart_at_size_limit(tmp_path):
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
         client = drive.DriveClient(http, auth.AccessTokenProvider(http, {"access_token": _ACCESS}))
         assert client.upload_file(local, "renamed.bin", "folder-fixture")["id"] == "uploaded"
+
+
+@pytest.mark.parametrize("paginated", [False, True])
+def test_drive_rejects_ambiguous_file(tmp_path, paginated):
+    """Reject duplicate file matches on one page or across Drive pages before syncing."""
+    local = tmp_path / "batch.jsonl"
+    local.write_bytes(b"new contents")
+    files = [{"id": "batch-1", "name": local.name}, {"id": "batch-2", "name": local.name}]
+
+    def handler(request):
+        assert request.method == "GET" and request.url.path == "/drive/v3/files"
+        params = request.url.params
+        assert params["pageSize"] == "2"
+        if "name = 'staged' and 'root' in parents" in params["q"]:
+            return httpx.Response(200, json={"files": [{"id": "staged-id"}]})
+        assert "name = 'batch.jsonl' and 'staged-id' in parents" in params["q"]
+        if paginated and "pageToken" not in params:
+            return httpx.Response(200, json={"files": files[:1], "nextPageToken": "next"})
+        if paginated:
+            assert params["pageToken"] == "next"
+        return httpx.Response(200, json={"files": files[1:] if paginated else files})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = drive.DriveClient(http, auth.AccessTokenProvider(http, {"access_token": _ACCESS}))
+        with pytest.raises(drive.DriveError, match="Ambiguous Google Drive match"):
+            client.find_file(local.name, "staged-id")
+        with pytest.raises(drive.DriveError, match="Ambiguous Google Drive match"):
+            client.sync_file(local, folder_path="staged")
+
+
+def test_drive_sync_creates_skips_and_updates_the_same_file(tmp_path):
+    """Use the escaped file query and PATCH the existing ID when the bytes change."""
+    local = tmp_path / "batch.jsonl"
+    name = "batch\\fixture's.jsonl"
+    parent = "staged's\\id"
+    stored = {}
+    uploads = []
+
+    def handler(request):
+        if request.method == "GET":
+            query = request.url.params["q"]
+            if "mimeType = " in query:
+                return httpx.Response(200, json={"files": [{"id": parent}]})
+            assert "files(id,name,size,sha256Checksum,modifiedTime,mimeType,parents)" in request.url.params["fields"]
+            assert "trashed = false" in query
+            assert r"name = 'batch\\fixture\'s.jsonl' and 'staged\'s\\id' in parents" in query
+            return httpx.Response(200, json={"files": [stored] if stored else []})
+        uploads.append((request.method, request.url.path))
+        assert request.url.params["uploadType"] == "multipart"
+        assert request.url.params["fields"] == "id,name,size,sha256Checksum,mimeType,parents"
+        metadata, payload = _multipart_parts(request)
+        assert metadata == ({"name": name, "parents": [parent]} if request.method == "POST" else {"name": name})
+        stored.update(id="dataset-id", name=name, size=str(len(payload)), sha256Checksum=sha256(payload).hexdigest())
+        return httpx.Response(200, json=stored)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = drive.DriveClient(http, auth.AccessTokenProvider(http, {"access_token": _ACCESS}))
+        for action, data in [("uploaded", b"first"), ("skipped", b"first"), ("updated", b"second")]:
+            local.write_bytes(data)
+            result = client.sync_file(local, folder_path="staged", remote_name=name)
+            assert result == {
+                "action": action, "file_id": "dataset-id", "name": name, "sha256": sha256(data).hexdigest(), "size": len(data),
+            }
+    assert uploads == [("POST", "/upload/drive/v3/files"), ("PATCH", "/upload/drive/v3/files/dataset-id")]
+
+
+@pytest.mark.parametrize("verify", [True, False])
+@pytest.mark.parametrize("returned_checksum", [None, "0" * 64])
+def test_drive_sync_checks_upload_checksum_when_requested(tmp_path, verify, returned_checksum):
+    """Treat a wrong or absent response checksum as a verification failure."""
+    local = tmp_path / "batch.jsonl"
+    local.write_bytes(b"data")
+
+    def handler(request):
+        if request.method == "GET":
+            folders = [{"id": "folder-id"}] if "mimeType = " in request.url.params["q"] else []
+            return httpx.Response(200, json={"files": folders})
+        metadata = {"id": "dataset-id"}
+        if returned_checksum is not None:
+            metadata["sha256Checksum"] = returned_checksum
+        return httpx.Response(201, json=metadata)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = drive.DriveClient(http, auth.AccessTokenProvider(http, {"access_token": _ACCESS}))
+        if verify:
+            with pytest.raises(drive.DriveError, match="SHA-256 checksum is missing or mismatched"):
+                client.sync_file(local, folder_path="staged")
+        else:
+            assert client.sync_file(local, folder_path="staged", verify=False)["sha256"] == sha256(b"data").hexdigest()
+
+
+def test_drive_sync_updates_large_file_via_resumable_patch(tmp_path):
+    """Start a resumable update with PATCH and complete it in PUT chunks."""
+    size = 5 * 1024**2 + 1
+    local = tmp_path / "large.bin"
+    data = b"A" * size
+    local.write_bytes(data)
+    session = f"{drive._UPLOAD_FILES}/dataset-id?uploadType=resumable&upload_id=fixture-id"
+    transfers = []
+
+    def handler(request):
+        if request.method == "GET":
+            id_ = "folder-id" if "mimeType = " in request.url.params["q"] else "dataset-id"
+            return httpx.Response(200, json={"files": [{"id": id_}]})
+        transfers.append(request.method)
+        if request.method == "PATCH":
+            assert request.url.path == "/upload/drive/v3/files/dataset-id"
+            assert request.url.params["uploadType"] == "resumable"
+            assert request.url.params["fields"] == "id,name,size,sha256Checksum,mimeType,parents"
+            assert request.headers["X-Upload-Content-Length"] == str(size)
+            assert json.loads(request.content) == {"name": local.name}
+            return httpx.Response(200, headers={"Location": session})
+        assert request.method == "PUT" and str(request.url) == session
+        if len(transfers) == 2:
+            assert request.content == data[:4 * 1024**2]
+            return httpx.Response(308, headers={"Range": f"bytes=0-{4 * 1024**2 - 1}"})
+        assert request.content == data[4 * 1024**2:]
+        return httpx.Response(200, json={"id": "dataset-id", "sha256Checksum": sha256(data).hexdigest()})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = drive.DriveClient(http, auth.AccessTokenProvider(http, {"access_token": _ACCESS}))
+        assert client.sync_file(local, folder_path="staged")["action"] == "updated"
+    assert transfers == ["PATCH", "PUT", "PUT"]
 
 
 def test_drive_resumable_uses_acknowledged_offsets(tmp_path):
@@ -960,9 +1294,28 @@ def test_drive_download_is_streamed_and_atomic(tmp_path, interrupt):
                 client.download_file("file-fixture", dest)
             assert _ACCESS not in str(failure.value)
         else:
-            assert client.download_file("file-fixture", dest) == dest
+            assert client.download_file("file-fixture", dest, expected_sha256=sha256(data + b"b").hexdigest()) == dest
     assert dest.read_bytes() == (b"old" if interrupt else data + b"b")
     assert list(tmp_path.iterdir()) == [dest]
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_drive_download_mismatched_hash_cleans_up_without_replacement(tmp_path, existing):
+    """Discard a failed download and preserve any previous destination."""
+    dest = tmp_path / "artifact.bin"
+    if existing:
+        dest.write_bytes(b"old contents")
+
+    def handler(request):
+        return httpx.Response(200, content=b"corrupted contents")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = drive.DriveClient(http, auth.AccessTokenProvider(http, {"access_token": _ACCESS}))
+        with pytest.raises(drive.DriveError, match="SHA-256 checksum mismatch"):
+            client.download_file("file-fixture", dest, expected_sha256=sha256(b"expected contents").hexdigest())
+    assert list(tmp_path.iterdir()) == ([dest] if existing else [])
+    if existing:
+        assert dest.read_bytes() == b"old contents"
 
 
 @pytest.mark.parametrize("by_name", [True, False])
@@ -977,7 +1330,10 @@ def test_dispatch_drive_ls_from_environment(tmp_path, monkeypatch, capsys, by_na
         query = request.url.params["q"]
         calls.append(query)
         if "mimeType = " in query:
-            assert "name = 'exports'" in query
+            if "name = 'staged'" in query:
+                assert "'root' in parents" in query
+                return httpx.Response(200, json={"files": [{"id": "staged-id"}]})
+            assert "name = 'exports'" in query and "'staged-id' in parents" in query
             return httpx.Response(200, json={"files": [{"id": "folder-id"}]})
         assert "'folder-id' in parents" in query and request.url.params["pageSize"] == "3"
         return httpx.Response(200, json={"files": [{"id": "file-id", "name": _ACCESS}]})
@@ -988,10 +1344,10 @@ def test_dispatch_drive_ls_from_environment(tmp_path, monkeypatch, capsys, by_na
         monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "unused.json"))
     else:
         monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(credential))
-    args = ["--folder", "exports"] if by_name else ["--folder-id", "folder-id"]
+    args = ["--folder", "staged/exports"] if by_name else ["--folder-id", "folder-id"]
     assert dispatch.main(["drive-ls", *args, "--page-size", "3"]) == 0
     assert json.loads(capsys.readouterr().out) == [{"id": "file-id", "name": "[redacted]"}]
-    assert len(calls) == (2 if by_name else 1)
+    assert len(calls) == (3 if by_name else 1)
 
 
 @pytest.mark.parametrize("operation", ["drive-upload", "drive-download"])
@@ -1009,13 +1365,19 @@ def test_dispatch_drive_transfer_commands(tmp_path, monkeypatch, capsys, operati
             assert request.url.path == "/drive/v3/files/file-id"
             return httpx.Response(200, content=b"contents")
         if request.method == "GET":
-            assert "name = 'exports'" in request.url.params["q"]
+            query = request.url.params["q"]
+            if "name = 'staged'" in query:
+                return httpx.Response(200, json={"files": []})
+            assert "name = 'exports'" in query and "'staged-id' in parents" in query
             return httpx.Response(200, json={"files": [{"id": "folder-id"}]})
+        if request.url.path == "/drive/v3/files":
+            assert json.loads(request.content)["name"] == "staged"
+            return httpx.Response(201, json={"id": "staged-id"})
         assert _multipart_parts(request) == ({"name": "renamed.txt", "parents": ["folder-id"]}, b"contents")
         return httpx.Response(201, json={"id": "file-id"})
 
     credential = _drive_cli_fixture(tmp_path, monkeypatch, handler)
-    args = [str(local), "--name", "renamed.txt", "--folder", "exports"] if operation == "drive-upload" else ["file-id", str(local)]
+    args = [str(local), "--name", "renamed.txt", "--folder", "staged/exports"] if operation == "drive-upload" else ["file-id", str(local)]
     monkeypatch.setenv("OPENINVEST_COLAB_TOKEN_FILE", str(tmp_path / "unused.json"))
     assert dispatch.main([operation, *args, "--token-file", str(credential), "--quota-project", "explicit-project"]) == 0
     assert local.read_bytes() == b"contents"
@@ -1026,8 +1388,62 @@ def test_dispatch_drive_transfer_commands(tmp_path, monkeypatch, capsys, operati
         assert out.strip() == str(local)
 
 
-def test_dispatch_drive_backup_requires_credentials(tmp_path, monkeypatch, capsys):
-    """Fail a Drive backup with missing configuration before invoking Git or Colab."""
+@pytest.mark.parametrize(("directory", "rename", "expected"), [
+    (False, None, "batch.jsonl"), (False, "renamed.jsonl", "renamed.jsonl"),
+    (True, None, "batch.tar.gz"), (True, "renamed.tar.gz", "renamed.tar.gz"),
+])
+def test_dispatch_drive_sync(tmp_path, monkeypatch, capsys, directory, rename, expected):
+    """Sync raw bytes or a deterministic gzip archive and print structured metadata."""
+    local = tmp_path / ("batch" if directory else "batch.jsonl")
+    if directory:
+        local.mkdir()
+    source = local / "batch.jsonl" if directory else local
+    data = b'{"label":"example"}\n'
+    source.write_bytes(data)
+    stored = []
+    folder = "staged" if rename else "openinvest-colab"
+
+    def handler(request):
+        assert request.headers["x-goog-user-project"] == "fixture-quota"
+        if request.method == "GET":
+            query = request.url.params["q"]
+            if f"name = '{folder}'" in query:
+                return httpx.Response(200, json={"files": [{"id": "root-id"}]})
+            if "name = 'datasets'" in query:
+                assert "'root-id' in parents" in query
+                return httpx.Response(200, json={"files": [{"id": "folder-id"}]})
+            assert f"name = '{expected}'" in query and "'folder-id' in parents" in query
+            return httpx.Response(200, json={"files": stored})
+        assert request.method == "POST" and request.url.path == "/upload/drive/v3/files"
+        metadata, payload = _multipart_parts(request)
+        assert metadata == {"name": expected, "parents": ["folder-id"]}
+        if directory:
+            with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
+                assert archive.extractfile("batch.jsonl").read() == data
+        else:
+            assert payload == data
+        stored.append({"id": "file-id", "sha256Checksum": sha256(payload).hexdigest(), "size": str(len(payload))})
+        return httpx.Response(201, json=stored[0])
+
+    token_file = _drive_cli_fixture(tmp_path, monkeypatch, handler)
+    args = ["drive-sync", str(local), "--token-file", str(token_file), "--quota-project", "fixture-quota"]
+    if rename:
+        args.extend(["--name", rename, "--folder", "staged/datasets"])
+    for action in ("uploaded", "skipped"):
+        assert dispatch.main(args) == 0
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == {
+            "action": action, "file_id": "file-id", "name": expected,
+            "sha256": stored[0]["sha256Checksum"], "size": int(stored[0]["size"]),
+        }
+        assert _ACCESS not in captured.out and captured.err == ""
+        os.utime(source, (1_000_000, 1_000_000))
+    assert len(stored) == 1
+
+
+@pytest.mark.parametrize("drive_args", [["--drive-backup"], ["--drive-dataset", "batch.jsonl"]])
+def test_dispatch_drive_run_requires_credentials(tmp_path, monkeypatch, capsys, drive_args):
+    """Require a configured credential source before invoking Git or Colab."""
     for variable in ("OPENINVEST_COLAB_TOKEN_FILE", "GOOGLE_APPLICATION_CREDENTIALS"):
         monkeypatch.delenv(variable, raising=False)
 
@@ -1036,8 +1452,292 @@ def test_dispatch_drive_backup_requires_credentials(tmp_path, monkeypatch, capsy
         pytest.fail(f"Unexpected subprocess: {argv}")
 
     monkeypatch.setattr(dispatch.subprocess, "run", unexpected_command)
-    assert dispatch.main(["run", "regret-scoring", "--drive-backup", "--ledger-path", str(tmp_path / "ledger.json")]) == 1
+    assert dispatch.main(["run", "regret-scoring", *drive_args, "--ledger-path", str(tmp_path / "ledger.json")]) == 1
     assert "requires --token-file, OPENINVEST_COLAB_TOKEN_FILE, or GOOGLE_APPLICATION_CREDENTIALS" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("ref", "response", "message"), [
+    ("missing.jsonl", {}, "dataset file was not found"),
+    ("id:missing-id", None, "HTTP 404"),
+    ("id:invalid-name-id", {"id": "invalid-name-id", "name": "../batch.jsonl"}, "safe file basename"),
+    ("id:trashed-id", {"id": "trashed-id", "name": "batch.jsonl", "trashed": True}, "untrashed file"),
+])
+def test_drive_dataset_preflight_rejects_unusable_files(tmp_path, monkeypatch, capsys, ref, response, message):
+    """Validate Drive metadata and fail before allocating a VM."""
+    def handler(request):
+        assert request.method == "GET"
+        if ref.startswith("id:"):
+            assert request.url.path == f"/drive/v3/files/{ref[3:]}"
+            return httpx.Response(404) if response is None else httpx.Response(200, json=response)
+        folders = [{"id": "folder-id"}] if "mimeType = " in request.url.params["q"] else []
+        return httpx.Response(200, json={"files": folders})
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Colab was called before Drive dataset preflight succeeded.")
+
+    token_file = _drive_cli_fixture(tmp_path, monkeypatch, handler, {"access_token": _ACCESS, "expires_at": time.time() + 3600})
+    monkeypatch.setattr(dispatch.subprocess, "run", unexpected)
+    assert dispatch.main([
+        "run", "regret-scoring", "--sha", "main", "--ledger-path", str(tmp_path / "ledger.json"),
+        "--token-file", str(token_file), "--drive-dataset", ref,
+    ]) == 1
+    captured = capsys.readouterr()
+    assert message in captured.err and _ACCESS not in captured.err and captured.out == ""
+
+
+@pytest.mark.parametrize("remaining_s", [None, -60, 10800])
+def test_drive_dataset_rejects_unbounded_static_token(tmp_path, monkeypatch, capsys, remaining_s):
+    """Refuse to allocate a VM or upload a static token outside the handoff lifetime bound."""
+    credentials = {"access_token": _ACCESS}
+    if remaining_s is not None:
+        credentials["expires_at"] = time.time() + remaining_s
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Remote request during short-lived token validation.")
+
+    token_file = _drive_cli_fixture(tmp_path, monkeypatch, unexpected, credentials)
+    monkeypatch.setattr(dispatch.subprocess, "run", unexpected)
+    assert dispatch.main([
+        "run", "regret-scoring", "--sha", "main", "--ledger-path", str(tmp_path / "ledger.json"),
+        "--token-file", str(token_file), "--drive-dataset", "id:dataset-id",
+    ]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == "Colab dispatch failed: Remote handoff requires a short-lived access token with bounded expiry.\n"
+    assert captured.out == ""
+
+
+@pytest.mark.parametrize(("exec_times_out", "remove_fails", "cleanup_steps"), [
+    (True, False, ["rm", "stop", "sessions", "stop"]),
+    (True, True, ["rm", "stop", "sessions", "stop", "rm"]),
+    (False, False, ["download", "stop", "sessions", "stop", "rm"]),
+], ids=["exec-timeout", "remove-failure", "exec-success"])
+def test_drive_dataset_removes_fetch_when_stop_fails(tmp_path, monkeypatch, capsys, exec_times_out, remove_fails, cleanup_steps):
+    """Remove the handoff using the allocated session name and preserve the original status."""
+    remote_fetch = tmp_path / Path(REMOTE_DRIVE_FETCH).name
+    returned = tmp_path / "remote-outputs"
+    returned.mkdir()
+    (returned / "run_manifest.json").write_text(json.dumps({"sha": "resolved-commit", "exit_code": 0}), encoding="utf-8")
+    commands = []
+    session_id = None
+
+    def handler(request):
+        assert request.method == "GET" and request.url.path == "/drive/v3/files/dataset-id"
+        return httpx.Response(200, json={"id": "dataset-id", "name": "batch.jsonl"})
+
+    def fake_run(argv, **kwargs):
+        nonlocal session_id
+        assert argv[:3] == ["colab", "--auth", "adc"]
+        action = argv[3]
+        commands.append(action)
+        if action == "usage":
+            return subprocess.CompletedProcess(argv, 0, stdout=_USAGE_OUTPUT)
+        if action == "sessions":
+            output = _EMPTY_SESSIONS if session_id is None else f"[{session_id}] ep-owned | Hardware: L4\n"
+            return subprocess.CompletedProcess(argv, 0, stdout=output)
+        if action == "new":
+            session_id = argv[5]
+        if action == "upload":
+            assert argv[-1] == REMOTE_DRIVE_FETCH
+            remote_fetch.write_bytes(Path(argv[-2]).read_bytes())
+        if action == "exec" and exec_times_out:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if action == "download":
+            write_tar(returned, Path(argv[-1]))
+        if action == "stop":
+            raise subprocess.CalledProcessError(1, argv)
+        if action == "rm":
+            assert argv[3:] == ["rm", "-s", session_id, REMOTE_DRIVE_FETCH]
+            assert 0 < kwargs["timeout"] <= 15
+            if remove_fails:
+                raise subprocess.CalledProcessError(1, argv)
+            remote_fetch.unlink()
+        return subprocess.CompletedProcess(argv, 0)
+
+    credentials = {"access_token": _ACCESS, "expires_at": time.time() + 3600}
+    token_file = _drive_cli_fixture(tmp_path, monkeypatch, handler, credentials)
+    monkeypatch.setattr(dispatch.subprocess, "run", fake_run)
+    ledger = tmp_path / "ledger.json"
+    status = 124 if exec_times_out else 1
+    assert dispatch.main([
+        "run", "regret-scoring", "--sha", "main", "--auth", "adc", "--ledger-path", str(ledger),
+        "--output-dir", str(tmp_path / "outputs"), "--token-file", str(token_file), "--drive-dataset", "id:dataset-id",
+    ]) == status
+    assert commands == ["usage", "sessions", "new", "upload", "exec", *cleanup_steps]
+    assert remote_fetch.exists() == remove_fails
+    assert budget.load_ledger(ledger)["runs"][0]["exit_code"] == status
+    captured = capsys.readouterr()
+    assert ("Colab operation timed out" in captured.err) == exec_times_out
+    assert ("Could not remove Colab Drive handoff" in captured.err) == remove_fails
+    assert "Could not stop Colab session" in captured.err and _ACCESS not in captured.err
+
+
+@pytest.mark.parametrize(("name", "ref", "hash_mode"), [
+    ("batch.jsonl", "batch.jsonl", "valid"),
+    ("batch.tar.gz", "id:dataset-id", "valid"),
+    ("batch.tgz", "dataset-id", "valid"),
+    ("batch.jsonl", "id:dataset-id", "mismatch"),
+    ("batch.jsonl", "id:dataset-id", "absent"),
+])
+def test_dispatch_drive_dataset_remote_bootstrap(tmp_path, monkeypatch, capsys, name, ref, hash_mode):
+    """Run the generated bootstrap with a simulated Colab CLI and a Google HTTPS stream."""
+    vm = tmp_path / "vm"
+    vm.mkdir()
+    fetch, downloaded, returned = (vm / Path(remote).name for remote in (REMOTE_DRIVE_FETCH, REMOTE_DATASET, REMOTE_OUTPUTS))
+    data = b'{"label":"example"}\n'
+    staged = tmp_path / "batch.jsonl"
+    staged.write_bytes(data)
+    if name.endswith((".tar.gz", ".tgz")):
+        archive = tmp_path / name
+        write_deterministic_tar(staged, archive)
+        payload = archive.read_bytes()
+    else:
+        payload = data
+    checksum = {"valid": sha256(payload).hexdigest(), "mismatch": "0" * 64, "absent": None}[hash_mode]
+    repo, commit = _test_checkout(tmp_path, f"""
+import os
+from pathlib import Path
+
+assert not Path({str(fetch)!r}).exists()
+data = Path(os.environ['OPENINVEST_COLAB_DATA_DIR'])
+output = Path(os.environ['OPENINVEST_COLAB_OUTPUT_DIR'])
+(output / 'result.jsonl').write_bytes((data / 'batch.jsonl').read_bytes())
+""")
+    commands, host_uploads, refreshes, media_requests = [], [], [], []
+    metadata = {"id": "dataset-id", "name": name}
+    if checksum is not None:
+        metadata["sha256Checksum"] = checksum
+
+    def host_handler(request):
+        assert "new" not in commands
+        if str(request.url) == auth.DEFAULT_TOKEN_URI:
+            refreshes.append(request.method)
+            fields = parse_qs(request.content.decode())
+            assert fields["refresh_token"] == [_REFRESH] and fields["client_secret"] == [_SECRET]
+            return httpx.Response(200, json={"access_token": _REFRESHED, "expires_in": 3600})
+        assert request.method == "GET"
+        assert request.headers["Authorization"] == f"Bearer {_REFRESHED}"
+        assert request.headers["x-goog-user-project"] == "credential-quota"
+        if request.url.path == "/drive/v3/files/dataset-id":
+            assert ref != name and "sha256Checksum" in request.url.params["fields"]
+            return httpx.Response(200, json=metadata)
+        query = request.url.params["q"]
+        if "name = 'staged'" in query:
+            return httpx.Response(200, json={"files": [{"id": "staged-id"}]})
+        if "name = 'datasets'" in query:
+            assert "'staged-id' in parents" in query
+            return httpx.Response(200, json={"files": [{"id": "folder-id"}]})
+        assert f"name = '{ref}'" in query and "'folder-id' in parents" in query
+        return httpx.Response(200, json={"files": [metadata] if ref == name else []})
+
+    class Content(io.BytesIO):
+        status = 200
+        length = len(payload)
+
+        def read(self, size):
+            assert 0 < size <= 1024**2
+            chunk = super().read(size)
+            self.length -= len(chunk)
+            return chunk
+
+    class HTTPSConnection:
+        def __init__(self, host, *, timeout):
+            assert host == "www.googleapis.com" and timeout > 0
+
+        def request(self, method, resource, *, headers):
+            assert not fetch.exists()
+            media_requests.append((method, resource))
+            assert headers == {"Authorization": f"Bearer {_REFRESHED}", "x-goog-user-project": "credential-quota"}
+
+        def getresponse(self):
+            return Content(payload)
+
+        def close(self):
+            pass
+
+    real_run = subprocess.run
+
+    def fake_run(argv, **kwargs):
+        if Path(argv[0]).name == "uv":
+            assert not fetch.exists() and not downloaded.exists()
+            if argv[1] == "venv":
+                bin_dir = Path(kwargs["cwd"]) / ".venv/bin"
+                bin_dir.mkdir(parents=True)
+                (bin_dir / "python").symlink_to(sys.executable)
+            return subprocess.CompletedProcess(argv, 0)
+        if argv[0] != "colab":
+            return real_run(argv, **kwargs)
+        action = argv[1]
+        commands.append(action)
+        if action == "upload":
+            assert argv[-1] == REMOTE_DRIVE_FETCH
+            assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+            local = Path(argv[-2])
+            assert stat.S_IMODE(local.stat().st_mode) == 0o600
+            contents = local.read_bytes()
+            assert json.loads(contents) == {
+                "access_token": _REFRESHED, "file_id": "dataset-id", "expected_sha256": checksum,
+                "quota_project": "credential-quota",
+            }
+            assert b"refresh_token" not in contents and b"client_secret" not in contents
+            fetch.write_bytes(contents)
+            host_uploads.append(local)
+        if action == "exec":
+            assert len(host_uploads) == 1 and not host_uploads[0].exists()
+            source = Path(argv[argv.index("-f") + 1]).read_text(encoding="utf-8")
+            assert all(secret not in source for secret in (_REFRESHED, _REFRESH, _SECRET))
+            for remote, local in [(REMOTE_DRIVE_FETCH, fetch), (REMOTE_DATASET, downloaded), (REMOTE_OUTPUTS, returned)]:
+                source = source.replace(repr(remote), repr(str(local)))
+            try:
+                exec(compile(source, "<colab-bootstrap>", "exec"), {})
+            except SystemExit as job:
+                return subprocess.CompletedProcess(argv, job.code)
+            except RuntimeError as failure:
+                assert hash_mode == "mismatch" and "SHA-256 checksum mismatch" in str(failure)
+                print(failure, file=sys.stderr)
+                return subprocess.CompletedProcess(argv, 1)
+        if action == "download":
+            assert argv[-2] == REMOTE_OUTPUTS
+            if not returned.is_file():
+                raise subprocess.CalledProcessError(1, argv)
+            Path(argv[-1]).write_bytes(returned.read_bytes())
+        if action == "rm":
+            assert argv[-1] == REMOTE_DRIVE_FETCH
+            fetch.unlink(missing_ok=True)
+        raw = _EMPTY_SESSIONS if action == "sessions" else _USAGE_OUTPUT
+        return subprocess.CompletedProcess(argv, 0, stdout=raw)
+
+    token_file = _drive_cli_fixture(tmp_path, monkeypatch, host_handler, {**_OAUTH, "quota_project_id": "credential-quota"})
+    monkeypatch.setattr(bootstrap.http.client, "HTTPSConnection", HTTPSConnection)
+    monkeypatch.setattr(dispatch.subprocess, "run", fake_run)
+    ledger, outputs = tmp_path / "ledger.json", tmp_path / "outputs"
+    status = int(hash_mode == "mismatch")
+    assert dispatch.main([
+        "run", "custom", "--script", "scripts/job.py", "--repo-url", str(repo), "--sha", commit,
+        "--ledger-path", str(ledger), "--output-dir", str(outputs), "--token-file", str(token_file),
+        "--drive-dataset-folder", "staged/datasets", "--drive-dataset", ref,
+    ]) == status
+    assert commands == ["usage", "sessions", "new", "upload", "exec"] + (["rm"] if status else []) + ["download", "stop"]
+    assert refreshes == ["POST"] and media_requests == [("GET", "/drive/v3/files/dataset-id?alt=media")]
+    assert not fetch.exists() and not downloaded.exists()
+    assert budget.load_ledger(ledger)["runs"][0]["exit_code"] == status
+    captured = capsys.readouterr()
+    assert ("SHA-256 checksum mismatch" in captured.err) == bool(status)
+    combined = captured.out + captured.err
+    if status:
+        assert not returned.exists() and not outputs.exists()
+    else:
+        assert (outputs / "result.jsonl").read_bytes() == data
+        combined += (outputs / "run_manifest.json").read_text(encoding="utf-8")
+    assert all(secret not in combined for secret in (_REFRESHED, _REFRESH, _SECRET))
+
+
+def test_remote_drive_fetch_deletes_invalid_json(tmp_path):
+    """Remove the credential file even when parsing fails and report a sanitized error."""
+    fetch = tmp_path / Path(REMOTE_DRIVE_FETCH).name
+    fetch.write_text(f"invalid JSON: {_ACCESS}", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid Colab Drive fetch JSON") as error:
+        bootstrap._read_drive_fetch(fetch)
+    assert not fetch.exists() and _ACCESS not in str(error.value)
 
 
 def _request(method, request_id=None):

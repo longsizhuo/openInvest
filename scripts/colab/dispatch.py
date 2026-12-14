@@ -17,7 +17,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -27,9 +27,12 @@ from . import auth, budget
 from .bootstrap import (
     DEFAULT_REPO_URL,
     REMOTE_DATASET,
+    REMOTE_DRIVE_FETCH,
     REMOTE_OUTPUTS,
+    _safe_dataset_name,
     render_remote_bootstrap,
     safe_extract_tar,
+    write_deterministic_tar,
     write_tar,
 )
 from .drive import DriveClient, DriveError
@@ -37,6 +40,7 @@ from .registry import ColabJobSpec, list_jobs, resolve_job
 
 _SESSION_LINE = re.compile(r"\[([^\]]+)\] +([A-Za-z0-9][A-Za-z0-9._:/~\-]*)(?: +\|.*)?")
 _NO_SESSIONS = re.compile(r"(?:\[colab\] )?No active sessions(?: found(?: on server)?)?\.?", re.IGNORECASE)
+_DEFAULT_DRIVE_DATASET_FOLDER = "openinvest-colab/datasets"
 
 
 def _finite_number(value: str) -> float:
@@ -75,10 +79,14 @@ def _build_parser() -> argparse.ArgumentParser:
     drive_upload.add_argument("local", type=Path)
     drive_upload.add_argument("--folder")
     drive_upload.add_argument("--name")
+    drive_sync = commands.add_parser("drive-sync", help="Sync a file or directory to Google Drive by SHA-256.")
+    drive_sync.add_argument("local", type=Path)
+    drive_sync.add_argument("--folder", default=_DEFAULT_DRIVE_DATASET_FOLDER)
+    drive_sync.add_argument("--name")
     drive_download = commands.add_parser("drive-download", help="Download a file from Google Drive.")
     drive_download.add_argument("file_id")
     drive_download.add_argument("dest", type=Path)
-    for command in (run, drive_ls, drive_upload, drive_download):
+    for command in (run, drive_ls, drive_upload, drive_sync, drive_download):
         command.add_argument("--token-file", type=Path, default=(
             os.environ.get("OPENINVEST_COLAB_TOKEN_FILE") or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or None
         ), help="Authorized-user or static-token JSON for Google Drive.")
@@ -92,7 +100,10 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--script")
     run.add_argument("--repo-url", default=DEFAULT_REPO_URL)
     run.add_argument("--sha")
-    run.add_argument("--dataset", type=Path)
+    datasets = run.add_mutually_exclusive_group()
+    datasets.add_argument("--dataset", type=Path)
+    datasets.add_argument("--drive-dataset", metavar="REF", help="Drive filename or file ID (use id:ID to resolve by ID directly).")
+    run.add_argument("--drive-dataset-folder", default=_DEFAULT_DRIVE_DATASET_FOLDER)
     run.add_argument("--output-dir", type=Path)
     run.add_argument("--gpu", choices=budget.GPU_SHAPES)
     run.add_argument("--high-mem", action=argparse.BooleanOptionalAction, default=None)
@@ -138,13 +149,13 @@ def _live_usage(prefix: list[str]) -> budget.UsageSnapshot | None:
     return usage
 
 
-def _session_call(prefix, session_id, deadline, command, *args, check=True):
+def _session_call(prefix, session_id, deadline, command, *args, check=True, **run_options):
     """Call Colab with the time remaining in the session lifecycle."""
     argv = [*prefix, command, "-s", session_id, *args]
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise subprocess.TimeoutExpired(argv, 0)
-    return subprocess.run(argv, check=check, timeout=remaining)
+    return subprocess.run(argv, check=check, timeout=remaining, **run_options)
 
 
 def _parse_sessions(output: str) -> dict[str, str]:
@@ -214,6 +225,19 @@ def _stop_new_endpoints(prefix: list[str], session_id: str, before: dict[str, st
     return True
 
 
+def _remove_remote_drive_fetch(prefix: list[str], session_id: str) -> bool:
+    """Try to remove the handoff using a separate timeout for cleanup."""
+    try:
+        subprocess.run(
+            [*prefix, "rm", "-s", session_id, REMOTE_DRIVE_FETCH],
+            check=True, timeout=15, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Could not remove Colab Drive handoff from session {session_id}: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
 def _require_drive_token_file(path: Path | None) -> Path:
     """Require an explicitly configured credential file before using Drive."""
     if path is None:
@@ -230,22 +254,72 @@ def _drive_client(args):
         yield DriveClient(client, auth.AccessTokenProvider(client, credentials), quota_project=args.quota_project)
 
 
+def _sync_drive_dataset(drive: DriveClient, args) -> dict:
+    """Sync a single file or package a directory under its stable archive name."""
+    local = args.local.expanduser()
+    if not local.is_dir():
+        return drive.sync_file(local, folder_path=args.folder, remote_name=args.name)
+    name = args.name or local.name
+    if not name.endswith(".tar.gz"):
+        name += ".tar.gz"
+    with TemporaryDirectory(prefix="openinvest-colab-sync-") as temporary:
+        archive = Path(temporary) / "dataset.tar.gz"
+        write_deterministic_tar(local, archive)
+        return drive.sync_file(archive, folder_path=args.folder, remote_name=name, content_type="application/gzip")
+
+
 def _drive_command(args) -> None:
-    """Handle the Drive listing, upload, and download subcommands."""
+    """Handle the Drive listing and transfer subcommands."""
     with _drive_client(args) as drive:
         if args.command == "drive-download":
             dest = drive.download_file(args.file_id, args.dest)
             print(drive.safe_summary(str(dest)))
             return
         if args.command == "drive-ls":
-            folder_id = drive.find_folder(args.folder) if args.folder is not None else args.folder_id
+            folder_id = drive.find_folder_path(args.folder) if args.folder is not None else args.folder_id
             if args.folder is not None and folder_id is None:
                 raise DriveError("The named Google Drive folder was not found.")
             result = drive.list_files(folder_id, page_size=args.page_size)
+        elif args.command == "drive-sync":
+            result = _sync_drive_dataset(drive, args)
         else:
-            folder_id = drive.ensure_folder(args.folder) if args.folder is not None else None
+            folder_id = drive.ensure_folder_path(args.folder) if args.folder is not None else None
             result = drive.upload_file(args.local, remote_name=args.name, folder_id=folder_id)
         print(json.dumps(drive.safe_summary(result), indent=2))
+
+
+def _resolve_drive_dataset(drive: DriveClient, ref: str, folder: str, file_id: str | None) -> dict:
+    """Resolve an explicit ID or look up the filename before trying a bare ID."""
+    if file_id is not None:
+        metadata = drive.get_file(file_id)
+    else:
+        folder_id = drive.find_folder_path(folder)
+        metadata = drive.find_file(ref, folder_id) if folder_id is not None else None
+        if metadata is None and re.fullmatch(r"[A-Za-z0-9_-]+", ref):
+            metadata = drive.get_file(ref)
+    if metadata is None:
+        raise DriveError("The Google Drive dataset file was not found in the configured folder.")
+    _safe_dataset_name(metadata.get("name"))
+    return metadata
+
+
+@contextmanager
+def _drive_fetch_file(directory: Path, drive: DriveClient, dataset: dict):
+    """Create a private temporary handoff containing the one access token for this run."""
+    payload = {
+        "access_token": drive.get_short_lived_token(),
+        "file_id": dataset["id"],
+        "expected_sha256": dataset.get("sha256Checksum"),
+        "quota_project": drive.quota_project,
+    }
+    output = NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, suffix=".json", delete=False)
+    path = Path(output.name)
+    try:
+        with output:
+            json.dump(payload, output)
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def _backup_outputs(drive: DriveClient, folder: str, run_name: str, archive: Path, output_dir: Path) -> None:
@@ -275,7 +349,10 @@ def _manifest_result(output_dir: Path) -> tuple[str, int]:
     raise ValueError("Invalid sha or exit_code in the Colab run manifest.")
 
 
-def _execute_run(args, job: ColabJobSpec, shape: str, extra_args: list[str], run_name: str, drive: DriveClient | None) -> int:
+def _execute_run(
+    args, job: ColabJobSpec, shape: str, extra_args: list[str], run_name: str,
+    drive: DriveClient | None, drive_dataset: dict | None = None,
+) -> int:
     """Manage a billable Colab attempt, safely returning artifacts and recording usage."""
     prefix = _colab_prefix(args.auth)
     timestamp = datetime.now(UTC)
@@ -289,6 +366,7 @@ def _execute_run(args, job: ColabJobSpec, shape: str, extra_args: list[str], run
         bootstrap.write_text(render_remote_bootstrap(
             job, repo_url=args.repo_url, sha=args.sha,
             dataset_archive=REMOTE_DATASET if args.dataset is not None else None,
+            drive_dataset_name=drive_dataset["name"] if drive_dataset is not None else None,
             extra_args=extra_args,
         ), encoding="utf-8")
 
@@ -299,6 +377,7 @@ def _execute_run(args, job: ColabJobSpec, shape: str, extra_args: list[str], run
         sha, exit_code = args.sha, 1
         before = _session_snapshot(prefix)
         allocated = False
+        drive_fetch_pending = False
         started = time.monotonic()
         deadline = started + args.timeout
         try:
@@ -307,11 +386,25 @@ def _execute_run(args, job: ColabJobSpec, shape: str, extra_args: list[str], run
                 allocated = True
                 if args.dataset is not None:
                     _session_call(prefix, session_id, deadline, "upload", str(inputs), REMOTE_DATASET)
-                result = _session_call(
-                    prefix, session_id, deadline, "exec", "-f", str(bootstrap), "--timeout", "0", check=False,
-                )
-                if result.returncode != 0:
-                    exit_code = result.returncode if result.returncode > 0 else 128 - result.returncode
+                if drive is not None and drive_dataset is not None:
+                    with _drive_fetch_file(temp, drive, drive_dataset) as fetch:
+                        # A failed upload may still have written the remote file.
+                        drive_fetch_pending = True
+                        _session_call(
+                            prefix, session_id, deadline, "upload", str(fetch), REMOTE_DRIVE_FETCH,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                exec_exit_code = None
+                try:
+                    result = _session_call(
+                        prefix, session_id, deadline, "exec", "-f", str(bootstrap), "--timeout", "0", check=False,
+                    )
+                    exec_exit_code = result.returncode if result.returncode >= 0 else 128 - result.returncode
+                finally:
+                    if drive_fetch_pending and exec_exit_code != 0:
+                        drive_fetch_pending = not _remove_remote_drive_fetch(prefix, session_id)
+                if exec_exit_code:
+                    exit_code = exec_exit_code
                     print(f"Colab exec exited with status {exit_code}. Fetching available artifacts.", file=sys.stderr)
                 _session_call(prefix, session_id, deadline, "download", REMOTE_OUTPUTS, str(outputs))
             finally:
@@ -324,11 +417,14 @@ def _execute_run(args, job: ColabJobSpec, shape: str, extra_args: list[str], run
                             stopped = _stop_new_endpoints(prefix, session_id, before)
                 finally:
                     duration = time.monotonic() - started
+                    if drive_fetch_pending and not stopped:
+                        _remove_remote_drive_fetch(prefix, session_id)
 
             files = safe_extract_tar(outputs, args.output_dir)
             if Path("run_manifest.json") not in files:
                 raise ValueError("The Colab outputs archive is missing run_manifest.json.")
-            sha, exit_code = _manifest_result(args.output_dir)
+            sha, manifest_exit_code = _manifest_result(args.output_dir)
+            exit_code = manifest_exit_code or exec_exit_code
             if not stopped and exit_code == 0:
                 exit_code = 1
             print(f"Colab artifacts saved to {args.output_dir}")
@@ -349,7 +445,7 @@ def _execute_run(args, job: ColabJobSpec, shape: str, extra_args: list[str], run
                 if failure is None:
                     raise
                 print(f"Could not record Colab usage: {exc}", file=sys.stderr)
-        if drive is not None:
+        if args.drive_backup and drive is not None:
             try:
                 _backup_outputs(drive, args.drive_folder, run_name, outputs, args.output_dir)
             except (auth.AuthError, DriveError, OSError) as exc:
@@ -366,9 +462,15 @@ def _run_job(args, extra_args: list[str]) -> int:
         raise ValueError("Invalid repository URL.") from None
     if repo_url.scheme and (repo_url.username is not None or repo_url.password is not None):
         raise ValueError("Repository URL must not contain embedded credentials.")
-    if repo_url.scheme and (repo_url.query or repo_url.fragment):
+    if "?" in args.repo_url or "#" in args.repo_url:
         raise ValueError("Repository URL must not contain a query or fragment.")
-    if args.drive_backup:
+    drive_file_id = None
+    if args.drive_dataset is not None:
+        if args.drive_dataset.startswith("id:"):
+            drive_file_id = args.drive_dataset.removeprefix("id:")
+        if not args.drive_dataset or drive_file_id in ("", ".", ".."):
+            raise DriveError("A valid Drive dataset filename or file ID is required.")
+    if args.drive_backup or (args.drive_dataset is not None and not args.dry_run):
         _require_drive_token_file(args.token_file)
     job = resolve_job(args.job, args.script)
     args.gpu = args.gpu or job.default_gpu
@@ -381,9 +483,8 @@ def _run_job(args, extra_args: list[str]) -> int:
     if args.dataset is not None:
         args.dataset = args.dataset.expanduser()
 
-    usage = None if args.dry_run else _live_usage(_colab_prefix(args.auth))
-    budget.check_budget(args.ledger_path, args.monthly_cap, args.min_balance, usage)
     if args.dry_run:
+        budget.check_budget(args.ledger_path, args.monthly_cap, args.min_balance, None)
         print(json.dumps({
             "job": job.name, "entry_point": job.script_or_module, "dependency_profile": job.dependency_profile,
             "gpu": args.gpu, "high_mem": args.high_mem, "shape": shape, "repo_url": args.repo_url, "sha": args.sha,
@@ -391,11 +492,20 @@ def _run_job(args, extra_args: list[str]) -> int:
             "ledger_path": str(args.ledger_path), "timeout_s": args.timeout, "auth": args.auth,
             "monthly_cap": args.monthly_cap, "min_balance": args.min_balance,
             "drive_backup": args.drive_backup, "drive_folder": args.drive_folder if args.drive_backup else None,
+            "drive_dataset": args.drive_dataset,
+            "drive_dataset_folder": args.drive_dataset_folder if args.drive_dataset is not None else None,
+            "drive_dataset_file_id": drive_file_id,
             "estimated_cu_at_timeout": budget.estimate_cu(shape, args.timeout), "extra_args": extra_args,
         }, indent=2))
         return 0
-    with (_drive_client(args) if args.drive_backup else nullcontext()) as drive:
-        return _execute_run(args, job, shape, extra_args, run_name, drive)
+    with (_drive_client(args) if args.drive_backup or args.drive_dataset is not None else nullcontext()) as drive:
+        dataset = None
+        if drive is not None and args.drive_dataset is not None:
+            drive.get_short_lived_token()
+            dataset = _resolve_drive_dataset(drive, args.drive_dataset, args.drive_dataset_folder, drive_file_id)
+        usage = _live_usage(_colab_prefix(args.auth))
+        budget.check_budget(args.ledger_path, args.monthly_cap, args.min_balance, usage)
+        return _execute_run(args, job, shape, extra_args, run_name, drive, dataset)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -1,6 +1,8 @@
 """Render a self-contained Python bootstrap for a fresh Colab VM."""
 
 import codecs
+import gzip
+import http.client
 import inspect
 import json
 import os
@@ -8,6 +10,7 @@ import re
 import selectors
 import shutil
 import site
+import stat
 import subprocess
 import sys
 import tarfile
@@ -17,10 +20,12 @@ import tomllib
 from pathlib import Path, PurePosixPath
 from pprint import pformat
 
+from .drive import DriveError, _file_url, _write_download
 from .registry import SCRIPT_ROOTS, ColabJobSpec
 
 DEFAULT_REPO_URL = "https://github.com/longsizhuo/openInvest.git"
 REMOTE_DATASET = "/content/openinvest_dataset.tar.gz"
+REMOTE_DRIVE_FETCH = "/content/.openinvest_drive_fetch.json"
 REMOTE_OUTPUTS = "/content/openinvest_outputs.tar.gz"
 # The current research extras require torch versions newer than the cu124 wheels.
 DEFAULT_CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu126"
@@ -112,6 +117,104 @@ def write_tar(source: Path, archive_path: Path) -> None:
         archive.add(source, arcname="." if source.is_dir() else source.name, filter=_regular_archive_member)
 
 
+def write_deterministic_tar(source: Path, archive_path: Path) -> None:
+    """Archive regular content with stable ordering, tar metadata, and gzip headers."""
+    is_dir = stat.S_ISDIR(source.lstat().st_mode)
+    if archive_path.resolve().is_relative_to(source.resolve()):
+        raise ValueError("The archive destination must be outside its source.")
+    pending = [source]
+    members = {}
+    while pending:
+        path = pending.pop()
+        name = path.relative_to(source).as_posix() if is_dir else path.name
+        members[name] = path
+        if stat.S_ISDIR(path.lstat().st_mode):
+            pending.extend(path.iterdir())
+
+    output = tempfile.NamedTemporaryFile(mode="wb", dir=archive_path.parent, delete=False)
+    temp = Path(output.name)
+    try:
+        with (
+            output,
+            gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as compressed,
+            tarfile.open(fileobj=compressed, mode="w", encoding="utf-8") as archive,
+        ):
+            for name, path in sorted(members.items()):
+                member = archive.gettarinfo(str(path), arcname=name)
+                if member is None or (member.isfile() and path.lstat().st_nlink > 1):
+                    raise ValueError(f"Only regular files and directories can be archived: {name!r}")
+                _regular_archive_member(member)
+                member.mtime = member.uid = member.gid = 0
+                member.uname = member.gname = ""
+                member.mode = 0o755 if member.isdir() else 0o644
+                if member.isfile():
+                    with path.open("rb") as content:
+                        archive.addfile(member, content)
+                else:
+                    archive.addfile(member)
+        temp.replace(archive_path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _safe_dataset_name(name: str) -> str:
+    """Validate the Drive filename before using it as a local basename."""
+    if (
+        not isinstance(name, str) or name in ("", ".", "..") or re.search(r"[/\\:\x00-\x1f\x7f]", name)
+        or (hasattr(os.path, "isreserved") and os.path.isreserved(name))
+    ):
+        raise ValueError("The Google Drive dataset must have a safe file basename.")
+    return name
+
+
+def _read_drive_fetch(path: Path) -> dict:
+    """Read the one-use handoff and unlink it before parsing or using its contents."""
+    try:
+        contents = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    try:
+        payload = json.loads(contents)
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid Colab Drive fetch JSON.") from None
+    if not isinstance(payload, dict) or payload.keys() != {"access_token", "file_id", "expected_sha256", "quota_project"}:
+        raise ValueError("Invalid Colab Drive fetch configuration.")
+    return payload
+
+
+def _download_drive_dataset(fetch: dict, dest: Path) -> None:
+    """Stream Drive media over HTTPS without following redirects or logging the bearer."""
+    token, quota, checksum = fetch["access_token"], fetch["quota_project"], fetch["expected_sha256"]
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/\-]+=*", token):
+        raise ValueError("Invalid Google Drive dataset access token.")
+    if quota is not None and (not isinstance(quota, str) or not re.fullmatch(r"[A-Za-z0-9._-]*", quota)):
+        raise ValueError("Invalid Google Drive dataset quota project.")
+    if checksum is not None and (not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum)):
+        raise ValueError("Invalid Google Drive dataset SHA-256 checksum.")
+    headers = {"Authorization": f"Bearer {token}"}
+    if quota:
+        headers["x-goog-user-project"] = quota
+    resource = _file_url("/drive/v3/files", fetch["file_id"]) + "?alt=media"
+    connection = http.client.HTTPSConnection("www.googleapis.com", timeout=300)
+    try:
+        connection.request("GET", resource, headers=headers)
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise DriveError(f"Google Drive dataset download failed (HTTP {response.status}).")
+
+            def chunks():
+                """Enforce the advertised response length even when Drive supplies no hash."""
+                yield from iter(lambda: response.read(1024**2), b"")
+                if response.length:
+                    raise DriveError("Google Drive dataset download ended before the advertised length.")
+
+            _write_download(chunks(), dest, checksum)
+    except (OSError, http.client.HTTPException) as exc:
+        raise DriveError(f"Google Drive dataset download failed ({type(exc).__name__}).") from None
+    finally:
+        connection.close()
+
+
 def _ensure_uv():
     """Find uv or install it using the VM's existing Python."""
     uv = shutil.which("uv")
@@ -200,12 +303,26 @@ def _run_with_logs(command, repo, env, output_dir):
 
 def _run_remote(config):
     """Check out the requested commit, run the job, and package its artifacts."""
+    drive_name = config["drive_dataset_name"]
+    drive_fetch = _read_drive_fetch(Path(REMOTE_DRIVE_FETCH)) if drive_name is not None else None
     archive = Path(config["outputs_archive"])
     with tempfile.TemporaryDirectory(prefix="openinvest-colab-", dir=archive.parent) as workspace:
         root = Path(workspace).resolve()
         repo, data_dir, output_dir = (root / name for name in ("repo", "data", "outputs"))
         data_dir.mkdir()
         output_dir.mkdir()
+        if drive_fetch is not None:
+            name = _safe_dataset_name(drive_name)
+            downloaded = Path(REMOTE_DATASET)
+            _download_drive_dataset(drive_fetch, downloaded)
+            del drive_fetch
+            try:
+                if name.lower().endswith((".tar.gz", ".tgz")):
+                    safe_extract_tar(downloaded, data_dir)
+                else:
+                    downloaded.replace(data_dir / name)
+            finally:
+                downloaded.unlink(missing_ok=True)
         subprocess.run(["git", "clone", "--no-checkout", "--", config["repo_url"], str(repo)], check=True)
         commit = subprocess.check_output(
             ["git", "rev-parse", "--verify", "--end-of-options", f"{config['sha']}^{{commit}}"], cwd=repo, text=True,
@@ -255,6 +372,7 @@ def render_remote_bootstrap(
     repo_url: str = DEFAULT_REPO_URL,
     sha: str = "main",
     dataset_archive: str | None = None,
+    drive_dataset_name: str | None = None,
     extra_args: list[str] | None = None,
     cuda_index_url: str | None = None,
     outputs_archive: str = REMOTE_OUTPUTS,
@@ -265,14 +383,24 @@ def render_remote_bootstrap(
     config = {
         "entry_point": job.script_or_module, "is_cli_cmd": job.is_cli_cmd, "profile": profile,
         "repo_url": repo_url, "sha": sha, "extra_args": extra_args or [],
-        "dataset_archive": dataset_archive, "outputs_archive": outputs_archive,
+        "dataset_archive": dataset_archive, "drive_dataset_name": drive_dataset_name, "outputs_archive": outputs_archive,
         "cpu_install": build_install_commands(profile, False, cuda_index),
         "gpu_install": build_install_commands(profile, True, cuda_index),
     }
     imports = (
-        "import codecs, json, os, re, selectors, shutil, site, subprocess, sys, tarfile, tempfile, time, tomllib\n"
+        "import codecs, hashlib, http.client, json, os, re, selectors, shutil, site, subprocess, sys, tarfile, tempfile, time, tomllib\n"
+        "from collections.abc import Iterable\n"
         "from pathlib import Path, PurePosixPath\n"
+        "from tempfile import NamedTemporaryFile\n"
+        "from urllib.parse import quote\n"
     )
-    functions = (safe_extract_tar, _regular_archive_member, write_tar, _ensure_uv, _gpu_model, _install, _run_with_logs, _run_remote)
-    sources = "\n\n".join(inspect.getsource(function) for function in functions)
-    return f"{imports}\nSCRIPT_ROOTS = {SCRIPT_ROOTS!r}\n\n{sources}\n\nraise SystemExit(_run_remote({pformat(config)}))\n"
+    definitions = (
+        safe_extract_tar, _regular_archive_member, write_tar, DriveError, _file_url, _write_download,
+        _safe_dataset_name, _read_drive_fetch, _download_drive_dataset, _ensure_uv, _gpu_model, _install,
+        _run_with_logs, _run_remote,
+    )
+    sources = "\n\n".join(inspect.getsource(definition) for definition in definitions)
+    constants = (
+        f"SCRIPT_ROOTS = {SCRIPT_ROOTS!r}\nREMOTE_DATASET = {REMOTE_DATASET!r}\nREMOTE_DRIVE_FETCH = {REMOTE_DRIVE_FETCH!r}"
+    )
+    return f"{imports}\n{constants}\n\n{sources}\n\nraise SystemExit(_run_remote({pformat(config)}))\n"
