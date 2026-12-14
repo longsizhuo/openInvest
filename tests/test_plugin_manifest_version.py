@@ -56,8 +56,10 @@ def test_plugin_and_standalone_skill_share_mcp_icons():
     assert light == (ROOT / "plugin" / codex["logo"]).read_bytes()
     assert light == (ROOT / "plugin" / codex["composerIcon"]).read_bytes()
     assert dark == (ROOT / "plugin" / codex["composerIconDark"]).read_bytes()
-    for key in ("icon_small", "icon_large"):
-        assert light == (ROOT / COMPONENT / skill[key]).read_bytes()
+    assert light == (ROOT / COMPONENT / skill["icon_large"]).read_bytes()
+    small = (ROOT / COMPONENT / skill["icon_small"]).read_bytes()
+    assert small.startswith(b"\x89PNG\r\n\x1a\n")
+    assert struct.unpack(">II", small[16:24]) == (128, 128)
     for png, icon in zip((light, dark), registry["icons"], strict=True):
         assert png.startswith(b"\x89PNG\r\n\x1a\n") and icon["mimeType"] == "image/png"
         width, height = struct.unpack(">II", png[16:24])
