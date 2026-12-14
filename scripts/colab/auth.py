@@ -128,6 +128,7 @@ class AccessTokenProvider:
         token = credentials.get("access_token") or credentials.get("token")
         self._token = _access_token(token) if token is not None else None
         self._expires_at = _expiry(credentials.get("expires_at", credentials.get("expiry")))
+        self._expiry_is_estimated = False
         self._refresh_token = credentials.get("refresh_token")
         self._client_id = credentials.get("client_id")
         self._client_secret = credentials.get("client_secret")
@@ -149,6 +150,11 @@ class AccessTokenProvider:
         """Indicate whether these credentials carry a refresh token."""
         return bool(self._refresh_token)
 
+    @property
+    def expires_at(self) -> float | None:
+        """Return the token's declared expiry as a Unix timestamp."""
+        return None if self._expiry_is_estimated else self._expires_at
+
     def get_token(self, *, force_refresh: bool = False) -> str:
         """Return a usable token, refreshing when it is missing, expiring, or rejected."""
         now = time.time()
@@ -158,6 +164,16 @@ class AccessTokenProvider:
             return self._refresh()
         if self._expires_at is not None and self._expires_at <= now:
             raise AuthError("The static Colab access token has expired. Supply a fresh token.")
+        return self._token
+
+    def get_short_lived_token(self, max_ttl_s: float = 7200.0) -> str:
+        """Return a token whose declared remaining lifetime fits the handoff limit."""
+        expires_at = self.expires_at
+        if self.can_refresh:
+            self.get_token(force_refresh=expires_at is None or expires_at - time.time() > max_ttl_s)
+            expires_at = self.expires_at
+        if expires_at is None or not 0 < expires_at - time.time() <= max_ttl_s:
+            raise AuthError("Remote handoff requires a short-lived access token with bounded expiry.")
         return self._token
 
     def _refresh(self) -> str:
@@ -187,6 +203,7 @@ class AccessTokenProvider:
         if not isinstance(refresh_token, str) or not refresh_token:
             raise AuthError("Invalid refresh_token in the OAuth token response.")
         self._token, self._expires_at, self._refresh_token = token, time.time() + lifetime, refresh_token
+        self._expiry_is_estimated = "expires_in" not in payload
         self._known_secrets.update((token, refresh_token))
         return token
 
