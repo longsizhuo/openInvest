@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from types import ModuleType, SimpleNamespace
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -108,6 +109,111 @@ def test_missing_extra_publish_cli(model, module, tmp_path):
     assert not (tmp_path / 'mirror').exists()
 
 
+@pytest.fixture
+def stub_torch(monkeypatch):
+    torch = ModuleType("torch")
+    torch.cuda = SimpleNamespace(is_available=lambda: False)
+    torch.float32 = np.float32
+    monkeypatch.setitem(sys.modules, "torch", torch)
+
+    def require(model, *modules):
+        assert model == "chronos_bolt" and modules == ("chronos", "torch")
+
+    monkeypatch.setattr(research_price_models, "_require", require)
+    monkeypatch.setattr(research_price_models, "version", lambda name: "fixture")
+    return torch
+
+
+@pytest.mark.parametrize("explicit,env,available,resolved,checks_cuda", [
+    (None, None, True, "cpu", False),
+    ("cpu", "cuda", True, "cpu", False),
+    ("cuda", "cpu", True, "cuda", True),
+    ("auto", None, True, "cuda", True),
+    ("auto", None, False, "cpu", True),
+    (None, " AuTo ", True, "cuda", True),
+    (None, " CUDA ", True, "cuda", True),
+    (None, " cPu ", True, "cpu", False),
+])
+def test_chronos_device_resolution(explicit, env, available, resolved, checks_cuda, stub_torch, monkeypatch):
+    if env is not None:
+        monkeypatch.setenv("OPENINVEST_CHRONOS_DEVICE", env)
+    checks = []
+
+    def check_cuda():
+        checks.append(True)
+        return available
+
+    monkeypatch.setattr(stub_torch.cuda, "is_available", check_cuda)
+    models = research_price_models.PriceModels(("chronos_bolt",), device=explicit)
+    assert models.chronos_device == models.provenance["chronos_bolt"]["device"] == resolved
+    assert models.provenance["chronos_bolt"]["dtype"] == "float32"
+    assert checks == ([True] if checks_cuda else [])
+
+
+def test_chronos_explicit_cuda_unavailable(stub_torch):
+    with pytest.raises(research_price_models.ResearchModelsUnavailable, match="CUDA"):
+        research_price_models.PriceModels(("chronos_bolt",), device="cuda")
+    models = research_price_models.PriceModels(("internal_calibrated_regime",), device="cuda")
+    assert "chronos_bolt" not in models.provenance
+
+
+@pytest.mark.parametrize("explicit,env", [("invalid", "cpu"), (None, "invalid"), ("", "cuda")])
+def test_chronos_invalid_device_rejected_without_loading_model(explicit, env, monkeypatch):
+    monkeypatch.setenv("OPENINVEST_CHRONOS_DEVICE", env)
+    with pytest.raises(ValueError, match="device must be cpu, cuda, or auto"):
+        research_price_models.PriceModels(("internal_calibrated_regime",), device=explicit)
+
+
+@pytest.mark.parametrize("device,batch_sizes", [("cuda", [32, 1]), ("cpu", [8, 8, 8, 8, 1])])
+def test_chronos_batches_float32_and_moves_quantiles_to_cpu(device, batch_sizes, stub_torch, monkeypatch):
+    loads, sizes, transfers = [], [], []
+
+    class Quantiles:
+        def __init__(self, values):
+            self.values = values
+
+        def detach(self):
+            transfers.append("detach")
+            return self
+
+        def cpu(self):
+            transfers.append("cpu")
+            return self
+
+        def numpy(self):
+            transfers.append("numpy")
+            return self.values
+
+    class Pipeline:
+        @classmethod
+        def from_pretrained(cls, repo, **options):
+            loads.append((repo, options))
+            return cls()
+
+        def predict_quantiles(self, contexts, *, prediction_length, quantile_levels):
+            sizes.append(len(contexts))
+            assert all(context.dtype == np.float32 for context in contexts)
+            deciles = np.linspace(90, 110, len(quantile_levels), dtype=np.float32)
+            grid = np.broadcast_to(deciles, (len(contexts), prediction_length, len(quantile_levels)))
+            return Quantiles(grid), None
+
+    monkeypatch.setattr(stub_torch.cuda, "is_available", lambda: True)
+    stub_torch.tensor = np.asarray
+    chronos = ModuleType("chronos")
+    chronos.ChronosBoltPipeline = Pipeline
+    monkeypatch.setitem(sys.modules, "chronos", chronos)
+    close = _bars()["close"] * 0 + 100
+    models = research_price_models.PriceModels(("chronos_bolt",), device=device)
+    forecasts = models.chronos_quantiles_batch([(close, close.index, HORIZONS)] * 33)
+
+    assert loads == [(CHRONOS_REPO, {"revision": CHRONOS_REVISION, "device_map": device, "dtype": stub_torch.float32,
+                                     "use_safetensors": True, "token": False})]
+    assert sizes == batch_sizes and transfers == ["detach", "cpu", "numpy"] * len(batch_sizes)
+    assert len(forecasts) == 33 and all(set(row) == set(HORIZONS) for row in forecasts)
+    assert forecasts[-1]["60d"]["p10"] == pytest.approx(-0.1)
+    assert forecasts[-1]["60d"]["p90"] == pytest.approx(0.1)
+
+
 def _release(tmp_path, monkeypatch, selected):
     bars = _bars()
     archive = {'universe_id': 'public-us', 'universe_version': 'u1',
@@ -126,7 +232,7 @@ def _release(tmp_path, monkeypatch, selected):
     monkeypatch.setattr(decision_evidence, 'utc_now', lambda: clock)
 
     def publish():
-        source.write_text(json.dumps(archive))
+        source.write_text(json.dumps(archive), newline="\n")
         return research_publisher.publish_research_bundle(
             source, models=selected, as_of='2026-08-21T00:00:00Z', version='v1', author='publisher',
             expires_at=(clock + timedelta(days=2)).isoformat(), signing_key=keyfile, output_dir=mirror,
@@ -252,7 +358,7 @@ def test_chronos_risk_displays_with_qualified_sources_and_shadow_forecast(accoun
     authority = account.data_root / "integrity/research_authority.json"
     trust = json.loads(authority.read_text())
     trust["revoked_sha256"].append(ref["sha256"])
-    authority.write_text(json.dumps(trust))
+    authority.write_text(json.dumps(trust), newline="\n")
     assert "descriptive_risk" not in action_plan.build_action_plan()
 
 
@@ -271,7 +377,7 @@ def test_chronos_risk_rejects_revoked_ancestor(account, chronos_release, withdra
     records[archive_id] = {**parent, "sha256": archive_hash, "origin": "derived",
                            "parents": [raw_id], "parent_hashes": {raw_id: raw_hash}}
     parent.update(origin="derived", parents=[archive_id], parent_hashes={archive_id: archive_hash})
-    registry.write_text(json.dumps(snapshot))
+    registry.write_text(json.dumps(snapshot), newline="\n")
 
     account.update_fields("strategy", target_assets=[{"symbol": "SAMPLE"}])
     brief = coordinator.prepare_committee_brief("SAMPLE", research_bundle_ref=ref)
@@ -281,7 +387,7 @@ def test_chronos_risk_rejects_revoked_ancestor(account, chronos_release, withdra
         authority = root / "integrity/research_authority.json"
         trust = json.loads(authority.read_text())
         trust["revoked_sha256"].append(raw_hash)
-        authority.write_text(json.dumps(trust))
+        authority.write_text(json.dumps(trust), newline="\n")
     else:
         Eligibility(root).revoke(raw_hash, "upstream closing prices withdrawn")
 
