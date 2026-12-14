@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.76.0](https://github.com/longsizhuo/openInvest/compare/v0.75.1...v0.76.0) (2026-12-14)
+
+
+### Features
+
+* **colab:** add Drive SHA-256 sync and --drive-dataset pull ([#672](https://github.com/longsizhuo/openInvest/issues/672)) ([fc9987c](https://github.com/longsizhuo/openInvest/commit/fc9987c314abe06f724a1e992ce2311ec73651af))
+
 ## [0.75.1](https://github.com/longsizhuo/openInvest/compare/v0.75.0...v0.75.1) (2026-12-14)
 
 
