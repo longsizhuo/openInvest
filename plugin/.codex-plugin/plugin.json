@@ -29,7 +29,10 @@
       "Write"
     ],
     "websiteURL": "https://openinvest.involutionhell.com",
-    "brandColor": "#4f8ef7",
-    "logo": "./assets/logo.png"
+    "brandColor": "#0A2947",
+    "composerIcon": "./assets/icon.png",
+    "composerIconDark": "./assets/icon-dark.png",
+    "logo": "./assets/logo.png",
+    "logoDark": "./assets/icon-dark.png"
   }
 }

@@ -6,9 +6,16 @@
   "websiteUrl": "https://openinvest.involutionhell.com",
   "icons": [
     {
-      "src": "https://openinvest.involutionhell.com/favicon.svg",
-      "mimeType": "image/svg+xml",
-      "sizes": ["any"]
+      "src": "https://openinvest.involutionhell.com/mcp-icon.png",
+      "mimeType": "image/png",
+      "sizes": ["512x512"],
+      "theme": "light"
+    },
+    {
+      "src": "https://openinvest.involutionhell.com/mcp-icon-dark.png",
+      "mimeType": "image/png",
+      "sizes": ["512x512"],
+      "theme": "dark"
     }
   ],
   "repository": {

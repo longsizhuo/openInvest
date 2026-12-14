@@ -1,5 +1,6 @@
 {
   "name": "invest",
+  "icon": "./assets/icon.png",
   "description": "Hosted MCP investment committee, portfolio ledger, and market data for AI agents (https://openinvest.involutionhell.com/mcp via 1-minute OAuth; optional local self-hosting available).",
   "author": {
     "name": "longsizhuo",

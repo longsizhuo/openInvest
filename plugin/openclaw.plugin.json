@@ -3,7 +3,7 @@
   "name": "openInvest",
   "description": "Portfolio ledger, market data and Agent-run investment research. Use the selected MCP connection; official remote connection is recommended, with local deployment optional.",
   "version": "0.37.0",
-  "icon": "https://raw.githubusercontent.com/longsizhuo/openInvest/main/plugin/assets/logo.png",
+  "icon": "https://openinvest.involutionhell.com/mcp-icon.png",
   "skills": [
     "skills/invest",
     "skills/invest-setup",

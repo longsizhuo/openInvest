@@ -40,7 +40,7 @@ from yaml import YAMLError
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
-from mcp.types import Tool, ToolAnnotations
+from mcp.types import Icon, Tool, ToolAnnotations
 from openinvest.calc.news_reaction import ReleaseComparison
 from openinvest.core.decision_calc import FeedbackReason, FeedbackStatus, FillStatus
 from openinvest.core.schemas import ActionPlanPolicy, ReportedFill
@@ -76,6 +76,8 @@ class OpenInvestMCP(FastMCP):
     async def list_tools(self) -> list[Tool]:
         tools = await super().list_tools()
         for tool in tools:
+            if tool.icons is None:
+                tool.icons = self.icons
             if tool.name in _CLOSED_ARGUMENT_TOOLS:
                 tool.inputSchema = {**tool.inputSchema, "additionalProperties": False}
         return tools
@@ -88,8 +90,15 @@ class OpenInvestMCP(FastMCP):
         return await super().call_tool(name, arguments)
 
 
+_WEBSITE = "https://openinvest.involutionhell.com"
+
 mcp = OpenInvestMCP(
     "openinvest",
+    website_url=_WEBSITE,
+    icons=[
+        Icon(src=f"{_WEBSITE}/mcp-icon.png", mimeType="image/png", sizes=["512x512"], theme="light"),
+        Icon(src=f"{_WEBSITE}/mcp-icon-dark.png", mimeType="image/png", sizes=["512x512"], theme="dark"),
+    ],
     instructions=(
         "openInvest — an investment decision runtime built for AI agents. "
         "Read/write portfolio, live prices, and the decision ledger; run a 4-role LLM "

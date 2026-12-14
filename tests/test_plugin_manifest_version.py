@@ -10,6 +10,9 @@
 
 import json
 from pathlib import Path
+import struct
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPONENT = "plugin/skills/invest"
@@ -35,3 +38,27 @@ def test_codex_manifest_tracks_invest_skill_version():
 def test_claude_manifest_stays_unversioned():
     assert "version" not in json.loads((ROOT / CLAUDE).read_text())
     assert not any(path == f"/{CLAUDE}" for _, path, _ in _extra_files())
+
+
+def test_plugin_and_standalone_skill_share_mcp_icons():
+    registry = json.loads((ROOT / "server.json").read_text())
+    codex = json.loads((ROOT / CODEX).read_text())["interface"]
+    claude = json.loads((ROOT / CLAUDE).read_text())
+    openclaw = json.loads((ROOT / "plugin/openclaw.plugin.json").read_text())
+    skill = yaml.safe_load((ROOT / COMPONENT / "agents/openai.yaml").read_text())["interface"]
+    assert openclaw["icon"] == registry["icons"][0]["src"]
+    assert [icon["theme"] for icon in registry["icons"]] == ["light", "dark"]
+    # ClawHub reads the bundled assets/icon.png independently of the manifest.
+    light = (ROOT / "plugin/assets/icon.png").read_bytes()
+    dark = (ROOT / "plugin" / codex["logoDark"]).read_bytes()
+    assert light != dark
+    assert light == (ROOT / "plugin" / claude["icon"]).read_bytes()
+    assert light == (ROOT / "plugin" / codex["logo"]).read_bytes()
+    assert light == (ROOT / "plugin" / codex["composerIcon"]).read_bytes()
+    assert dark == (ROOT / "plugin" / codex["composerIconDark"]).read_bytes()
+    for key in ("icon_small", "icon_large"):
+        assert light == (ROOT / COMPONENT / skill[key]).read_bytes()
+    for png, icon in zip((light, dark), registry["icons"], strict=True):
+        assert png.startswith(b"\x89PNG\r\n\x1a\n") and icon["mimeType"] == "image/png"
+        width, height = struct.unpack(">II", png[16:24])
+        assert width == height == 512 and icon["sizes"] == ["512x512"]
