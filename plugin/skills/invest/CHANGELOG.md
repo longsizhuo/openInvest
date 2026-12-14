@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.37.2](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.37.1...invest-skill-v0.37.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **invest-skill:** publish both compact and full-size roundtable artwork ([8d761cc](https://github.com/longsizhuo/openInvest/commit/8d761ccf1b969a6bbb72a681e21867795386b7c9))
+
 ## [0.37.1](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.37.0...invest-skill-v0.37.1) (2026-12-14)
 
 
