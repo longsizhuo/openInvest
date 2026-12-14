@@ -454,6 +454,25 @@ def _execute_run(
     return exit_code
 
 
+def _validate_benchmark_symbols(extra_args: list[str]) -> None:
+    """Validate each --symbols value before benchmark arguments leave the dispatcher."""
+    from openinvest.calc.symbols import is_market_listing
+
+    reading_symbols = False
+    for arg in extra_args:
+        option, separator, attached_value = arg.partition("=")
+        if option == "--symbols":
+            reading_symbols = True
+            if not separator:
+                continue
+            arg = attached_value
+        # Only actual benchmark options can end the list of symbols.
+        elif option in ("--db", "--out", "--device", "--min-bars", "--fee-rate") or arg in ("-h", "--help"):
+            reading_symbols = False
+        if reading_symbols and not is_market_listing(arg):
+            raise ValueError("Invalid market symbol format in benchmark arguments.")
+
+
 def _run_job(args, extra_args: list[str]) -> int:
     """Resolve a job, check its budget, and either show or execute its plan."""
     try:
@@ -473,6 +492,8 @@ def _run_job(args, extra_args: list[str]) -> int:
     if args.drive_backup or (args.drive_dataset is not None and not args.dry_run):
         _require_drive_token_file(args.token_file)
     job = resolve_job(args.job, args.script)
+    if job.name == "oss-price-benchmark-expanded":
+        _validate_benchmark_symbols(extra_args)
     args.gpu = args.gpu or job.default_gpu
     args.high_mem = job.default_high_mem if args.high_mem is None else args.high_mem
     shape = budget.machine_shape_key(args.gpu, args.high_mem)

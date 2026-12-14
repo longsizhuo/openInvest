@@ -14,11 +14,21 @@ import re
 SYMBOL_PATTERN = r"^[A-Za-z0-9._=^:\-]+$"
 SYMBOL_MAX_LENGTH = 32
 _TICKER_RE = re.compile(SYMBOL_PATTERN)
+_MARKET_LISTING_RE = re.compile(r"\^?[A-Z0-9][A-Z0-9._+-]*(?:=[A-Z0-9]+)?", re.ASCII | re.IGNORECASE)
 
 
 def is_ticker(value: object) -> bool:
     """Check the ledger's ticker syntax without resolving aliases or touching IO."""
     return isinstance(value, str) and len(value) <= SYMBOL_MAX_LENGTH and bool(_TICKER_RE.fullmatch(value))
+
+
+def is_market_listing(value: object) -> bool:
+    """Check ASCII market listing syntax, including codes such as GC=F and ^GSPC."""
+    return (
+        isinstance(value, str)
+        and len(value) <= SYMBOL_MAX_LENGTH
+        and _MARKET_LISTING_RE.fullmatch(value) is not None
+    )
 
 
 def is_closed_weekend(symbol: str, date_str: str) -> bool:
@@ -52,6 +62,7 @@ __all__ = [
     "SYMBOL_PATTERN",
     "SYMBOL_MAX_LENGTH",
     "is_ticker",
+    "is_market_listing",
     "is_closed_weekend",
     "safe_symbol",
 ]

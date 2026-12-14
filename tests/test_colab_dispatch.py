@@ -40,6 +40,9 @@ _USAGE_OUTPUT = "Current balance: 1,234.50 compute units\nUsage rate: 4.82/hr\nA
 _EMPTY_SESSIONS = "[colab] No active sessions found on server.\n"
 _JOBS = {
     "oss-price-benchmark": ("scripts/research/oss_price_benchmark.py", False, "L4", False, "research-models"),
+    "oss-price-benchmark-expanded": (
+        "scripts/research/oss_price_benchmark_expanded.py", False, "L4", False, "research-models",
+    ),
     "finbert-news-replay": ("scripts/research/finbert_news_replay.py", False, "L4", False, "finbert"),
     "chronos-cache-warm": ("openinvest research-cache warm", True, "L4", False, "research-models"),
     "dspy-trainset": ("scripts/research/build_dspy_trainset_v5.py", False, None, True, "base"),
@@ -400,6 +403,47 @@ def test_dry_run_is_offline(tmp_path, monkeypatch, capsys, repo_url):
     assert plan["repo_url"] == (repo_url or DEFAULT_REPO_URL)
     assert (plan["sha"], plan["extra_args"], plan["auth"]) == ("example-sha", ["--limit", "3"], "adc")
     assert not ledger.exists() and not results.exists()
+
+
+@pytest.mark.parametrize("mode", [[], ["--dry-run"]], ids=["live", "dry-run"])
+@pytest.mark.parametrize("symbol_args", [
+    ["--symbols", "bad@example.com"],
+    ["--symbols", "AAPL", "data/AAPL"],
+    ["--symbols", "BRK B"],
+    ["--symbols", "ſPY"],
+    ["--symbols", "GC==F"],
+    ["--symbols", "AAPL="],
+    ["--symbols", "-bad@example.com"],
+    ["--symbols", "--d=bad@example.com"],
+    ["--symbols=bad@example.com"],
+    ["--symbols", "AAPL", "--symbols", "bad@example.com"],
+], ids=["email", "path", "space", "non-ascii", "multiple-equals", "empty-suffix", "option-shaped",
+        "option-prefix", "attached-value", "repeated-option"])
+def test_expanded_benchmark_rejects_invalid_symbols_before_planning(tmp_path, monkeypatch, capsys, mode, symbol_args):
+    def unexpected_command(*args, **kwargs):
+        pytest.fail("Unexpected subprocess before symbol validation")
+
+    monkeypatch.setattr(dispatch.subprocess, "run", unexpected_command)
+    ledger = tmp_path / "ledger.json"
+    assert dispatch.main([
+        "run", "oss-price-benchmark-expanded", *mode, "--ledger-path", str(ledger), "--", *symbol_args,
+    ]) == 1
+    assert capsys.readouterr() == ("", "Colab dispatch failed: Invalid market symbol format in benchmark arguments.\n")
+    assert not ledger.exists()
+
+
+def test_expanded_benchmark_dry_run_accepts_listing_symbols_and_other_options(tmp_path, capsys):
+    extra_args = [
+        "--db", "../data/prices.sqlite", "--symbols", "aapl", "GC=F", "0700.HK",
+        "--out=../outputs/report.json", "--symbols=^GSPC",
+    ]
+    assert dispatch.main([
+        "run", "oss-price-benchmark-expanded", "--dry-run", "--sha", "main", "--ledger-path",
+        str(tmp_path / "ledger.json"), "--", *extra_args,
+    ]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["extra_args"] == extra_args
+    assert captured.err == ""
 
 
 @pytest.mark.parametrize(("ref", "folder", "file_id"), [
@@ -2014,7 +2058,10 @@ def test_colab_sources_omit_private_identifiers():
         (3, "46fb5e21c7326fee"), (6, "69d08e3d31891842"), (10, "756d87dc42ddd9ab"),
         (11, "40350a77f17837c4"), (12, "ed76ebb567fa8db5"), (14, "7ca57fee2e9abbfa"), (15, "858977be6223395a"),
     )
-    for path in [*(_REPO / "scripts/colab").glob("*.py"), Path(__file__)]:
+    paths = [*(_REPO / "scripts/colab").glob("*.py"), Path(__file__),
+             _REPO / resolve_job("oss-price-benchmark-expanded").script_or_module,
+             _REPO / "tests/test_oss_price_benchmark_expanded.py"]
+    for path in paths:
         source = path.read_bytes()
         assert not re.search(rb"/(?:home|Users)/[\w.-]+", source), path.name
         for size, fingerprint in blocked:
