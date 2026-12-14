@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.75.0](https://github.com/longsizhuo/openInvest/compare/v0.74.1...v0.75.0) (2026-12-14)
+
+
+### Features
+
+* **colab:** add Colab runner, Drive v3 backup, and MCP stdio bridge ([#664](https://github.com/longsizhuo/openInvest/issues/664)) ([255ff31](https://github.com/longsizhuo/openInvest/commit/255ff31a1c78fffdbe8093f23e83f545ae112c91))
+
 ## [0.74.1](https://github.com/longsizhuo/openInvest/compare/v0.74.0...v0.74.1) (2026-12-12)
 
 
