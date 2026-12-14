@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.75.1](https://github.com/longsizhuo/openInvest/compare/v0.75.0...v0.75.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **mcp:** use the roundtable owl across server tools and plugin surfaces ([d41c42f](https://github.com/longsizhuo/openInvest/commit/d41c42fcae4965ac3c6f3155b8cb6a8d6cf66d93))
+
 ## [0.75.0](https://github.com/longsizhuo/openInvest/compare/v0.74.1...v0.75.0) (2026-12-14)
 
 
