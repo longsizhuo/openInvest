@@ -46,6 +46,7 @@ CORE_WARM_SYMBOLS: tuple[str, ...] = (
 )
 _JSONL_STEM = "chronos_bolt_cache"
 _MANIFEST_FILE = "manifest.json"
+_MANIFEST_READ_RETRIES = 3
 _SAFE_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _NEGATIVE_TTL = timedelta(days=1)
 _TIMESTAMP_TOLERANCE_SECONDS = 1e-3
@@ -57,6 +58,10 @@ _CURRENCY = re.compile(r"[A-Za-z]{3}")
 
 class _UnusableHistory(ValueError):
     """Daily input could not qualify for inference."""
+
+
+class _MissingExportFile(ValueError):
+    """A file from a Chronos export is missing."""
 
 
 class ChronosLookup(NamedTuple):
@@ -97,13 +102,15 @@ def _cached(cache: MarketCache, symbol: str, at: datetime, *, bar_date: str | No
     # Keep invalidations visible beyond their retry windows so older bands cannot resurface.
     missing = cache.latest(_MISSING, sha256(symbol.encode()).hexdigest(), CHRONOS_REVISION,
                            at=at, include_expired=True)
+    record = cache.latest(_SOURCE, symbol, CHRONOS_REVISION, at=at, scope_prefix=bar_date,
+                          after=missing.stored_at if missing else None)
+    if record is not None:
+        return ChronosLookup("hit", record=record.value)
     if missing is not None:
         retry_at = missing.value.get("retry_at", missing.expires_at)
         if at.timestamp() < retry_at:
             return ChronosLookup("negative_hit", missing.value["reason"])
-    record = cache.latest(_SOURCE, symbol, CHRONOS_REVISION, at=at, scope_prefix=bar_date,
-                          after=missing.stored_at if missing else None)
-    return ChronosLookup("hit", record=record.value) if record else ChronosLookup("miss")
+    return ChronosLookup("miss")
 
 
 def lookup_chronos_risk(symbol: str, *, kind: str | None = None, as_of: datetime | None = None,
@@ -164,31 +171,48 @@ def export_chronos_cache(out_dir: Path, *, symbols=None) -> dict:
         (staged / jsonl_name).write_bytes(jsonl)
         (staged / _MANIFEST_FILE).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
         # Publish the data first so the manifest always points to a complete snapshot.
-        replace(staged / jsonl_name, out_dir / jsonl_name)
+        current_jsonl = out_dir / jsonl_name
+        replace(staged / jsonl_name, current_jsonl)
         replace(staged / _MANIFEST_FILE, out_dir / _MANIFEST_FILE)
-        for old_file in (*out_dir.glob(f"{_JSONL_STEM}.*.jsonl"), out_dir / f"{_JSONL_STEM}.jsonl"):
-            if old_file.name == jsonl_name:
+        # Directory scan errors need to propagate during cleanup.
+        for old_file in out_dir.iterdir():
+            if old_file == current_jsonl or not (
+                old_file.match(f"{_JSONL_STEM}.*.jsonl") or old_file.match(f"{_JSONL_STEM}.jsonl")
+            ):
                 continue
             try:
                 if S_ISREG(old_file.lstat().st_mode):
                     old_file.unlink()
-            except OSError:
-                pass
+            except FileNotFoundError:
+                continue
     return manifest
 
 
 def merge_chronos_cache(input_dir: Path, *, allowed_symbols=None) -> dict:
     """Verify the complete export before opening the cache for writes."""
-    manifest = json.loads(_read_export_file(input_dir / _MANIFEST_FILE).decode("utf-8"),
-                          parse_constant=_reject_json_constant)
-    if (not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int
-            or manifest["schema_version"] != 1 or manifest.get("source") != _SOURCE
-            or manifest.get("model_repo") != CHRONOS_REPO or manifest.get("model_revision") != CHRONOS_REVISION):
-        raise ValueError("invalid Chronos cache manifest schema, source, or model")
-    filename = manifest.get("jsonl_file")
-    if not isinstance(filename, str) or not _SAFE_FILENAME.fullmatch(filename):
-        raise ValueError("manifest jsonl_file must be a safe file name")
-    jsonl = _read_export_file(input_dir / filename)
+    manifest_path = input_dir / _MANIFEST_FILE
+    manifest_bytes = _read_export_file(manifest_path)
+    for attempt in range(_MANIFEST_READ_RETRIES + 1):
+        manifest = json.loads(manifest_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+        if (not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int
+                or manifest["schema_version"] != 1 or manifest.get("source") != _SOURCE
+                or manifest.get("model_repo") != CHRONOS_REPO or manifest.get("model_revision") != CHRONOS_REVISION):
+            raise ValueError("invalid Chronos cache manifest schema, source, or model")
+        filename = manifest.get("jsonl_file")
+        if not isinstance(filename, str) or not _SAFE_FILENAME.fullmatch(filename):
+            raise ValueError("manifest jsonl_file must be a safe file name")
+        try:
+            jsonl = _read_export_file(input_dir / filename)
+        except (_MissingExportFile, FileNotFoundError):
+            # A concurrent export can retire the JSONL after its manifest was read.
+            if attempt == _MANIFEST_READ_RETRIES:
+                raise
+            replacement = _read_export_file(manifest_path)
+            if replacement == manifest_bytes:
+                raise
+            manifest_bytes = replacement
+        else:
+            break
     if sha256(jsonl).hexdigest() != manifest.get("jsonl_sha256"):
         raise ValueError("Chronos cache JSONL SHA-256 does not match the manifest")
     lines = jsonl.splitlines()
@@ -215,7 +239,7 @@ def _read_export_file(path: Path) -> bytes:
             raise ValueError(f"{path.name} must be a regular file")
         return path.read_bytes()
     except (FileNotFoundError, NotADirectoryError) as exc:
-        raise ValueError(f"missing Chronos cache file: {path.name}") from exc
+        raise _MissingExportFile(f"missing Chronos cache file: {path.name}") from exc
 
 
 def _reject_json_constant(constant: str):
@@ -403,17 +427,32 @@ def _daily_closes(symbol):
         if not pd.api.types.is_float_dtype(dtype) and not pd.api.types.is_integer_dtype(dtype):
             raise _UnusableHistory("invalid_bars")
     prices = frame[columns].to_numpy(dtype=float, na_value=np.nan)
-    placeholders = np.isnan(prices).all(axis=1)
+    fp32 = np.finfo(np.float32)
+    missing_prices = np.isnan(prices)
+    present_prices = prices[~missing_prices]
+    if (not np.isfinite(present_prices).all()
+            or (present_prices < fp32.tiny).any() or (present_prices > fp32.max).any()):
+        raise _UnusableHistory("invalid_bars")
+
+    placeholders = missing_prices.all(axis=1)
     if "Volume" in frame:
         volume = frame["Volume"]
         placeholders &= (volume.isna() | volume.eq(0)).to_numpy(dtype=bool, na_value=False)
     if placeholders.sum() > max(5, int(len(frame) * 0.05)):
         raise _UnusableHistory("invalid_bars")
+
+    # Yahoo can report a completed session before publishing its closing prices.
+    if (not frame.empty and not placeholders[-1] and not missing_prices[-1].all()
+            and pd.isna(frame["Close"].iat[-1])
+            and ("Adj Close" not in frame or pd.isna(frame["Adj Close"].iat[-1]))):
+        frame = frame.iloc[:-1]
+        prices = prices[:-1]
+        placeholders = placeholders[:-1]
+
     keep = ~placeholders
     frame = frame.loc[keep]
     prices = prices[keep]
-    fp32 = np.finfo(np.float32)
-    if not np.isfinite(prices).all() or (prices < fp32.tiny).any() or (prices > fp32.max).any():
+    if not np.isfinite(prices).all():
         raise _UnusableHistory("invalid_bars")
     if frame.empty or frame.index[-1] <= cutoff:
         raise _UnusableHistory("no_daily_history")

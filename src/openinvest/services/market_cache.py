@@ -149,10 +149,7 @@ class MarketCache:
                                                   include_expired=True)
                 invalidated_at = None
                 if marker is not None:
-                    _, encoded, invalidated_at, expires_at = marker
-                    retry_at = json.loads(encoded).get("retry_at", expires_at)
-                    if retry_at is not None and stamp < retry_at:
-                        continue
+                    _, _, invalidated_at, _ = marker
                 candidate = self._select_visible_row(db, CHRONOS_SOURCE, subject, revision, stamp,
                                                      after=invalidated_at)
                 if candidate is None:

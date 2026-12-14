@@ -4,6 +4,7 @@ from contextlib import closing
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 import json
 import os
 import sqlite3
@@ -165,6 +166,70 @@ def test_warm_ignores_completed_holiday_placeholders(daily_market, fake_model, s
     assert len(inferred_close) == len(frame) - count
     assert inferred_close.index[-1].date().isoformat() == last_bar
     assert chronos_cache.lookup_chronos_risk(symbol).status == "hit"
+
+
+@pytest.mark.parametrize("missing_columns,expected_status", [
+    (["Close", "Adj Close"], "warmed"),
+    (["Close"], "negative_cached"),
+    (["Adj Close"], "negative_cached"),
+])
+def test_warm_checks_missing_closes_in_latest_session(daily_market, fake_model, missing_columns, expected_status):
+    _, tape, _ = daily_market
+    price = tape[0]["Close"]
+    frame = tape[0].assign(Open=price, High=price + 1, Low=price - 1, Volume=100)
+    frame.loc[frame.index[-1], missing_columns] = np.nan
+    tape[0] = frame
+
+    symbol = "0700.HK"
+    result = chronos_cache.warm_chronos_cache([symbol])[symbol]
+    if expected_status == "warmed":
+        assert result == {"status": "warmed", "last_closed_bar_date": frame.index[-2].date().isoformat()}
+        assert len(fake_model[0][0][0]) == len(frame) - 1
+    else:
+        assert result == {"status": "negative_cached", "reason": "invalid_bars"}
+        assert fake_model == []
+
+
+def test_warm_rejects_invalid_close_in_latest_session(daily_market, fake_model):
+    _, tape, _ = daily_market
+    price = tape[0]["Close"]
+    frame = tape[0].assign(Open=price, High=price + 1, Low=price - 1, Volume=100)
+    frame.loc[frame.index[-1], ["Close", "Adj Close"]] = (-1.0, np.nan)
+    tape[0] = frame
+
+    symbol = "0700.HK"
+    assert chronos_cache.warm_chronos_cache([symbol])[symbol] == {"status": "negative_cached", "reason": "invalid_bars"}
+    with pytest.raises(chronos_cache._UnusableHistory, match="^invalid_bars$"):
+        chronos_cache._daily_closes(symbol)
+    assert fake_model == []
+
+
+def test_warm_counts_latest_holiday_placeholder_toward_quota(daily_market, fake_model):
+    _, tape, _ = daily_market
+    frame = _bars(periods=481)
+    price = frame["Close"]
+    frame = frame.assign(Open=price, High=price + 1, Low=price - 1)
+    absent = frame.index[20:44].append(frame.index[-1:])
+    frame.loc[absent] = np.nan
+    frame["Volume"] = 100
+    frame.loc[absent, "Volume"] = 0
+    tape[0] = frame
+
+    symbol = "GC=F"
+    assert chronos_cache.warm_chronos_cache([symbol])[symbol] == {"status": "negative_cached", "reason": "invalid_bars"}
+    assert fake_model == []
+
+
+def test_warm_rejects_unsettled_close_before_the_latest_session(daily_market, fake_model):
+    _, tape, _ = daily_market
+    price = tape[0]["Close"]
+    frame = tape[0].assign(Open=price, High=price + 1, Low=price - 1, Volume=100)
+    frame.loc[frame.index[-2:], "Close"] = np.nan
+    tape[0] = frame
+
+    symbol = "510300.SS"
+    assert chronos_cache.warm_chronos_cache([symbol])[symbol] == {"status": "negative_cached", "reason": "invalid_bars"}
+    assert fake_model == []
 
 
 @pytest.mark.parametrize("count,columns,price,volume", [
@@ -381,6 +446,87 @@ def test_successful_reexport_cleans_up_unused_snapshot_files(cache_export):
     assert other.read_bytes() == b"unrelated"
 
 
+@pytest.mark.parametrize("operation", ["iterdir", "lstat", "unlink"])
+def test_export_propagates_snapshot_cleanup_permission_error(cache_export, monkeypatch, operation):
+    directory, previous = cache_export
+    old_jsonl = directory / previous["jsonl_file"]
+    failing_path = directory if operation == "iterdir" else old_jsonl
+    original = getattr(Path, operation)
+
+    def deny_cleanup(path, *args, **kwargs):
+        if path == failing_path:
+            raise PermissionError("fixture old snapshot cleanup denied")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as cleanup:
+        cleanup.setattr(Path, operation, deny_cleanup)
+        with pytest.raises(PermissionError, match="fixture old snapshot cleanup denied"):
+            chronos_cache.export_chronos_cache(directory, symbols=["AAA"])
+
+    published = json.loads((directory / "manifest.json").read_bytes())
+    assert published["symbols"] == ["AAA"]
+    assert (directory / published["jsonl_file"]).is_file()
+    assert old_jsonl.is_file()
+
+
+def test_merge_rereads_manifest_when_reexport_removes_the_old_jsonl(cache_export, monkeypatch, tmp_path):
+    directory, previous = cache_export
+    manifest_path = directory / "manifest.json"
+    old_jsonl = directory / previous["jsonl_file"]
+    source = market_cache.MarketCache().path.parent
+    read_bytes = Path.read_bytes
+    file_lock = chronos_cache._file_lock
+    reads = []
+    replacement = None
+
+    def deny_input_lock(_path):
+        raise PermissionError("fixture merge input is read-only")
+
+    def reexport_before_open(path):
+        nonlocal replacement
+        if path.parent == directory:
+            reads.append(path)
+        if path == old_jsonl:
+            with monkeypatch.context() as writer:
+                writer.setenv("OPENINVEST_SHARED_CACHE_DIR", str(source))
+                writer.setattr(chronos_cache, "_file_lock", file_lock)
+                replacement = chronos_cache.export_chronos_cache(directory, symbols=["AAA"])
+            assert not old_jsonl.exists()
+        return read_bytes(path)
+
+    monkeypatch.setenv("OPENINVEST_SHARED_CACHE_DIR", str(tmp_path / "target"))
+    monkeypatch.setattr(chronos_cache, "_file_lock", deny_input_lock)
+    monkeypatch.setattr(Path, "read_bytes", reexport_before_open)
+    result = chronos_cache.merge_chronos_cache(directory)
+
+    assert replacement is not None
+    assert reads == [manifest_path, old_jsonl, manifest_path, directory / replacement["jsonl_file"]]
+    assert result == {"merged": 1, "skipped_stale": 0, "skipped_invalidated": 0, "total_rows": 1, "symbols": ["AAA"]}
+    [row] = _read_rows(directory, replacement)
+    assert chronos_cache.lookup_chronos_risk("AAA").record == row["value"]
+
+
+def test_merge_reports_missing_jsonl_when_manifest_is_unchanged(cache_export, monkeypatch, tmp_path):
+    directory, manifest = cache_export
+    old_jsonl = directory / manifest["jsonl_file"]
+    old_jsonl.unlink()
+    read_export_file = chronos_cache._read_export_file
+    reads = []
+
+    def track_read(path):
+        reads.append(path)
+        return read_export_file(path)
+
+    monkeypatch.setenv("OPENINVEST_SHARED_CACHE_DIR", str(tmp_path / "target"))
+    monkeypatch.setattr(chronos_cache, "_read_export_file", track_read)
+    with pytest.raises(ValueError, match="missing Chronos cache file") as error:
+        chronos_cache.merge_chronos_cache(directory)
+
+    assert str(error.value) == f"missing Chronos cache file: {old_jsonl.name}"
+    assert reads == [directory / "manifest.json", old_jsonl, directory / "manifest.json"]
+    assert not market_cache.MarketCache().path.exists()
+
+
 def test_lookup_export_and_merge_prefer_the_latest_bar_over_a_later_backfill(
     tmp_path, daily_market, fake_model, monkeypatch,
 ):
@@ -535,6 +681,50 @@ def test_merge_accepts_lower_scope_after_invalidation(tmp_path, daily_market, fa
     assert restored.status == "hit" and restored.record == row["value"]
     assert lookup("AAA", as_of=old_at) == old
     assert chronos_cache.merge_chronos_cache(directory)["skipped_stale"] == 1
+
+
+def test_merge_refill_is_visible_during_negative_retry_window(tmp_path, daily_market, fake_model, monkeypatch):
+    now, tape, _ = daily_market
+    warm = chronos_cache.warm_chronos_cache
+    lookup = chronos_cache.lookup_chronos_risk
+    symbol = "GC=F"
+    original_at = now[0]
+    assert warm([symbol])[symbol]["status"] == "warmed"
+    original = lookup(symbol)
+    assert original.status == "hit"
+
+    invalidated_at = original_at + timedelta(hours=1)
+    now[0] = invalidated_at
+    tape[0] = pd.DataFrame()
+    assert warm([symbol])[symbol] == {"status": "negative_cached", "reason": "no_daily_history"}
+
+    now[0] = invalidated_at + timedelta(hours=1)
+    directory = tmp_path / "refill"
+    with monkeypatch.context() as source:
+        source.setenv("OPENINVEST_SHARED_CACHE_DIR", str(tmp_path / "source"))
+        tape[0] = _bars("2026-12-04")
+        assert warm([symbol])[symbol] == {"status": "warmed", "last_closed_bar_date": "2026-12-04"}
+        manifest = chronos_cache.export_chronos_cache(directory)
+    [row] = _read_rows(directory, manifest)
+    assert row["stored_at"] == now[0].timestamp()
+    assert chronos_cache.merge_chronos_cache(directory)["merged"] == 1
+
+    now[0] = invalidated_at + timedelta(hours=2)
+    marker = market_cache.MarketCache().latest(
+        "chronos_bolt_missing", sha256(symbol.encode()).hexdigest(), chronos_cache.CHRONOS_REVISION,
+        at=now[0], include_expired=True,
+    )
+    assert marker.stored_at == invalidated_at.timestamp()
+    assert marker.value["retry_at"] == (invalidated_at + timedelta(hours=24)).timestamp()
+    blocked = lookup(symbol, as_of=invalidated_at + timedelta(minutes=30))
+    assert blocked.summary() == {"status": "negative_hit", "reason": "no_daily_history"}
+    assert lookup(symbol, as_of=original_at) == original
+    restored = lookup(symbol, as_of=now[0])
+    assert restored.status == "hit" and restored.record == row["value"]
+    reexport_dir = tmp_path / "reexported-refill"
+    reexported = chronos_cache.export_chronos_cache(reexport_dir)
+    assert reexported["symbols"] == [symbol] and reexported["row_count"] == 1
+    assert _read_rows(reexport_dir, reexported) == [row]
 
 
 def test_merge_refill_keeps_the_pre_invalidation_hit(tmp_path, daily_market, fake_model, monkeypatch):
@@ -977,15 +1167,22 @@ def test_merge_rolls_back_the_batch_and_raises_if_sqlite_fails(cache_export, dai
     assert cache.get("equibles_prices", "AAA") == {"fixture": True}
 
 
-def test_cli_warms_public_symbols_and_skips_non_listings(daily_market, fake_model, capfd):
+def test_cli_warms_public_symbols_and_skips_non_listings(daily_market, fake_model, capfd, tmp_path):
     from openinvest.cli import build_parser
 
     _, _, fetches = daily_market
-    args = build_parser().parse_args(["research-cache", "warm", "--symbols", "AAA", "FUND:110020", "BBB"])
+    directory = tmp_path / "export"
+    args = build_parser().parse_args([
+        "research-cache", "warm", "--symbols", "AAA", "FUND:110020", "BBB",
+        "--export-dir", str(directory),
+    ])
     args.func(args)
-    out = json.loads(capfd.readouterr().out)["chronos_bolt"]
+    result = json.loads(capfd.readouterr().out)
+    out = result["chronos_bolt"]
     assert out["AAA"]["status"] == out["BBB"]["status"] == "warmed"
     assert out["FUND:110020"] == {"status": "negative_cached", "reason": "no_daily_history"}
+    assert result["export"]["row_count"] == 2 and result["export"]["symbols"] == ["AAA", "BBB"]
+    assert (directory / "manifest.json").is_file()
     assert fetches == ["AAA", "BBB"] and len(fake_model) == 2
 
 
@@ -1032,13 +1229,26 @@ def test_cli_core50_warms_with_one_model_and_supports_export_and_merge(daily_mar
     assert chronos_cache.lookup_chronos_risk("BRK.B").status == "hit"
 
 
-@pytest.mark.parametrize("partial,second_status", [(False, "warmed"), (True, "unavailable")])
-def test_cli_warm_fails_and_skips_export_when_partial_policy_disallows_it(monkeypatch, tmp_path, capfd, partial, second_status):
+@pytest.mark.parametrize(
+    ("partial", "first_status", "second_status"),
+    [
+        (False, "unavailable", "warmed"),
+        (True, "unavailable", "unavailable"),
+        (False, "negative_cached", "negative_cached"),
+        (True, "negative_cached", "negative_cached"),
+        (True, "unavailable", "negative_cached"),
+    ],
+)
+def test_cli_warm_fails_and_skips_export_when_partial_policy_disallows_it(
+    monkeypatch, tmp_path, capfd, partial, first_status, second_status,
+):
     from openinvest.cli import build_parser
+
+    results = {"AAA": {"status": first_status}, "BBB": {"status": second_status}}
 
     def warm(symbols, *, device):
         assert symbols == ["AAA", "BBB"] and device == "cpu"
-        return {"AAA": {"status": "unavailable"}, "BBB": {"status": second_status}}
+        return results
 
     monkeypatch.setattr(chronos_cache, "warm_chronos_cache", warm)
     directory = tmp_path / "export"
@@ -1048,8 +1258,9 @@ def test_cli_warm_fails_and_skips_export_when_partial_policy_disallows_it(monkey
     args = build_parser().parse_args(argv)
     with pytest.raises(SystemExit) as error:
         args.func(args)
-    assert error.value.code == 1 and not directory.exists()
-    assert json.loads(capfd.readouterr().out)["chronos_bolt"]["AAA"]["status"] == "unavailable"
+    assert error.value.code == 1
+    assert not directory.exists()
+    assert json.loads(capfd.readouterr().out) == {"chronos_bolt": results}
 
 
 def test_cli_warm_requires_symbols_or_preset(capfd):

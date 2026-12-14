@@ -161,8 +161,9 @@ def cmd_warm_research_cache(args: argparse.Namespace) -> None:
     symbols = list(selected.values())
     results = warm_chronos_cache(symbols, device=args.device)
     output = {"chronos_bolt": results}
+    usable = sum(result["status"] in ("warmed", "hit") for result in results.values())
     unavailable = sum(result["status"] == "unavailable" for result in results.values())
-    if unavailable and (not args.allow_partial or unavailable == len(results)):
+    if usable == 0 or (unavailable and not args.allow_partial):
         _print_json(output)
         raise SystemExit(1)
     if args.export_dir is not None:
