@@ -656,6 +656,28 @@ def radar_brief(
         top_k=top_k,
     )
 
+
+@_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False))
+@_ledger_errors
+def discover_supply_chain(
+    theme: Annotated[str, Field(min_length=1, max_length=200, description="Supply-chain theme to search in SEC filings.")],
+    exclude_watchlist: Annotated[bool, Field(strict=True)] = True,
+    max_candidates: Annotated[int, Field(strict=True, ge=1, le=25)] = 10,
+    as_of: Annotated[Optional[str], Field(
+        description="Eastern filing date (inclusive) or ISO timestamp with a time zone (completed Eastern filing days)."
+    )] = None,
+) -> Dict[str, Any]:
+    """Find US-listed candidates with SEC filing evidence and a handoff to the four-role committee.
+
+    When candidates are found, attempts to append a local audit snapshot to db/supply-chain-discovery.sqlite3.
+    Requires OPENINVEST_SEC_USER_AGENT with an application identifier and a monitored contact email address.
+    """
+    _check_advisory()
+    from openinvest.services.supply_chain_discovery import discover_supply_chain as discover
+
+    return discover(theme, exclude_watchlist=exclude_watchlist, max_candidates=max_candidates, as_of=as_of)
+
+
 @_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
 def record_execution(
     decision_id: Annotated[str, Field(description="Decision UUID, or an unambiguous legacy <date>/<symbol>.")],

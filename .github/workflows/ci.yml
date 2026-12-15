@@ -140,6 +140,7 @@ jobs:
           uv run python -c "import openinvest.core.decision_evidence, openinvest.core.evidence_eligibility, openinvest.core.evaluation_protocol, openinvest.core.learning_control, openinvest.core.rule_audit; import openinvest.services.review_plans, openinvest.services.decision_quality, openinvest.services.restore_guard, openinvest.services.integrity_status, openinvest.services.event_replication, openinvest.services.news_identity, openinvest.services.operational_recovery; import openinvest.jobs.learning_review"
           uv run python -c "from openinvest.core.committee import parse_cio_memo, AGENT_UNAVAILABLE_MARKER"
           uv run python -c "import openinvest.services.bank_cost_opportunity, openinvest.services.jd_gold_quote, openinvest.services.native_bank_calendar"
+          uv run python -c "import openinvest.services.supply_chain_discovery"
           uv run python -c "import openinvest.jobs.sentinel_market_data, openinvest.utils.market_transport, openinvest.core.historical_decision"
           uv run python -c "import openinvest.services.notification_signals, openinvest.services.review_plan_conditions, openinvest.services.review_plan_delivery"
           uv run python -c "from openinvest.core.committee.evidence import cio_source_context; from openinvest.core.committee.account_claims import unsupported_account_claims"
