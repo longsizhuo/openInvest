@@ -28,6 +28,10 @@ _JOBS = {
             False, "L4", False, "research-models", "Benchmark open price models against a frozen dataset.",
         ),
         ColabJobSpec(
+            "oss-price-benchmark-expanded", "models", "scripts/research/oss_price_benchmark_expanded.py",
+            False, "L4", False, "research-models", "Benchmark open price models across expanded multi-market symbols.",
+        ),
+        ColabJobSpec(
             "finbert-news-replay", "models", "scripts/research/finbert_news_replay.py",
             False, "L4", False, "finbert", "Replay news sentiment with FinBERT.",
         ),
