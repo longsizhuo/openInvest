@@ -1,6 +1,9 @@
 <div align="center">
 
-<img width="120" height="120" alt="owl-02-lineart-gold" src="https://github.com/user-attachments/assets/e4c1efa0-026a-4777-ae62-48b9b0be435c" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="plugin/assets/icon-dark.png">
+  <img width="120" height="120" alt="OpenInvest 圆桌雪鸮" src="plugin/assets/icon.png">
+</picture>
 
 # openInvest
 
