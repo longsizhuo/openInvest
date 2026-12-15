@@ -75,6 +75,7 @@ class CommitteeReport:
     cio_model_memo: str = ""
     research_view: dict | None = None
     news_reaction: dict | None = None
+    intel_context: Dict[str, str] = field(default_factory=dict)
 
     def to_cio_brief(self) -> str:
         """组装给 CIO 看的输入 - 含 cross-challenge round 后的调整"""
@@ -107,6 +108,9 @@ class CommitteeReport:
             lines.append(
                 f"\n=== MARKET SENTIMENT 表盘 (区分当前观测、历史参考与未知) ===\n{self.sentiment_brief}"
             )
+        cio_intel = (self.intel_context or {}).get("cio")
+        if cio_intel:
+            lines.append(f"\n{cio_intel}")
         lines.extend([
             "\n=== ROUND 1 (独立陈述) ===",
             f"\n--- QUANT ---\n{self.quant_view}",
@@ -160,6 +164,7 @@ def run_committee(
     market_reference=None,
     forecast_evaluation=None,
     named_gold_close=None,
+    intel_context: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """对单个资产跑 Macro + Quant/Risk 多轮辩论 + CIO
 
@@ -213,6 +218,7 @@ def run_committee(
         valuation_brief=valuation_brief,
         regime_brief=regime_brief,
         analysis_as_of=cutoff,
+        intel_context=dict(intel_context or {}),
         source_macro_data=source_macro_data,
         source_event_brief=source_event_brief,
         historical_qualification=historical_qualification or {},
@@ -294,6 +300,9 @@ def run_committee(
         f"{sentiment_section}"
         f"请按 Quant Analyst 格式输出技术信号。{research_block}"
     )
+    quant_intel = (intel_context or {}).get("quant")
+    if quant_intel:
+        quant_input_r1 += f"\n\n{quant_intel}"
     from openinvest.core.committee.evidence import (
         execution_constraints_context, risk_market_handoff, risk_opening_context, risk_rebuttal_context,
     )
@@ -313,6 +322,9 @@ def run_committee(
         quant_input_r1 += market_question
         risk_input_r1 += market_question
     risk_input_r1 += research_block
+    risk_intel = (intel_context or {}).get("risk")
+    if risk_intel:
+        risk_input_r1 += f"\n\n{risk_intel}"
     if market_reference:
         from openinvest.services.position_facts import market_reference_context
         risk_input_r1 += '\n\n' + market_reference_context(market_reference)

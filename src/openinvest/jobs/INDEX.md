@@ -1,7 +1,7 @@
 # Jobs Index
 
 仿 OpenClaw 的 cron 任务索引。每个任务一份 YAML 配置 + 一个 Python entry。
-**以 `jobs/*.yml` 为准**（`python -m openinvest.scheduler.runner --list` 列出的就是这 13 个）；
+**以 `jobs/*.yml` 为准**（`python -m openinvest.scheduler.runner --list` 列出的就是这 14 个）；
 本表与 yml 不一致时改本表。
 
 ## 调度时间总览（Asia/Shanghai）
@@ -10,7 +10,8 @@
 |-----|---------|------|------|-------|
 | `backup` | **是** | 每天 03:30 | `30 3 * * *` | `jobs.backup:run` |
 | `verdict_review` | **是** | 每天 02:00 | `0 2 * * *` | `jobs.verdict_review:run` |
-| `event_watch` | **是** | 北京 0-2、8-23 点每 30 分钟 | `*/30 0-2,8-23 * * *`（config `event.watch_schedule` 可覆盖） | `jobs.event_watch:run` |
+| `kb_sync` | **是** | 每天 03:15 | `15 3 * * *` | `jobs.kb_sync:run` |
+| `event_watch` | 否（已全量切换至 `intel.mode: kb_and_radar` + TrendRadar） | 北京 0-2、8-23 点每 30 分钟 | `*/30 0-2,8-23 * * *`（config `event.watch_schedule` 可覆盖） | `jobs.event_watch:run` |
 | `price_sentinel` | **是** | 同窗口每 5 分钟 | `*/5 0-2,8-23 * * *`（config `event.sentinel_schedule` 可覆盖） | `jobs.price_sentinel:run` |
 | `job_watchdog` | **是** | 每小时第 7 分钟 | `7 * * * *` | `jobs.job_watchdog:run` |
 | `fund_confirm` | **是**（没有在途单时几毫秒返回，不联网） | 工作日 21:00-23:30 每 30 分钟 | `0,30 21-23 * * mon-fri` | `jobs.fund_confirm:run` |

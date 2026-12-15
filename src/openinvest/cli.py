@@ -70,6 +70,7 @@ from openinvest.skill_cmds.lifecycle_cmds import *  # noqa: E402,F401,F403
 from openinvest.skill_cmds.config_cmds import *  # noqa: E402,F401,F403
 from openinvest.skill_cmds.maintenance_cmds import *  # noqa: E402,F401,F403
 from openinvest.skill_cmds.service_cmds import *  # noqa: E402,F401,F403
+from openinvest.skill_cmds.intel_cmds import *  # noqa: E402,F401,F403
 
 
 # ---------- main ----------
@@ -634,6 +635,61 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--recall", metavar="SYMBOL",
                    help="只测 event_store.recall(SYMBOL)，不抓新源")
     p.set_defaults(func=cmd_event_check)
+
+    p = sub.add_parser(
+        "kb",
+        help="OKF 知识库 Wiki（memory/kb/）：export 编译 / sync qmd 索引 / search 检索 / ingest 入库 / lint 校验",
+    )
+    kb_sub = p.add_subparsers(dest="kb_action", required=True)
+    kb_exp = kb_sub.add_parser("export", help="将 ledger / decisions / reviews / interventions 编译进 memory/kb/")
+    kb_exp.add_argument("--include-unverified", action="store_true", help="包含 audit_only 未认证准确率页")
+    kb_exp.set_defaults(func=cmd_kb)
+
+    kb_sync = kb_sub.add_parser("sync", help="用 qmd 建立/更新 memory/kb/ 索引（未安装时返回提示）")
+    kb_sync.add_argument("--embed", action="store_true", help="同步运行 qmd embed 生成向量")
+    kb_sync.set_defaults(func=cmd_kb)
+
+    kb_search = kb_sub.add_parser("search", help="混合检索知识库 Wiki（支持角色隔离）")
+    kb_search.add_argument("query", help="检索关键词")
+    kb_search.add_argument("--symbol", dest="symbols", action="append", help="按标的过滤（可多次传入）")
+    kb_search.add_argument("--role", choices=["macro", "quant", "risk", "cio"], help="按 4 角色隔离视图过滤")
+    kb_search.add_argument("--top-k", type=int, help="返回条数上限")
+    kb_search.add_argument("--no-qmd", action="store_true", help="跳过 qmd CLI，仅用本地确定性打分")
+    kb_search.set_defaults(func=cmd_kb)
+
+    kb_ing = kb_sub.add_parser("ingest", help="将研报/主题笔记/复盘教训写入 memory/kb/")
+    kb_ing.add_argument("--title", required=True, help="页面标题")
+    kb_ing.add_argument("--content", help="正文 Markdown 内容")
+    kb_ing.add_argument("--file", help="从本地文件读取正文 Markdown")
+    kb_ing.add_argument("--doc-type", default="kb-report",
+                        choices=["kb-ticker", "kb-accuracy", "kb-lesson", "kb-report", "kb-theme"])
+    kb_ing.add_argument("--symbol", dest="symbols", action="append", help="关联标的（可多次传入）")
+    kb_ing.add_argument("--tag", dest="tags", action="append", help="标签（可多次传入）")
+    kb_ing.add_argument("--visibility", default="public_asset",
+                        choices=["public_macro", "public_asset", "private_portfolio"])
+    kb_ing.add_argument("--published-at", help="发布时间（ISO 8601）")
+    kb_ing.add_argument("--source-url", default="", help="来源 URL")
+    kb_ing.set_defaults(func=cmd_kb)
+
+    kb_lint = kb_sub.add_parser("lint", help="校验 memory/kb/ 的 OKF frontmatter 与链接完整性")
+    kb_lint.set_defaults(func=cmd_kb)
+
+    p = sub.add_parser(
+        "radar",
+        help="TrendRadar 热点雷达只读适配：brief 聚合+私库交叉打分 / status 查看配置与数据源状态",
+    )
+    radar_sub = p.add_subparsers(dest="radar_action", required=True)
+    r_brief = radar_sub.add_parser("brief", help="拉取 TrendRadar + calendar.yml 热点简报并按需私库打分")
+    r_brief.add_argument("--symbol", dest="symbols", action="append", help="按标的过滤（可多次传入）")
+    r_brief.add_argument("--role", choices=["macro", "quant", "risk", "cio"], help="按 4 角色隔离视图过滤")
+    r_brief.add_argument("--public-only", action="store_true", help="跳过私库持仓/策略交叉打分")
+    r_brief.add_argument("--window-hours", type=int, help="回看时间窗口（小时）")
+    r_brief.add_argument("--top-k", type=int, help="返回主题上限")
+    r_brief.add_argument("--trendradar-path", help="覆盖 TrendRadar SQLite 路径或目录")
+    r_brief.set_defaults(func=cmd_radar)
+
+    r_status = radar_sub.add_parser("status", help="查看 intel 配置、TrendRadar DB 与 qmd 状态")
+    r_status.set_defaults(func=cmd_radar)
 
     p = sub.add_parser(
         "config",

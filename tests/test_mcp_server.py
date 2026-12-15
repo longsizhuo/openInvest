@@ -31,6 +31,8 @@ EXPECTED_TOOLS = {
     "set_allocations", "track_asset", "untrack_asset",
     # 新闻源管理（用户级额外源，顾问模式放行——只动本实例 rss_feeds.yml）
     "news_sources", "add_news_source", "remove_news_source",
+    # 知识库 Wiki & TrendRadar 热点雷达
+    "kb_search", "kb_ingest_note", "radar_brief",
 }
 
 
@@ -110,6 +112,7 @@ READONLY_TOOLS = {
     "doctor", "quality_status", "status", "strategy", "history", "live_prices", "what_if", "discipline",
     "performance", "correlate", "portfolio_brief",
     "decisions", "explain_decision", "news_sources", "rebalance_plan", "user_action_plan", "user_alpha_scoreboard",
+    "kb_search", "radar_brief",
 }
 # destructive 桶：动钱 4 件 + 账本活动 4 件（动现金 / 改持仓数量与成本）+ 场外基金两段式 3 件 + untrack_asset / remove_news_source（删配置条目，client 该弹确认）
 MONEY_TOOLS = {"buy", "sell", "deposit", "withdraw", "record_existing_position", "record_balance_observation",

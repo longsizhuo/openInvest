@@ -69,7 +69,7 @@ openInvest 有三个调用层，每层服务不同对象：
 
 ### Shared Input Loaders（单一可信源）
 
-加新的 cross-entry 参数（如 `event_brief`, `sentiment_brief`, `prior_insights`）时**只改 Orchestrator**：
+加新的 cross-entry 参数（如 `event_brief`, `sentiment_brief`, `prior_insights`, `intel_bundle`）时**只改 Orchestrator**：
 
 1. `core/runner/session.py:run_committee_session()` 加内部步骤读 loader（或加 `<name>_override` kwarg）
 2. `core/runner/loaders.py:load_<name>()` 实现 IO 读取 + graceful 退化空字符串
@@ -77,6 +77,12 @@ openInvest 有三个调用层，每层服务不同对象：
 4. `tests/test_committee_contract.py:test_run_committee_session_*` 加 SENTINEL 测试守
 
 **三个 entry 不需要改任何代码** — session 改完三路径自动同步。
+
+### 情报与知识库会话层（`intel.mode`，默认 `kb_and_radar`）
+
+- **单源加载**：Direct（`core/runner/session.py:run_committee_session` / `run_committee_for_symbol`）与 Coordinator（`core/runner/coordinator.py:prepare_committee_brief`）均通过 `core/runner/loaders.py:load_intel_bundle` 获取四角色隔离上下文；默认 `intel.mode = "kb_and_radar"`（支持 `kb_only` / `radar_only` / `none` / `legacy` 消融切换，可经 `openinvest config --set intel.mode ...` 或 `INVEST_INTEL_MODE` 调整）。
+- **四角色信息隔离**：`calc/intel_radar.py:filter_for_role` 强制 Macro 仅见 `public_macro` KB 与宏观公开雷达（剥离私库字段）、Quant 仅见当前标的 `public_asset` KB（排除 `kb-lesson`/`kb-accuracy`）与硬事件 `calendar`、Risk 见教训/实证准确率/标的页与风险/异动/日历雷达、CIO 综合全部合资格切片与带 `assessed_relevance_not_a_trade_instruction` 标记的私库交叉打分。
+- **合规与前视红线**：KB 导出/检索严格受 `Eligibility` 与顾问模式（`INVEST_ADVISORY_MODE=1` 屏蔽 `private_portfolio`）门控；回测通过 `scripts/backtest_committee.py` 强制 `as_of <= decision_date`、`backtest_cutoff <= 2024-06-30` 及 `use_qmd=False`。
 
 ### 机器强制（不靠记忆）
 
@@ -153,11 +159,14 @@ openInvest 有三个调用层，每层服务不同对象：
 ```
 skills/invest/SKILL.md             agent 触发指引（写"agent 怎么用"，不是"用户怎么用"）
 src/openinvest/cli.py              CLI 入口（console script `openinvest`；旧 scripts/skill.py 是兼容 shim）
-src/openinvest/skill_cmds/         skill 各 cmd 实现子包（_helpers/analysis/committee/portfolio/lifecycle/config）
+src/openinvest/skill_cmds/         skill 各 cmd 实现子包（_helpers/analysis/committee/portfolio/lifecycle/config/intel_cmds）
 src/openinvest/connectors/web_api/ FastAPI 端点包（**deprecated**，只服务 remote hub 模式）；不再新增端点
 src/openinvest/connectors/mcp_server.py  MCP adapter（工具集以 `tests/test_mcp_server.py` 快照为准；stdio 默认 / `--http` remote streamable-HTTP，console script `openinvest-mcp`）
 src/openinvest/core/portfolio_manager.py 持仓 façade，with_portfolio_tx fcntl 锁
-src/openinvest/calc/               计算层 T0（纯计算，域中立；禁 IO，机器强制见 ADR-026；旧路径留 façade）
+src/openinvest/calc/               计算层 T0（纯计算，域中立；禁 IO，机器强制见 ADR-026；含 `intel_radar.py` 四角色隔离与交叉打分；旧路径留 façade）
+src/openinvest/services/kb_export.py     OKF 知识库 Wiki（`memory/kb/`）编译器 + `@tobilu/qmd` 混合检索与确定性回测 fallback
+src/openinvest/services/radar_adapter.py TrendRadar 只读 SQLite + `memory/kb/calendar.yml` 适配与私库交叉打分
+src/openinvest/jobs/kb_sync.py     每日定时编译 `memory/kb/` + 校验 + `qmd` 索引同步（替代默认停用的 `event_watch`）
 src/openinvest/core/committee/     委员会编排（包：agent_io/cio_parse/views/loaders/debate/persist + __init__ façade）
 src/openinvest/core/decision_ledger.py   决策账本读时 join（issue #133 Decision 9）
 src/openinvest/db/trades_db.py     内部账本 SQLite WAL（不连真实支付；数据文件在仓库根 db/）

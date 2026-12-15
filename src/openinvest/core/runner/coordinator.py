@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 from openinvest.core.runner.event_brief import resolve_event_brief_multi
 from openinvest.core.runner.loaders import (
     add_bank_entry_brief, add_bank_plan_trigger_evidence, add_gold_reference_history, append_event_stance_line,
-    add_jd_gold_market_quote, add_named_gold_close, add_private_bank_cost_review, load_committee_history, load_committee_research, load_market_reference, load_named_gold_close,
+    add_jd_gold_market_quote, add_named_gold_close, add_private_bank_cost_review, load_committee_history, load_committee_research, load_intel_bundle, load_market_reference, load_named_gold_close,
     add_news_reaction, load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief,
 )
 from openinvest.services.analysis_targets import committee_target
@@ -98,7 +98,8 @@ def _load_brief_facts(symbol: str) -> Optional[Dict[str, Any]]:
 
 def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str = "",
                             research_bundle_ref: dict | None = None, research_as_of: datetime | None = None,
-                            jawz_as_of: str | None = None) -> Dict[str, Any]:
+                            jawz_as_of: str | None = None,
+                            intel_mode_override: Optional[str] = None) -> Dict[str, Any]:
     """输出 Investment Committee brief — 含项目原生 prompt + 用户上下文，给 Claude 扮演 4 角色
 
     返回自包含 dict（brief + 6 段 prompt 全内联），coordinator 的 4 个 subagent
@@ -227,9 +228,19 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     market = add_bank_plan_trigger_evidence(market, existing_plans)
     market = add_gold_reference_history(market, symbol, df_target, pm.store, fetch=get_history_data)
     portfolio_summary += existing_plans
+    from openinvest.core.config import load_config as _load_cfg
+    _effective_intel_mode = str(
+        intel_mode_override if intel_mode_override is not None else _load_cfg().intel.mode or "legacy"
+    ).strip().lower()
+    intel_bundle = load_intel_bundle(
+        target["symbol"],
+        mode=_effective_intel_mode,
+        pm=pm,
+    )
+
     from openinvest.core.evidence_eligibility import model_scope
     with model_scope(f"{provider}:{model or 'unknown'}"):
-        insights = load_prior_insights(target, pm)
+        insights = "" if _effective_intel_mode != "legacy" else load_prior_insights(target, pm)
 
     # 2026-06-11 漂移修复（coordinator 防御链对齐）: direct 路径在 service layer
     # 加载的确定性事实块，coordinator 路径此前没产出 —— CIO 看不到 VALUATION/
@@ -242,7 +253,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     # （EVENT_STANCE 行 + Macro 的盘中事件上下文），同标的 Direct/cron 却看得到。
     # 召回与 Direct `run_committee SYM`（session symbols=[SYM] → multi recall）同源；
     # events.db 空 / RAG 关 / 任何失败 → ""（插件无 cron 场景），各段自动跳过。
-    event_brief = resolve_event_brief_multi([target["symbol"]])
+    event_brief = "" if _effective_intel_mode != "legacy" else resolve_event_brief_multi([target["symbol"]])
     sentiment_brief = append_event_stance_line(
         load_sentiment_brief(event_brief), event_brief, target["symbol"],
         tracks=target.get("tracks"),
@@ -342,13 +353,21 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     from openinvest.core.committee.scenarios import market_citation_prompt
     citation_sources = market_citation_catalog(facts)
     citation_context = market_citation_prompt(citation_sources)
+    _macro_intel = intel_bundle["roles"].get("macro", "")
+    _quant_intel = intel_bundle["roles"].get("quant", "")
+    _risk_intel = intel_bundle["roles"].get("risk", "")
+    _cio_intel = intel_bundle["roles"].get("cio", "")
+    facts["intel_mode"] = intel_bundle["mode"]
+    facts["kb_doc_ids"] = list(intel_bundle["kb_doc_ids"])
+    facts["radar_topic_ids"] = list(intel_bundle["radar_topic_ids"])
+
     prompts = {
-        "macro_strategist": build_macro_strategist_prompt()+f"\n\nANALYSIS_AS_OF: {analysis_as_of}",
-        "quant_round1": build_quant_prompt(target, "opening") + research_block,
-        "risk_round1": build_risk_officer_prompt(target, "opening")+"\n\n"+constraints+"\n\n"+position_context + research_block,
-        "quant_round2_after_risk": build_quant_prompt(target, "rebuttal") + research_block,
-        "risk_round2_after_quant": build_risk_officer_prompt(target, "rebuttal")+"\n\n"+constraints+"\n\n"+position_context + research_block,
-        "cio": build_cio_prompt(target) + "\n\n" + source_context+"\n\n"+constraints+"\n\n"+position_context+scenario_context+citation_context + research_block,
+        "macro_strategist": build_macro_strategist_prompt()+f"\n\nANALYSIS_AS_OF: {analysis_as_of}" + (f"\n\n{_macro_intel}" if _macro_intel else ""),
+        "quant_round1": build_quant_prompt(target, "opening") + research_block + (f"\n\n{_quant_intel}" if _quant_intel else ""),
+        "risk_round1": build_risk_officer_prompt(target, "opening")+"\n\n"+constraints+"\n\n"+position_context + research_block + (f"\n\n{_risk_intel}" if _risk_intel else ""),
+        "quant_round2_after_risk": build_quant_prompt(target, "rebuttal") + research_block + (f"\n\n{_quant_intel}" if _quant_intel else ""),
+        "risk_round2_after_quant": build_risk_officer_prompt(target, "rebuttal")+"\n\n"+constraints+"\n\n"+position_context + research_block + (f"\n\n{_risk_intel}" if _risk_intel else ""),
+        "cio": build_cio_prompt(target) + "\n\n" + source_context+"\n\n"+constraints+"\n\n"+position_context+scenario_context+citation_context + research_block + (f"\n\n{_cio_intel}" if _cio_intel else ""),
     }
     if comparison := allocation_review(symbol, facts["low_price"], research):
         prompts["cio"] += "\nALLOCATION_REVIEW_JSON: " + json.dumps(comparison, ensure_ascii=False)
@@ -394,6 +413,9 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         # 给 Agent 看的人话版是上面的 reentry_reference（同源）
         "gold_snapshot": gold_ctx,
         "prior_insights": insights,
+        "intel_mode": intel_bundle["mode"],
+        "kb_doc_ids": list(intel_bundle["kb_doc_ids"]),
+        "radar_topic_ids": list(intel_bundle["radar_topic_ids"]),
         "prompts": prompts,
         # 插件用户经 run.sh（uvx 拉后端，PATH 上不一定有 openinvest）；pip/uvx 装的直接
         # `openinvest save_committee`；MCP agent 用 submit_committee 工具（三者同一入口）

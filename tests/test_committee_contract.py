@@ -233,7 +233,9 @@ def test_run_committee_session_passes_all_shared_inputs_to_run_committee(
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
 
     from openinvest.core.committee_runner import run_committee_session
-    result = run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    result = run_committee_session(
+        symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy",
+    )
 
     assert captured, "run_committee 未被调用 — session dispatch 失败"
     kw = captured[0]
@@ -477,7 +479,7 @@ def test_run_committee_session_event_as_of_reaches_multi_recall(
     D = datetime(2026, 5, 1, 6, 0, tzinfo=timezone.utc)
     from openinvest.core.committee_runner import run_committee_session
     result = run_committee_session(
-        symbols=["TEST.AX"], event_as_of=D, max_debate_rounds=1,
+        symbols=["TEST.AX"], event_as_of=D, max_debate_rounds=1, intel_mode_override="legacy",
     )
 
     assert captured == [D], f"event_as_of 没透传到 multi 召回: {captured!r}"
@@ -670,7 +672,9 @@ def test_run_committee_session_passes_sentiment_and_valuation_to_run_committee(
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
 
     from openinvest.core.committee_runner import run_committee_session
-    result = run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    result = run_committee_session(
+        symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy",
+    )
 
     assert captured, "run_committee 未被调用 — session dispatch 失败"
     kw = captured[0]
@@ -1010,7 +1014,7 @@ def test_service_layer_computes_atr_defense_leg(monkeypatch, tmp_path):
     """突变比 2.5 ≥ 通用线 2.0 → run_committee 收到 atr_defense_on=True"""
     captured = _setup_session_mocks(monkeypatch, tmp_path, atr_spike_ratio=2.5)
     from openinvest.core.committee_runner import run_committee_session
-    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy")
     assert captured, "run_committee 未被调用"
     assert captured[0].get("atr_defense_on") is True, (
         "ATR 腿没接进 run_committee — 检查 run_committee_for_symbol 的 atr_defense_on 计算"
@@ -1021,7 +1025,7 @@ def test_service_layer_atr_defense_off_when_calm(monkeypatch, tmp_path):
     """突变比 1.1 < 通用线 2.0 → atr_defense_on=False（防御不乱触发）"""
     captured = _setup_session_mocks(monkeypatch, tmp_path, atr_spike_ratio=1.1)
     from openinvest.core.committee_runner import run_committee_session
-    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy")
     assert captured, "run_committee 未被调用"
     assert captured[0].get("atr_defense_on") is False
 
@@ -1125,7 +1129,7 @@ def test_service_layer_appends_per_asset_event_stance(monkeypatch, tmp_path):
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
 
     from openinvest.core.committee_runner import run_committee_session
-    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy")
 
     assert captured, "run_committee 未被调用"
     sb = captured[0].get("sentiment_brief") or ""
@@ -1183,7 +1187,7 @@ def test_service_layer_no_per_asset_line_when_base_empty(monkeypatch, tmp_path):
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
 
     from openinvest.core.committee_runner import run_committee_session
-    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy")
 
     assert captured
     assert (captured[0].get("sentiment_brief") or "") == "", (
@@ -1241,7 +1245,9 @@ def test_run_committee_session_returns_path_reference(monkeypatch, tmp_path):
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
 
     from openinvest.core.committee_runner import run_committee_session
-    result = run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    result = run_committee_session(
+        symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy",
+    )
 
     sym_result = result["asset_committees"]["TEST.AX"]
     assert sym_result.get("path_reference") == SENTINEL_PATH, (
@@ -1401,7 +1407,7 @@ def test_run_committee_for_symbol_passes_single_invest_cap_to_run_committee(monk
     captured = _mock_for_symbol_path(monkeypatch)
 
     from openinvest.core.committee_runner import run_committee_session
-    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy")
 
     assert captured, "run_committee 未被调用 — session dispatch 失败"
     assert captured[0].get("single_invest_cap") == SENTINEL_CAP, (
@@ -1467,7 +1473,9 @@ def test_run_committee_session_passes_input_health_to_run_committee(monkeypatch,
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
 
     from openinvest.core.committee_runner import run_committee_session
-    result = run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    result = run_committee_session(
+        symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy",
+    )
 
     h = captured[0].get("input_health")
     assert isinstance(h, dict), "input_health 没到 run_committee（漂移）"

@@ -417,6 +417,51 @@ class MarketRulesConfig:
 
 
 @dataclass(frozen=True)
+class IntelConfig:
+    """新一代知识库（qmd + OKF Wiki）与市场热点雷达（TrendRadar）胶水层配置。
+
+    mode 消融开关（A/B 对照用）：
+      - legacy       : 沿用现有事件层 + Dreaming insights（默认，迁移期间保持兼容）
+      - none         : 干净对照组（关闭 KB 与雷达/事件注入）
+      - radar_only   : 仅注入新热点雷达（按四角色隔离切片）
+      - kb_only      : 仅注入新 OKF 知识库（按四角色隔离切片）
+      - kb_and_radar : 新 KB + 新雷达联合
+    """
+    mode: str = "kb_and_radar"
+    trendradar_path: str = ""
+    qmd_bin: str = "qmd"
+    qmd_collection: str = "openinvest_kb"
+    radar_window_hours: int = 72
+    radar_half_life_hours: float = 24.0
+    radar_top_k: int = 8
+    kb_top_k: int = 5
+    kb_max_chars: int = 2400
+    backtest_max_cutoff: str = "2024-06-30"
+
+    def __post_init__(self):
+        import math
+        from datetime import date as _date
+
+        valid_modes = {"legacy", "none", "radar_only", "kb_only", "kb_and_radar"}
+        if self.mode not in valid_modes:
+            raise ValueError(f"intel.mode must be one of {sorted(valid_modes)}, got {self.mode!r}")
+        if (isinstance(self.radar_window_hours, bool) or type(self.radar_window_hours) is not int
+                or self.radar_window_hours < 1):
+            raise ValueError("intel.radar_window_hours must be an integer >= 1")
+        if (isinstance(self.radar_half_life_hours, bool)
+                or not isinstance(self.radar_half_life_hours, (int, float))
+                or not math.isfinite(self.radar_half_life_hours)
+                or self.radar_half_life_hours < 0):
+            raise ValueError("intel.radar_half_life_hours must be a finite number >= 0")
+        for fld in ("radar_top_k", "kb_top_k", "kb_max_chars"):
+            val = getattr(self, fld)
+            if isinstance(val, bool) or type(val) is not int or val < 1:
+                raise ValueError(f"intel.{fld} must be an integer >= 1")
+        if self.backtest_max_cutoff:
+            _date.fromisoformat(self.backtest_max_cutoff)
+
+
+@dataclass(frozen=True)
 class TunableConfig:
     """所有可调参数的顶层容器"""
     language: LanguageConfig = field(default_factory=LanguageConfig)
@@ -439,3 +484,4 @@ class TunableConfig:
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     fund: FundConfig = field(default_factory=FundConfig)
     fleet: FleetConfig = field(default_factory=FleetConfig)
+    intel: IntelConfig = field(default_factory=IntelConfig)

@@ -130,3 +130,15 @@ fleet:
     model: claude-sonnet-5-5
     base_url: https://api.anthropic.com/v1
     api_key_env: FLEET_SONNET_API_KEY
+
+intel:
+  mode: kb_and_radar
+  trendradar_path: ""
+  qmd_bin: qmd
+  qmd_collection: openinvest_kb
+  radar_window_hours: 72
+  radar_half_life_hours: 24.0
+  radar_top_k: 8
+  kb_top_k: 5
+  kb_max_chars: 2400
+  backtest_max_cutoff: "2024-06-30"
