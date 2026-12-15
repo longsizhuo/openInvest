@@ -22,6 +22,7 @@ from .tunable import (
     FleetConfig,
     FundConfig,
     IbkrConfig,
+    IntelConfig,
     LanguageConfig,
     MacroBucketConfig,
     MarketRulesConfig,
@@ -86,7 +87,7 @@ def _read_env_overrides() -> dict[str, Any]:
     _KNOWN_SECTIONS = sorted(
         ["oracle_accuracy", "macro_buckets", "staleness", "language", "portfolio",
          "regime", "verdict", "dreaming", "reward", "sentiment", "valuation", "path", "dca", "autopilot", "ibkr", "event",
-         "scheduler", "fund", "market_rules"],
+         "scheduler", "fund", "market_rules", "intel"],
         key=len,
         reverse=True,
     )
@@ -227,6 +228,7 @@ def _build_tunable_from_dict(data: dict[str, Any]) -> TunableConfig:
     sonnet_data = (data.get("fleet") or {}).get("sonnet_arm") or {}
     fleet = FleetConfig(sonnet_arm=SonnetArmConfig(
         **{k: v for k, v in sonnet_data.items() if k in {f.name for f in fields(SonnetArmConfig)}}))
+    intel = IntelConfig(**{k: v for k, v in data.get("intel", {}).items() if k in {f.name for f in fields(IntelConfig)}})
 
     return TunableConfig(
         language=language,
@@ -249,6 +251,7 @@ def _build_tunable_from_dict(data: dict[str, Any]) -> TunableConfig:
         scheduler=scheduler,
         fund=fund,
         fleet=fleet,
+        intel=intel,
     )
 
 
@@ -523,6 +526,12 @@ API_SETTABLE: Dict[str, Dict[str, Any]] = {
         "type": "int",
         "label": "价格陈旧熔断天数",
         "help": "所有价格数据均超过此天数时，硬熔断跳过日报运行（默认 7 天）",
+    },
+    "intel.mode": {
+        "type": "enum",
+        "choices": ["kb_and_radar", "kb_only", "radar_only", "none", "legacy"],
+        "label": "情报与知识库模式",
+        "help": "默认 kb_and_radar（OKF 知识库 Wiki + TrendRadar 热点雷达四角色隔离）；可切回 legacy/none/单腿做消融",
     },
 }
 

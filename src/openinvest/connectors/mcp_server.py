@@ -598,6 +598,64 @@ def event_history(hours: Annotated[int,Field(ge=1,description="Current qualified
     from openinvest.services.skill_views import build_event_history_view
     return build_event_history_view(hours=hours,limit=limit)
 
+
+@_tool(annotations=_RO)
+def kb_search(
+    query: Annotated[str, Field(description="Search query over the openInvest OKF Knowledge Base Wiki.")],
+    symbols: Annotated[Optional[List[str]], Field(description="Optional asset symbols to boost and filter by.")] = None,
+    role: Annotated[Optional[Literal["macro", "quant", "risk", "cio"]], Field(description="Optional 4-role isolation filter.")] = None,
+    top_k: Annotated[int, Field(ge=1, le=50, description="Maximum number of KB hits to return.")] = 8,
+) -> Dict[str, Any]:
+    """Search the compiled openInvest OKF Knowledge Base Wiki (`memory/kb/`) with optional role isolation."""
+    _check_advisory()
+    from openinvest.services.kb_export import search_kb
+    hits = search_kb(query, symbols=tuple(symbols or ()), role=role, top_k=top_k)
+    return {"status": "ok", "count": len(hits), "hits": hits}
+
+
+@_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
+def kb_ingest_note(
+    title: Annotated[str, Field(description="Page title for the ingested knowledge note.")],
+    content: Annotated[str, Field(description="Markdown body content of the knowledge note.")],
+    doc_type: Annotated[Literal["kb-ticker", "kb-accuracy", "kb-lesson", "kb-report", "kb-theme"], Field(description="OKF document type.")] = "kb-report",
+    symbols: Annotated[Optional[List[str]], Field(description="Optional related asset symbols.")] = None,
+    tags: Annotated[Optional[List[str]], Field(description="Optional tags.")] = None,
+    visibility: Annotated[Literal["public_macro", "public_asset", "private_portfolio"], Field(description="4-role isolation visibility scope.")] = "public_asset",
+    published_at: Optional[str] = None,
+    source_url: str = "",
+) -> Dict[str, Any]:
+    """Ingest a research note, theme brief, or post-mortem lesson into the openInvest OKF Wiki (`memory/kb/`)."""
+    _check_advisory()
+    from openinvest.services.kb_export import ingest_note
+    return ingest_note(
+        title,
+        content,
+        doc_type=doc_type,
+        symbols=tuple(symbols or ()),
+        tags=tuple(tags or ()),
+        visibility=visibility,
+        published_at=published_at,
+        source_url=source_url,
+    )
+
+
+@_tool(annotations=_RO)
+def radar_brief(
+    symbols: Annotated[Optional[List[str]], Field(description="Optional asset symbols to focus and cross-score.")] = None,
+    role: Annotated[Optional[Literal["macro", "quant", "risk", "cio"]], Field(description="Optional 4-role isolation filter.")] = None,
+    window_hours: Annotated[Optional[int], Field(ge=1, le=720, description="Lookback window in hours.")] = None,
+    top_k: Annotated[Optional[int], Field(ge=1, le=50, description="Maximum topics to return.")] = None,
+) -> Dict[str, Any]:
+    """Read deduplicated TrendRadar + calendar.yml hot-topic brief with optional private cross-scoring."""
+    _check_advisory()
+    from openinvest.services.radar_adapter import build_radar_brief
+    return build_radar_brief(
+        symbols=symbols,
+        role=role,
+        window_hours=window_hours,
+        top_k=top_k,
+    )
+
 @_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
 def record_execution(
     decision_id: Annotated[str, Field(description="Decision UUID, or an unambiguous legacy <date>/<symbol>.")],

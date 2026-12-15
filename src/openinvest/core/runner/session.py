@@ -32,7 +32,7 @@ from openinvest.core.runner.event_brief import _get_event_store, _resolve_event_
 from openinvest.core.runner.loaders import (
     _build_default_portfolio_summary, add_bank_entry_brief, add_bank_plan_trigger_evidence, add_gold_reference_history,
     add_jd_gold_market_quote, add_named_gold_close, add_private_bank_cost_review, append_event_stance_line,
-    add_news_reaction, load_committee_history, load_committee_research, load_named_gold_close,
+    add_news_reaction, has_bound_event_signals, load_committee_history, load_committee_research, load_intel_bundle, load_named_gold_close,
     load_market_reference, load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief,
 )
 from openinvest.core.runner.intervention import _extract_regime_label, _save_path_snapshot, gold_defense_dca_plan, record_intervention
@@ -94,6 +94,7 @@ def run_committee_for_symbol(
     forecast_request: Optional[Dict[str, Any]] = None,
     _resolved_research: dict | None = None,
     _event_as_of: datetime | None = None,
+    intel_mode_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """端到端跑单资产 committee
 
@@ -211,12 +212,37 @@ def run_committee_for_symbol(
     emit("data_ready", regime_brief=regime_brief[:240])
 
     # 3. 事件 RAG 召回（事件层第二条腿；env feature flag 默认关）
-    effective_event_brief = _resolve_event_brief(symbol, event_brief)
+    # 非 legacy intel 模式下（消融开关 = none / radar_only / kb_only / kb_and_radar），
+    # 抑制旧 event_brief，除非 caller 显式传入 event_brief 参数。
+    from openinvest.core.config import load_config as _load_cfg
+    _effective_intel_mode = str(
+        intel_mode_override if intel_mode_override is not None else _load_cfg().intel.mode or "legacy"
+    ).strip().lower()
+    if _effective_intel_mode == "none" and event_brief is None:
+        effective_event_brief = ""
+    elif _effective_intel_mode != "legacy" and event_brief is None:
+        candidate_brief = _resolve_event_brief(symbol, None)
+        effective_event_brief = candidate_brief if has_bound_event_signals(candidate_brief) else ""
+    else:
+        effective_event_brief = _resolve_event_brief(symbol, event_brief)
     if effective_event_brief:
         emit("event_brief_loaded", event_brief_preview=effective_event_brief[:240])
 
+    intel_bundle = load_intel_bundle(
+        symbol,
+        mode=_effective_intel_mode,
+        as_of=_event_as_of,
+        pm=pm,
+    )
+
     # 4. Macro view —— 共享版优先（多资产 orchestrator 已经跑过一次）
     input_health: Dict[str, Any] = dict(shared_input_health or {})
+    input_health["intel_mode"] = intel_bundle["mode"]
+    input_health["kb_doc_ids"] = list(intel_bundle["kb_doc_ids"])
+    input_health["radar_topic_ids"] = list(intel_bundle["radar_topic_ids"])
+    if intel_bundle.get("degraded"):
+        input_health["intel_degraded"] = True
+        input_health["intel_error"] = intel_bundle.get("error")
     from openinvest.core.committee.evidence import low_price_evidence
     input_health["low_price"] = low_price_evidence(metrics.get("price_quantile_2y"), df.attrs.get("source_observation"))
     if shared_macro_view is not None:
@@ -235,7 +261,13 @@ def run_committee_for_symbol(
         input_health["macro_data_empty"] = input_health["macro_input_health"]["valid"] is False
         if before_model is not None:
             before_model()
-        macro_view = run_macro_view(str(macro_data), event_brief=effective_event_brief,analysis_as_of=datetime.now(timezone.utc).isoformat())
+        macro_intel = intel_bundle["roles"].get("macro", "")
+        macro_view = run_macro_view(
+            str(macro_data),
+            event_brief=effective_event_brief,
+            analysis_as_of=datetime.now(timezone.utc).isoformat(),
+            **({"intel_brief": macro_intel} if macro_intel else {}),
+        )
         emit("macro_done", macro_preview=macro_view[:240])
 
     # 5.1. Portfolio summary
@@ -259,7 +291,7 @@ def run_committee_for_symbol(
     # 模式，读出来就等于把真实持仓信息间接喂进群聊查询的委员会 prompt。
     if prior_insights_override is not None:
         prior_insights = prior_insights_override
-    elif _advisory:
+    elif _advisory or _effective_intel_mode != "legacy":
         prior_insights = ""
     else:
         prior_insights = load_prior_insights(target, pm)
@@ -431,6 +463,11 @@ def run_committee_for_symbol(
     cap_facts=None if _advisory else resolve_single_invest_cap(target,pm.strategy)
     if before_model is not None:
         before_model()
+    _asset_intel = {
+        role: txt
+        for role in ("quant", "risk", "cio")
+        if (txt := intel_bundle["roles"].get(role, ""))
+    }
     result = run_committee(
         target,
         market_data=market_data,
@@ -461,6 +498,7 @@ def run_committee_for_symbol(
         verification_memory_root=None if _advisory else pm.store.root,
         **({"forecast_evaluation": forecast_evaluation} if forecast_evaluation else {}),
         **({"named_gold_close": named_gold_close} if named_gold_close is not None else {}),
+        **({"intel_context": _asset_intel} if _asset_intel else {}),
     )
     # The committee adds worker and validation outcomes to the original input snapshot.
     result.setdefault("input_health", input_health)
@@ -552,6 +590,7 @@ def run_committee_session(
     max_workers: int = 4,
     on_asset_error: str = "continue",
     before_model: Optional[Callable[[], None]] = None,
+    intel_mode_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """跑一次"committee session"——跨资产 macro 共享 + event RAG + 并行 dispatch.
 
@@ -622,6 +661,10 @@ def run_committee_session(
     event_brief_source: str
     scoped_event_briefs = {}
     scoped_event_errors = {}
+    from openinvest.core.config import load_config as _load_cfg
+    effective_intel_mode = str(
+        intel_mode_override if intel_mode_override is not None else _load_cfg().intel.mode or "legacy"
+    ).strip().lower()
     if event_brief_override is not None:
         event_brief = event_brief_override
         event_brief_source = "override"
@@ -661,6 +704,21 @@ def run_committee_session(
                 raise
             raise EvidenceIntegrityError("DATA_UNTRUSTED: requested event source read failed") from e
         event_brief_source = "event_ids"
+    elif effective_intel_mode == "none":
+        event_brief = ""
+        event_brief_source = "suppressed_by_intel:none"
+    elif effective_intel_mode != "legacy":
+        candidate_brief = (
+            resolve_event_brief_multi(symbols)
+            if event_as_of is None
+            else resolve_event_brief_multi(symbols, as_of=event_as_of)
+        )
+        if has_bound_event_signals(candidate_brief):
+            event_brief = candidate_brief
+            event_brief_source = "multi_recall"
+        else:
+            event_brief = ""
+            event_brief_source = f"suppressed_by_intel:{effective_intel_mode}"
     else:
         # 默认：跨资产 multi 召回 + 去重
         # event_as_of=None 时调用形态逐字不变（生产三路径零改动）
@@ -673,7 +731,17 @@ def run_committee_session(
 
     # ---- Step 4: shared macro_view ----
     # 市场级输入健康位（随每个资产的 transcript 落盘；资产级部分在 run_committee_for_symbol 算）
-    shared_health: Dict[str, Any] = {"event_brief_source": event_brief_source}
+    shared_intel_bundle = load_intel_bundle(
+        symbols[0],
+        mode=effective_intel_mode,
+        as_of=event_as_of,
+        pm=pm,
+    )
+    shared_macro_intel = shared_intel_bundle["roles"].get("macro", "")
+    shared_health: Dict[str, Any] = {
+        "event_brief_source": event_brief_source,
+        "intel_mode": shared_intel_bundle["mode"],
+    }
     if macro_view_override is not None:
         macro_view = macro_view_override
         emit("macro_done", macro_preview=macro_view[:240], shared=True,
@@ -692,7 +760,12 @@ def run_committee_session(
         shared_health["macro_data_empty"] = shared_health["macro_input_health"]["valid"] is False
         if before_model is not None:
             before_model()
-        macro_view = run_macro_view(str(macro_data), event_brief=event_brief,analysis_as_of=datetime.now(timezone.utc).isoformat())
+        macro_view = run_macro_view(
+            str(macro_data),
+            event_brief=event_brief,
+            analysis_as_of=datetime.now(timezone.utc).isoformat(),
+            **({"intel_brief": shared_macro_intel} if shared_macro_intel else {}),
+        )
         emit("macro_done", macro_preview=macro_view[:240], shared=True)
 
     # ---- Step 4.4: shared sentiment_brief（市场级情绪表盘，跨资产相同，跑一次）----
@@ -733,8 +806,12 @@ def run_committee_session(
         if macro_view_override is None and asset_events != event_brief:
             if before_model is not None:
                 before_model()
-            asset_macro = run_macro_view(shared_health["macro_input_snapshot"], event_brief=asset_events,
-                                         analysis_as_of=datetime.now(timezone.utc).isoformat())
+            asset_macro = run_macro_view(
+                shared_health["macro_input_snapshot"],
+                event_brief=asset_events,
+                analysis_as_of=datetime.now(timezone.utc).isoformat(),
+                **({"intel_brief": shared_macro_intel} if shared_macro_intel else {}),
+            )
         return run_committee_for_symbol(
             sym,
             max_debate_rounds=max_debate_rounds,
@@ -748,6 +825,7 @@ def run_committee_session(
             **model_options,
             _resolved_research=research,
             **({"_event_as_of": event_as_of} if event_as_of else {}),
+            **({"intel_mode_override": intel_mode_override} if intel_mode_override is not None else {}),
             # prior_insights_override 不传 → service 内 load_prior_insights(sym)
             # 每个资产 insights 不同，session 不预加载
             # valuation_brief_override 不传 → service 内 load_valuation_brief(sym)
@@ -801,6 +879,29 @@ def run_committee_session(
     ended_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     emit("session_done", ok=len(symbols) - len(errors), errors=len(errors))
 
+    session_kb_ids = list(
+        dict.fromkeys([
+            *shared_intel_bundle["kb_doc_ids"],
+            *(
+                did
+                for res in asset_committees.values()
+                if isinstance(res, dict)
+                for did in ((res.get("input_health") or {}).get("kb_doc_ids") or [])
+            ),
+        ])
+    )
+    session_radar_ids = list(
+        dict.fromkeys([
+            *shared_intel_bundle["radar_topic_ids"],
+            *(
+                tid
+                for res in asset_committees.values()
+                if isinstance(res, dict)
+                for tid in ((res.get("input_health") or {}).get("radar_topic_ids") or [])
+            ),
+        ])
+    )
+
     return {
         "symbols": symbols,
         "macro_view": macro_view,
@@ -813,6 +914,9 @@ def run_committee_session(
             "event_brief_source": event_brief_source,
             "event_brief_attached": bool(event_brief),
             "sentiment_brief_attached": bool(sentiment_brief),
+            "intel_mode": shared_intel_bundle["mode"],
+            "kb_doc_ids": session_kb_ids,
+            "radar_topic_ids": session_radar_ids,
             "max_debate_rounds": max_debate_rounds,
             "max_workers": effective_workers,
             "started_at": started_at,

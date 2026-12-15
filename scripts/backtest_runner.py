@@ -71,6 +71,7 @@ def _setup_isolated_paths(workspace: Path) -> None:
 
     print(f"✓ workspace 隔离已激活")
     print(f"  MEMORY_ROOT: {_ms.MEMORY_ROOT}")
+    print(f"  KB wiki:     {_ms.MEMORY_ROOT / 'kb'}")
     print(f"  trades DB:   {_trades.DB_PATH}")
     print(f"  insights DB: {_insights.DEFAULT_DB_PATH}")
     print(f"  market_data: <共享真实 db/market_data.db，as_of_date 保证安全>")

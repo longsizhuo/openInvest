@@ -13,7 +13,13 @@ from openinvest.core.committee.agent_io import _ask, _create_agent
 # 主流程
 # ----------------------------------------------------------------------
 
-def run_macro_view(macro_data_brief: str, *, event_brief: str = "", analysis_as_of: str | None = None) -> str:
+def run_macro_view(
+    macro_data_brief: str,
+    *,
+    event_brief: str = "",
+    analysis_as_of: str | None = None,
+    intel_brief: str = "",
+) -> str:
     """跨资产共享的 Macro 评估，跑一次后 CIO 各自引用
 
     event_brief: 事件层（第一层）注入的盘中事件上下文（结构化文本，按时间排序，
@@ -36,9 +42,10 @@ def run_macro_view(macro_data_brief: str, *, event_brief: str = "", analysis_as_
         )
         if event_brief else ""
     )
+    intel_section = f"\n\n{intel_brief}\n" if intel_brief else ""
     return _ask(agent, bilingual(
-        f"# 当前宏观数据参考:\n{macro_data_brief}{event_section}\n\n请按格式输出 Macro 评估。",
-        f"# Current macro data reference:\n{macro_data_brief}{event_section}\n\nPlease output the Macro assessment in the required format.",
+        f"# 当前宏观数据参考:\n{macro_data_brief}{event_section}{intel_section}\n\n请按格式输出 Macro 评估。",
+        f"# Current macro data reference:\n{macro_data_brief}{event_section}{intel_section}\n\nPlease output the Macro assessment in the required format.",
     ))
 
 

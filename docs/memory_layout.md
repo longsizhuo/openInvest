@@ -191,3 +191,23 @@ uv run python scripts/import_commsec.py --lookback 30 --apply
 | `llm_usage.jsonl` | 每次 LLM 调用的 token / latency / cost | `/api/llm/usage` |
 | `.committee/<task_id>/tool_calls.jsonl` | agent 调 tool 的 audit trail | `/api/agents/run/{run_id}/tool_calls` |
 | `.committee/<task_id>/status.json` | 异步任务 progress（SSE 推送源）| `/api/committee/live/{task_id}` |
+
+## 知识库 Wiki 与热点雷达（`memory/kb/` + TrendRadar）
+
+自 2026-12 起，`intel.mode` 默认切换为 `kb_and_radar`，以结构化 OKF Markdown Wiki 作为可编译/可审计的唯一事实源，配合外部 `@tobilu/qmd` 混合检索与 `TrendRadar` 只读 SQLite：
+
+```
+memory/kb/
+├── INDEX.md              # 原子生成的知识库索引
+├── LOG.md                # 编译与入库追加日志
+├── calendar.yml          # 可选财报/宏观硬事件日历
+├── tickers/*.md          # 标的策略、近期委员会决议与已核验洞察（kb-ticker）
+├── accuracy/*.md         # 经 Eligibility 门控的实证准确率汇总（kb-accuracy，n<30 显式警告）
+├── lessons/*.md          # 确定性规则拦截与反事实教训（kb-lesson）
+├── reports/*.md          # 人工/Agent 录入的研报与标的分析笔记（kb-report）
+└── themes/*.md           # 宏观/行业主题页面（kb-theme）
+```
+
+- **每日自动编译与索引**：`src/openinvest/jobs/kb_sync.py`（`03:15 Asia/Shanghai`）调用 `export_kb()` → `lint_kb()` → `sync_qmd_index()`，并通过 `openinvest kb {export,sync,search,ingest,lint}` 与 MCP 工具（`kb_search`、`kb_ingest_note`）对 Agent 暴露。
+- **热点情报源（TrendRadar）**：openInvest 通过 `src/openinvest/services/radar_adapter.py` 以只读模式挂载外部 `TrendRadar` 的 SQLite 数据库（由 `INVEST_INTEL_TRENDRADAR_PATH` / `intel.trendradar_path` 指定），执行去重聚类、时间衰减与私库交叉打分（`openinvest radar {brief,status}` / MCP `radar_brief`），不再依赖旧 `event_watch` 轮询写入 `events.db`。
+- **前视与角色隔离契约**：每篇 OKF 页面均携带 `visibility`（`public_macro` / `public_asset` / `private_portfolio`）、`published_at`、`acquired_at`、`compiled_at` 与 `decay_half_life_days`；委员会各角色通过 `calc/intel_radar.py:filter_for_role` 获取严格隔离的上下文切片，回测强制锁定 `as_of <= 2024-06-30` 且禁用 `qmd` 外部进程。

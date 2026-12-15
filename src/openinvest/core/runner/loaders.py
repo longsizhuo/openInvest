@@ -5,6 +5,15 @@ import logging
 import math
 from typing import Any, Dict, Optional
 
+from openinvest.calc.intel_radar import (
+    VALID_INTEL_MODES,
+    VALID_ROLES,
+    filter_for_role,
+    format_role_intel_brief,
+)
+from openinvest.core.config import load_config
+from openinvest.core.evidence_eligibility import EvidenceIntegrityError
+from openinvest.core.memory_store import MemoryStore
 from openinvest.core.portfolio_manager import PortfolioManager
 from openinvest.services.review_plans import _BANK_GOLD_SOURCE, _BANK_GOLD_SYMBOL
 from openinvest.utils.advisory import require_research_account
@@ -591,7 +600,152 @@ def _build_default_portfolio_summary(pm: PortfolioManager) -> str:
             "⚠️ portfolio_summary 完整版构建失败。现金、可用资金、总资产和集中度均待核。"
         )
 
+def has_bound_event_signals(brief: Any) -> bool:
+    """Return True when an EventBrief carries bound trigger versions or release reports."""
+    return bool(brief) and bool(
+        getattr(brief, "event_versions", None) or getattr(brief, "release_reports", None)
+    )
+
+
+def load_intel_bundle(
+    symbol: str,
+    *,
+    mode: Optional[str] = None,
+    as_of: Optional[Any] = None,
+    backtest_cutoff: Optional[str] = None,
+    pm: Optional[PortfolioManager] = None,
+) -> Dict[str, Any]:
+    """Load role-isolated KB Wiki + TrendRadar intel slices for committee ablation.
+
+    ``ValueError`` (invalid mode/as_of) and ``EvidenceIntegrityError`` propagate;
+    adapter IO/subprocess failures degrade gracefully to empty role slices.
+    """
+    cfg = load_config().intel
+    effective_mode = str(mode if mode is not None else cfg.mode or "legacy").strip().lower()
+    if effective_mode not in VALID_INTEL_MODES:
+        raise ValueError(
+            f"intel.mode must be one of {sorted(VALID_INTEL_MODES)}, got {effective_mode!r}"
+        )
+
+    empty_roles = {role: "" for role in sorted(VALID_ROLES)}
+    if effective_mode in {"legacy", "none"}:
+        return {
+            "mode": effective_mode,
+            "roles": empty_roles,
+            "kb_doc_ids": [],
+            "radar_topic_ids": [],
+            "degraded": False,
+            "error": None,
+        }
+
+    store = pm.store if pm is not None else MemoryStore()
+    use_kb = effective_mode in {"kb_only", "kb_and_radar"}
+    use_radar = effective_mode in {"radar_only", "kb_and_radar"}
+
+    kb_docs: list[Dict[str, Any]] = []
+    radar_topics: list[Dict[str, Any]] = []
+    errors: list[str] = []
+
+    if use_kb:
+        try:
+            from openinvest.services.kb_export import search_kb
+
+            live_qmd = as_of is None and backtest_cutoff is None
+            sym_docs = search_kb(
+                symbol,
+                symbols=(symbol,),
+                as_of=as_of,
+                backtest_cutoff=backtest_cutoff,
+                top_k=cfg.kb_top_k,
+                store=store,
+                use_qmd=live_qmd,
+            )
+            global_docs = search_kb(
+                "",
+                symbols=(),
+                as_of=as_of,
+                backtest_cutoff=backtest_cutoff,
+                top_k=max(cfg.kb_top_k * 2, 10),
+                store=store,
+                use_qmd=False,
+            )
+            by_id: Dict[str, Dict[str, Any]] = {}
+            for d in [*sym_docs, *global_docs]:
+                did = str(d.get("doc_id") or d.get("path") or "")
+                prev = by_id.get(did)
+                if prev is None or float(d.get("score") or 0.0) > float(prev.get("score") or 0.0):
+                    by_id[did] = d
+            kb_docs = sorted(
+                by_id.values(),
+                key=lambda item: (-float(item.get("score") or 0.0), str(item.get("path") or "")),
+            )
+        except (ValueError, EvidenceIntegrityError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("load_intel_bundle KB graceful fallback: %s: %s", type(exc).__name__, exc)
+            errors.append(f"kb:{type(exc).__name__}")
+
+    if use_radar:
+        try:
+            from openinvest.services.radar_adapter import build_radar_brief
+
+            radar_res = build_radar_brief(
+                symbols=[symbol],
+                role=None,
+                as_of=as_of,
+                backtest_cutoff=backtest_cutoff,
+                include_private_scoring=True,
+                store=store,
+            )
+            radar_topics = list(radar_res.get("topics") or [])
+        except (ValueError, EvidenceIntegrityError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("load_intel_bundle Radar graceful fallback: %s: %s", type(exc).__name__, exc)
+            errors.append(f"radar:{type(exc).__name__}")
+
+    roles: Dict[str, str] = {}
+    used_kb_ids: list[str] = []
+    used_radar_ids: list[str] = []
+    seen_kb: set[str] = set()
+    seen_radar: set[str] = set()
+
+    for role in ("macro", "quant", "risk", "cio"):
+        filtered = filter_for_role(
+            role,
+            kb_docs=kb_docs,
+            radar_topics=radar_topics,
+            target_symbol=symbol,
+        )
+        sliced = {
+            "kb_docs": filtered["kb_docs"][: cfg.kb_top_k],
+            "radar_topics": filtered["radar_topics"][: cfg.radar_top_k],
+        }
+        roles[role] = format_role_intel_brief(role, sliced)
+        for d in sliced["kb_docs"]:
+            did = str(d.get("doc_id") or d.get("path") or "")
+            if did and did not in seen_kb:
+                seen_kb.add(did)
+                used_kb_ids.append(did)
+        for t in sliced["radar_topics"]:
+            tid = str(t.get("topic_id") or "")
+            if tid and tid not in seen_radar:
+                seen_radar.add(tid)
+                used_radar_ids.append(tid)
+
+    return {
+        "mode": effective_mode,
+        "roles": roles,
+        "kb_doc_ids": used_kb_ids,
+        "radar_topic_ids": used_radar_ids,
+        "degraded": bool(errors),
+        "error": "; ".join(errors) if errors else None,
+    }
+
+
 __all__ = [
+    "has_bound_event_signals",
+    "load_intel_bundle",
     "load_market_reference",
     "load_position_facts",
     "append_event_stance_line",

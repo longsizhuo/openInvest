@@ -1,0 +1,134 @@
+"""intel_cmds —— openInvest Knowledge Base Wiki (`kb`) & TrendRadar (`radar`) CLI subcommands."""
+from __future__ import annotations
+
+import argparse
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Dict
+
+from openinvest.core.config import load_config
+from openinvest.services.kb_export import (
+    export_kb,
+    ingest_note,
+    kb_root,
+    lint_kb,
+    search_kb,
+    sync_qmd_index,
+)
+from openinvest.services.radar_adapter import _discover_db_files, build_radar_brief
+from openinvest.skill_cmds._helpers import _print_json
+from openinvest.utils.advisory import is_advisory_mode
+
+__all__ = ["cmd_kb", "cmd_radar"]
+
+
+def _fail(msg: str) -> None:
+    _print_json({"status": "error", "error": msg})
+    sys.exit(1)
+
+
+def cmd_kb(args: argparse.Namespace) -> None:
+    """Compile, sync, search, ingest, or lint the OKF Knowledge Base Wiki (`memory/kb/`)."""
+    action = getattr(args, "kb_action", None)
+    try:
+        if action == "export":
+            if is_advisory_mode():
+                _fail("kb export is blocked in advisory mode (INVEST_ADVISORY_MODE=1)")
+            res = export_kb(include_unverified=bool(getattr(args, "include_unverified", False)))
+            _print_json(res)
+            return
+
+        if action == "sync":
+            res = sync_qmd_index(embed=bool(getattr(args, "embed", False)))
+            _print_json(res)
+            return
+
+        if action == "search":
+            hits = search_kb(
+                args.query,
+                symbols=tuple(getattr(args, "symbols", None) or ()),
+                role=getattr(args, "role", None),
+                top_k=getattr(args, "top_k", None),
+                use_qmd=not bool(getattr(args, "no_qmd", False)),
+            )
+            _print_json({"status": "ok", "count": len(hits), "hits": hits})
+            return
+
+        if action == "ingest":
+            if is_advisory_mode():
+                _fail("kb ingest is blocked in advisory mode (INVEST_ADVISORY_MODE=1)")
+            file_arg = getattr(args, "file", None)
+            content = getattr(args, "content", None)
+            if file_arg:
+                content = Path(file_arg).read_text(encoding="utf-8")
+            if not content or not str(content).strip():
+                raise ValueError("must provide --content or readable --file")
+            res = ingest_note(
+                args.title,
+                str(content),
+                doc_type=getattr(args, "doc_type", "kb-report"),
+                symbols=tuple(getattr(args, "symbols", None) or ()),
+                tags=tuple(getattr(args, "tags", None) or ()),
+                visibility=getattr(args, "visibility", "public_asset"),
+                published_at=getattr(args, "published_at", None),
+                source_url=getattr(args, "source_url", None) or "",
+            )
+            _print_json(res)
+            return
+
+        if action == "lint":
+            _print_json(lint_kb())
+            return
+
+        raise ValueError(f"unknown kb action: {action!r}")
+    except (ValueError, OSError) as exc:
+        _fail(str(exc))
+
+
+def cmd_radar(args: argparse.Namespace) -> None:
+    """Query read-only TrendRadar briefs or inspect local radar/qmd status."""
+    action = getattr(args, "radar_action", None)
+    try:
+        if action == "brief":
+            symbols = getattr(args, "symbols", None) or None
+            res: Dict[str, Any] = build_radar_brief(
+                symbols=symbols,
+                role=getattr(args, "role", None),
+                include_private_scoring=not bool(getattr(args, "public_only", False)),
+                window_hours=getattr(args, "window_hours", None),
+                top_k=getattr(args, "top_k", None),
+                trendradar_path=getattr(args, "trendradar_path", None),
+            )
+            _print_json(res)
+            return
+
+        if action == "status":
+            cfg = load_config().intel
+            tr_raw = str(cfg.trendradar_path or "").strip()
+            tr_exists = bool(tr_raw and Path(tr_raw).expanduser().exists())
+            db_files = _discover_db_files(tr_raw) if tr_raw else []
+            kb_dir = kb_root()
+            cal_path = kb_dir / "calendar.yml"
+            qmd_exe = shutil.which(cfg.qmd_bin)
+            _print_json({
+                "status": "ok",
+                "intel": {
+                    "mode": cfg.mode,
+                    "trendradar_path": tr_raw,
+                    "trendradar_exists": tr_exists,
+                    "trendradar_db_count": len(db_files),
+                    "qmd_bin": cfg.qmd_bin,
+                    "qmd_available": bool(qmd_exe),
+                    "qmd_path": qmd_exe,
+                    "qmd_collection": cfg.qmd_collection,
+                    "backtest_max_cutoff": cfg.backtest_max_cutoff,
+                    "kb_root": str(kb_dir),
+                    "calendar_exists": cal_path.exists(),
+                },
+            })
+            return
+
+        raise ValueError(f"unknown radar action: {action!r}")
+    except (ValueError, OSError) as exc:
+        _fail(str(exc))

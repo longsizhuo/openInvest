@@ -85,7 +85,7 @@ def test_prepare_cio_source_evidence_is_in_frozen_prompt(_mock_world, monkeypatc
 
     monkeypatch.setattr("openinvest.services.jawz.read_macro_context",
                         lambda as_of: pytest.fail("default prepare contacted Jawz"))
-    out = prepare_committee_brief("TEST.AX")
+    out = prepare_committee_brief("TEST.AX", intel_mode_override="legacy")
     prompt = out["prompts"]["cio"]
     assert "MOCK_MARKET" in prompt
     assert out["regime_brief"] in prompt
@@ -260,7 +260,7 @@ def test_prepare_committee_carries_event_brief(_mock_world, monkeypatch):
     monkeypatch.setattr(cr, "load_sentiment_brief",
                         lambda eb="": seen.setdefault("sent_eb", eb) and SENT)
 
-    out = prepare_committee_brief("TEST.AX")
+    out = prepare_committee_brief("TEST.AX", intel_mode_override="legacy")
 
     assert seen["syms"] == ["TEST.AX"], "召回口径须与 Direct run_committee SYM 一致"
     assert out["event_brief"] == EVENT, "event_brief 没暴露给 Macro"
@@ -286,7 +286,7 @@ def test_prepare_committee_event_brief_empty_store_graceful(_mock_world, monkeyp
     monkeypatch.setattr(eb, "_get_event_store", lambda: store)
     monkeypatch.setattr(emb, "embed_query", lambda *a, **k: None)
 
-    out = cr.prepare_committee_brief("TEST.AX")
+    out = cr.prepare_committee_brief("TEST.AX", intel_mode_override="legacy")
     assert out["event_brief"] == ""
     assert out["sentiment_brief"] == SENT
 
