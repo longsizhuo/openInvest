@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.77.0](https://github.com/longsizhuo/openInvest/compare/v0.76.0...v0.77.0) (2026-12-15)
+
+
+### Features
+
+* **intel:** add OKF KB wiki, TrendRadar adapter, 4-role isolation and kb_and_radar default ([1bb84a3](https://github.com/longsizhuo/openInvest/commit/1bb84a3d59306c7718ec347dda690c941f1344a0))
+* **intel:** OKF KB Wiki + TrendRadar adapter + 4-role isolation ([ed123c6](https://github.com/longsizhuo/openInvest/commit/ed123c68b6dd52a4b79206edd5a450b0bc9c5b47))
+* **research-cache:** add GPU Chronos support, holiday-bar fix, and atomic export/merge ([#675](https://github.com/longsizhuo/openInvest/issues/675)) ([3530186](https://github.com/longsizhuo/openInvest/commit/353018613c9e8c2a7b122cff2b4202f800558ba4))
+* **research:** add expanded multi-market GPU price benchmark ([#676](https://github.com/longsizhuo/openInvest/issues/676)) ([9d9f2d4](https://github.com/longsizhuo/openInvest/commit/9d9f2d47331bc6c677af8a741d92966af780ba11))
+
+
+### Bug Fixes
+
+* **intel:** preserve bound pending/release events under kb_and_radar and align CI contracts ([10c0d1e](https://github.com/longsizhuo/openInvest/commit/10c0d1ee80ccabd46afd15f1885d311094d41bc3))
+
 ## [0.76.0](https://github.com/longsizhuo/openInvest/compare/v0.75.1...v0.76.0) (2026-12-14)
 
 
