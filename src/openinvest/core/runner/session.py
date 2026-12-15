@@ -32,7 +32,7 @@ from openinvest.core.runner.event_brief import _get_event_store, _resolve_event_
 from openinvest.core.runner.loaders import (
     _build_default_portfolio_summary, add_bank_entry_brief, add_bank_plan_trigger_evidence, add_gold_reference_history,
     add_jd_gold_market_quote, add_named_gold_close, add_private_bank_cost_review, append_event_stance_line,
-    add_news_reaction, load_committee_history, load_committee_research, load_intel_bundle, load_named_gold_close,
+    add_news_reaction, has_bound_event_signals, load_committee_history, load_committee_research, load_intel_bundle, load_named_gold_close,
     load_market_reference, load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief,
 )
 from openinvest.core.runner.intervention import _extract_regime_label, _save_path_snapshot, gold_defense_dca_plan, record_intervention
@@ -218,8 +218,11 @@ def run_committee_for_symbol(
     _effective_intel_mode = str(
         intel_mode_override if intel_mode_override is not None else _load_cfg().intel.mode or "legacy"
     ).strip().lower()
-    if _effective_intel_mode != "legacy" and event_brief is None:
+    if _effective_intel_mode == "none" and event_brief is None:
         effective_event_brief = ""
+    elif _effective_intel_mode != "legacy" and event_brief is None:
+        candidate_brief = _resolve_event_brief(symbol, None)
+        effective_event_brief = candidate_brief if has_bound_event_signals(candidate_brief) else ""
     else:
         effective_event_brief = _resolve_event_brief(symbol, event_brief)
     if effective_event_brief:
@@ -662,10 +665,7 @@ def run_committee_session(
     effective_intel_mode = str(
         intel_mode_override if intel_mode_override is not None else _load_cfg().intel.mode or "legacy"
     ).strip().lower()
-    if effective_intel_mode != "legacy" and event_brief_override is None and event_ids is None:
-        event_brief = ""
-        event_brief_source = f"suppressed_by_intel:{effective_intel_mode}"
-    elif event_brief_override is not None:
+    if event_brief_override is not None:
         event_brief = event_brief_override
         event_brief_source = "override"
     elif event_ids:
@@ -704,6 +704,21 @@ def run_committee_session(
                 raise
             raise EvidenceIntegrityError("DATA_UNTRUSTED: requested event source read failed") from e
         event_brief_source = "event_ids"
+    elif effective_intel_mode == "none":
+        event_brief = ""
+        event_brief_source = "suppressed_by_intel:none"
+    elif effective_intel_mode != "legacy":
+        candidate_brief = (
+            resolve_event_brief_multi(symbols)
+            if event_as_of is None
+            else resolve_event_brief_multi(symbols, as_of=event_as_of)
+        )
+        if has_bound_event_signals(candidate_brief):
+            event_brief = candidate_brief
+            event_brief_source = "multi_recall"
+        else:
+            event_brief = ""
+            event_brief_source = f"suppressed_by_intel:{effective_intel_mode}"
     else:
         # 默认：跨资产 multi 召回 + 去重
         # event_as_of=None 时调用形态逐字不变（生产三路径零改动）

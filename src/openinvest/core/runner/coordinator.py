@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 from openinvest.core.runner.event_brief import resolve_event_brief_multi
 from openinvest.core.runner.loaders import (
     add_bank_entry_brief, add_bank_plan_trigger_evidence, add_gold_reference_history, append_event_stance_line,
-    add_jd_gold_market_quote, add_named_gold_close, add_private_bank_cost_review, load_committee_history, load_committee_research, load_intel_bundle, load_market_reference, load_named_gold_close,
+    add_jd_gold_market_quote, add_named_gold_close, add_private_bank_cost_review, has_bound_event_signals, load_committee_history, load_committee_research, load_intel_bundle, load_market_reference, load_named_gold_close,
     add_news_reaction, load_position_facts, load_prior_insights, load_sentiment_brief, load_valuation_brief,
 )
 from openinvest.services.analysis_targets import committee_target
@@ -253,7 +253,13 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     # （EVENT_STANCE 行 + Macro 的盘中事件上下文），同标的 Direct/cron 却看得到。
     # 召回与 Direct `run_committee SYM`（session symbols=[SYM] → multi recall）同源；
     # events.db 空 / RAG 关 / 任何失败 → ""（插件无 cron 场景），各段自动跳过。
-    event_brief = "" if _effective_intel_mode != "legacy" else resolve_event_brief_multi([target["symbol"]])
+    if _effective_intel_mode == "none":
+        event_brief = ""
+    elif _effective_intel_mode != "legacy":
+        candidate_eb = resolve_event_brief_multi([target["symbol"]])
+        event_brief = candidate_eb if has_bound_event_signals(candidate_eb) else ""
+    else:
+        event_brief = resolve_event_brief_multi([target["symbol"]])
     sentiment_brief = append_event_stance_line(
         load_sentiment_brief(event_brief), event_brief, target["symbol"],
         tracks=target.get("tracks"),

@@ -228,6 +228,9 @@ def test_advisory_mode_blocks_non_whitelisted_tools(monkeypatch):
         "record_feedback": {"decision_id": "2026-01-01/GC=F", "feedback_status": "declined"},
         "record_execution": {"decision_id": "2026-01-01/GC=F", "executed": True},
         "ingest_event": {"title": "t", "url": "https://x.co/a"},
+        "kb_search": {"query": "test"},
+        "kb_ingest_note": {"title": "t", "content": "c"},
+        "radar_brief": {},
     }
     assert set(calls) == EXPECTED_TOOLS - m.ADVISORY_ALLOWED_TOOLS
     for name, kwargs in calls.items():
@@ -270,6 +273,9 @@ CLI_ALIASES = {
     "add_news_source": ("news_sources", "--add"),
     "remove_news_source": ("news_sources", "--remove"),
     "submit_committee": ("save_committee", "--model"),   # MCP 的 model 参数 ↔ CLI --model（复盘按 provider:model 分桶）
+    "kb_search": ("kb", None),
+    "kb_ingest_note": ("kb", None),
+    "radar_brief": ("radar", None),
 }
 
 

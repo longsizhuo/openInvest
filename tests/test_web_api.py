@@ -1575,6 +1575,7 @@ def test_config_endpoints_roundtrip(client):
         "event.risk_tail_probability", "event.risk_reference_sessions", "event.risk_min_reference_samples",
         "event.sentinel_cooldown_min", "event.sentinel_schedule",
         "staleness.price_stale_days", "staleness.hard_abort_stale_days",
+        "intel.mode",
     }
     assert items["verdict.concentration_lens_enabled"]["value"] is False  # ADR-020: default OFF
     assert items["verdict.concentration_lens_enabled"]["overridden"] is False

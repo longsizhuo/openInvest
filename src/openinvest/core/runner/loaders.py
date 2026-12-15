@@ -600,6 +600,13 @@ def _build_default_portfolio_summary(pm: PortfolioManager) -> str:
             "⚠️ portfolio_summary 完整版构建失败。现金、可用资金、总资产和集中度均待核。"
         )
 
+def has_bound_event_signals(brief: Any) -> bool:
+    """Return True when an EventBrief carries bound trigger versions or release reports."""
+    return bool(brief) and bool(
+        getattr(brief, "event_versions", None) or getattr(brief, "release_reports", None)
+    )
+
+
 def load_intel_bundle(
     symbol: str,
     *,
@@ -737,6 +744,7 @@ def load_intel_bundle(
 
 
 __all__ = [
+    "has_bound_event_signals",
     "load_intel_bundle",
     "load_market_reference",
     "load_position_facts",
