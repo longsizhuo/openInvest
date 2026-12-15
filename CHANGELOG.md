@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.77.1](https://github.com/longsizhuo/openInvest/compare/v0.77.0...v0.77.1) (2026-12-15)
+
+
+### Docs
+
+* use the light and dark roundtable owl in both READMEs ([1a417b1](https://github.com/longsizhuo/openInvest/commit/1a417b10c194282eb187562a35bb200a8a6219b0))
+
 ## [0.77.0](https://github.com/longsizhuo/openInvest/compare/v0.76.0...v0.77.0) (2026-12-15)
 
 
