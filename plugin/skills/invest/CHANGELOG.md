@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.38.0](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.37.2...invest-skill-v0.38.0) (2026-12-15)
+
+
+### Features
+
+* **intel:** OKF KB Wiki + TrendRadar adapter + 4-role isolation ([ed123c6](https://github.com/longsizhuo/openInvest/commit/ed123c68b6dd52a4b79206edd5a450b0bc9c5b47))
+
+
+### Docs
+
+* **skill:** document kb and radar CLI commands and MCP intel tools ([30480fb](https://github.com/longsizhuo/openInvest/commit/30480fbff0ce728537701533598418e6036a6a63))
+
 ## [0.37.2](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.37.1...invest-skill-v0.37.2) (2026-12-14)
 
 
