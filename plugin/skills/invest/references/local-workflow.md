@@ -225,7 +225,12 @@ record_feedback / record_execution / ingest_event / buy / record_existing_positi
 record_dividend / record_fee / record_split / record_return_of_capital / delete_holding / import_holdings /
 place_fund_order / confirm_fund_order / cancel_fund_order /
 set_allocations / track_asset / untrack_asset / news_sources / add_news_source / remove_news_source /
-run_committee / prepare_committee / submit_committee / collect_news / event_history / pending_news / pending_committees / daily_report / quality_status / kb_search / kb_ingest_note / radar_brief — schemas auto-discovered; call them directly, no table lookup needed.
+run_committee / prepare_committee / submit_committee / collect_news / event_history / pending_news / pending_committees / daily_report / quality_status / kb_search / kb_ingest_note / radar_brief / discover_supply_chain — schemas auto-discovered; call them directly, no table lookup needed.
+
+Before running `discover_supply_chain` or `openinvest discover-supply-chain`, set `OPENINVEST_SEC_USER_AGENT` in the CLI or local MCP server environment. Use printable ASCII with an application identifier and a monitored contact email address for SEC EDGAR Fair Access.
+
+Each discovery with candidates attempts to append an audit snapshot to the account's `db/supply-chain-discovery.sqlite3`. Check `audit_snapshot_status` in the result.
+
 Use current explicit user instructions and this request's versioned backend facts for financial constraints. Historical memory is not current cash, positions or a new trading restriction; a long-term preference is not a blanket ban on risk reduction. A verifier must judge only the issued bound packet, without importing unverified memory or conclusions from the proposing agent.
 **Agent-run committee over MCP (no backend LLM key):** `prepare_committee` returns the data blocks, the 6 role
 prompts and `instructions`; play Macro / Quant / Risk (cheap subagents are fine), write the CIO memo yourself,

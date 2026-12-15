@@ -1,8 +1,9 @@
-"""intel_cmds —— openInvest Knowledge Base Wiki (`kb`) & TrendRadar (`radar`) CLI subcommands."""
+"""CLI subcommands for the knowledge base, radar, and supply-chain discovery."""
 from __future__ import annotations
 
 import argparse
 import shutil
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Dict
@@ -20,7 +21,7 @@ from openinvest.services.radar_adapter import _discover_db_files, build_radar_br
 from openinvest.skill_cmds._helpers import _print_json
 from openinvest.utils.advisory import is_advisory_mode
 
-__all__ = ["cmd_kb", "cmd_radar"]
+__all__ = ["cmd_kb", "cmd_radar", "cmd_discover_supply_chain"]
 
 
 def _fail(msg: str) -> None:
@@ -132,3 +133,19 @@ def cmd_radar(args: argparse.Namespace) -> None:
         raise ValueError(f"unknown radar action: {action!r}")
     except (ValueError, OSError) as exc:
         _fail(str(exc))
+
+
+def cmd_discover_supply_chain(args: argparse.Namespace) -> None:
+    """Return the same discovery result as the local MCP tool."""
+    if is_advisory_mode():
+        _fail("discover-supply-chain is blocked in advisory mode (INVEST_ADVISORY_MODE=1)")
+    from openinvest.services.supply_chain_discovery import discover_supply_chain
+
+    try:
+        result = discover_supply_chain(args.theme, exclude_watchlist=args.exclude_watchlist,
+                                       max_candidates=args.max_candidates, as_of=args.as_of)
+    except sqlite3.DatabaseError:
+        _fail("Could not read the local database for supply-chain discovery.")
+    _print_json(result)
+    if result["status"] == "error":
+        sys.exit(1)

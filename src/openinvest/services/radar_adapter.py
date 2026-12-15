@@ -138,6 +138,7 @@ def _read_single_db(
     window_start: datetime,
     backtest_cutoff: Optional[str],
     known_symbols: Sequence[str],
+    strict_snapshot: bool,
 ) -> List[Dict[str, Any]]:
     date_m = _DB_DATE_RE.search(db_path.stem)
     db_date = date_m.group(1) if date_m else None
@@ -146,6 +147,8 @@ def _read_single_db(
     try:
         conn = connect_sqlite_reader(db_path, check_same_thread=False, timeout=5.0)
     except (OSError, sqlite3.Error, ReadOnlyWalUnavailable) as exc:
+        if strict_snapshot:
+            raise
         log.warning("TrendRadar DB unreadable (%s): %s", db_path, exc)
         return []
 
@@ -170,7 +173,10 @@ def _read_single_db(
                 if not title:
                     continue
                 first_dt = _parse_tr_time(row["first_crawl_time"] if "first_crawl_time" in keys else None, db_date=db_date)
-                last_dt = _parse_tr_time(row["last_crawl_time"] if "last_crawl_time" in keys else None, db_date=db_date) or first_dt
+                last_dt = _parse_tr_time(row["last_crawl_time"] if "last_crawl_time" in keys else None, db_date=db_date)
+                if strict_snapshot and (last_dt is None or last_dt > anchor):
+                    continue
+                last_dt = last_dt or first_dt
                 vis_dt = effective_visible_at(None, first_dt)
                 if not is_visible_as_of(vis_dt, anchor, max_cutoff=backtest_cutoff):
                     continue
@@ -213,7 +219,10 @@ def _read_single_db(
                     continue
                 snippet = str((row["summary"] if "summary" in keys else "") or "").strip()[:260]
                 first_dt = _parse_tr_time(row["first_crawl_time"] if "first_crawl_time" in keys else None, db_date=db_date)
-                last_dt = _parse_tr_time(row["last_crawl_time"] if "last_crawl_time" in keys else None, db_date=db_date) or first_dt
+                last_dt = _parse_tr_time(row["last_crawl_time"] if "last_crawl_time" in keys else None, db_date=db_date)
+                if strict_snapshot and (last_dt is None or last_dt > anchor):
+                    continue
+                last_dt = last_dt or first_dt
                 pub_dt = _parse_tr_time(row["published_at"] if "published_at" in keys else None, db_date=db_date)
                 vis_dt = effective_visible_at(pub_dt, first_dt)
                 if not is_visible_as_of(vis_dt, anchor, max_cutoff=backtest_cutoff):
@@ -255,8 +264,9 @@ def load_trendradar_items(
     as_of: Optional[datetime] = None,
     backtest_cutoff: Optional[str] = None,
     known_symbols: Sequence[str] = (),
+    strict_snapshot: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Load and bitemporally filter items from TrendRadar SQLite DB(s)."""
+    """Load TrendRadar items. Strict snapshots require a cutoff-visible last crawl."""
     if as_of is not None and as_of.tzinfo is None:
         raise ValueError("as_of must be timezone-aware")
     anchor = (as_of or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -271,6 +281,7 @@ def load_trendradar_items(
                 window_start=window_start,
                 backtest_cutoff=backtest_cutoff,
                 known_symbols=known_symbols,
+                strict_snapshot=strict_snapshot,
             )
         )
     return out

@@ -26,6 +26,10 @@ db/*.db
 db/*.sqlite-journal
 db/*.db-shm
 db/*.db-wal
+db/*.sqlite3
+db/*.sqlite3-journal
+db/*.sqlite3-shm
+db/*.sqlite3-wal
 
 # fcntl 文件锁
 *.lock
