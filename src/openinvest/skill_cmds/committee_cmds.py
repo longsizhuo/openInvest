@@ -30,6 +30,8 @@ __all__ = [
     "cmd_prepare_committee",
     "cmd_research_bundle",
     "cmd_warm_research_cache",
+    "cmd_export_research_cache",
+    "cmd_merge_research_cache",
     "cmd_run_committee",
     "cmd_save_committee",
 ]
@@ -145,12 +147,45 @@ def cmd_ibkr_autopilot(args: argparse.Namespace) -> None:
 
 
 def cmd_warm_research_cache(args: argparse.Namespace) -> None:
-    from openinvest.services.chronos_cache import warm_chronos_cache
+    from openinvest.services.chronos_cache import CORE_WARM_SYMBOLS, export_chronos_cache, warm_chronos_cache
+    from openinvest.services.symbol_map import normalize_symbol
 
-    results = warm_chronos_cache(args.symbols)
-    _print_json({"chronos_bolt": results})
-    if any(result["status"] == "unavailable" for result in results.values()):
+    preset = CORE_WARM_SYMBOLS if args.preset == "core50" else ()
+    selected = {}
+    for symbol in (*preset, *(args.symbols or ())):
+        selected.setdefault(normalize_symbol(symbol), symbol)
+    if not selected:
+        print("research-cache warm 至少需要 --symbols 或 --preset", file=sys.stderr)
+        raise SystemExit(2)
+
+    symbols = list(selected.values())
+    results = warm_chronos_cache(symbols, device=args.device)
+    output = {"chronos_bolt": results}
+    usable = sum(result["status"] in ("warmed", "hit") for result in results.values())
+    unavailable = sum(result["status"] == "unavailable" for result in results.values())
+    if usable == 0 or (unavailable and not args.allow_partial):
+        _print_json(output)
         raise SystemExit(1)
+    if args.export_dir is not None:
+        output["export"] = export_chronos_cache(args.export_dir, symbols=symbols)
+    _print_json(output)
+
+
+def cmd_export_research_cache(args: argparse.Namespace) -> None:
+    from openinvest.services.chronos_cache import export_chronos_cache
+
+    _print_json(export_chronos_cache(args.out_dir, symbols=args.symbols))
+
+
+def cmd_merge_research_cache(args: argparse.Namespace) -> None:
+    from openinvest.services.chronos_cache import merge_chronos_cache
+
+    try:
+        summary = merge_chronos_cache(args.input_dir, allowed_symbols=args.allowed_symbols)
+    except ValueError as exc:
+        _print_json({"status": "error", "error": str(exc)})
+        raise SystemExit(1) from None
+    _print_json(summary)
 
 
 def cmd_research_bundle(args: argparse.Namespace) -> None:

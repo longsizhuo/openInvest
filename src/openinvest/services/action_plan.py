@@ -113,12 +113,14 @@ def build_action_plan(*, research_bundle_ref: dict | None = None) -> dict:
 def _risk_display(view, interval):
     windows = {}
     for horizon, window in interval['windows'].items():
-        coverage = window['coverage']
-        sample = (f"过去同期限的 {window['oos_n']} 次检验中，实际涨跌落在区间内的比例为 {coverage:.0%}。"
-                  if coverage is not None else "同期限暂无可用的历史检验样本。")
+        coverage, samples = window.get('coverage'), window.get('oos_n')
+        sample = (f"过去同期限的 {samples} 次检验中，实际涨跌落在区间内的比例为 {coverage:.0%}。"
+                  if type(coverage) in (int, float) and samples is not None else "同期限暂无可用的历史检验样本。")
+        step = window.get('session_step')
+        estimate = f"（模型按 {step} 个交易日估算）" if step is not None else ""
         windows[horizon] = {
             **window,
-            'summary': f"约 {horizon[:-1]} 个日历天（模型按 {window['session_step']} 个交易日估算），"
+            'summary': f"约 {horizon[:-1]} 个日历天{estimate}，"
                        f"收盘涨跌幅的参考范围是 {window['p10']:+.2%} 至 {window['p90']:+.2%}。"
                        + sample,
         }

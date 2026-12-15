@@ -1,6 +1,7 @@
-"""Local CPU inference and walk-forward comparison for signed price research."""
+"""Local inference and walk-forward comparison for signed price research."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from importlib.metadata import version
 from importlib.util import find_spec
@@ -28,14 +29,18 @@ RANK_BINS = 5
 
 
 class ResearchModelsUnavailable(ValueError):
-    """An explicitly requested optional model cannot be imported."""
+    """An explicitly requested model or its compute device is unavailable."""
 
 
 class PriceModels:
-    def __init__(self, selected):
+    def __init__(self, selected, *, device: str | None = None):
         self.selected = tuple(selected)
         if not self.selected or len(set(self.selected)) != len(self.selected) or set(self.selected) - set(PRICE_MODELS):
             raise ValueError(f"specify distinct price models from {', '.join(PRICE_MODELS)}")
+        requested_device = os.getenv("OPENINVEST_CHRONOS_DEVICE", "cpu") if device is None else device
+        requested_device = requested_device.strip().lower()
+        if requested_device not in ("cpu", "cuda", "auto"):
+            raise ValueError("Chronos-Bolt device must be cpu, cuda, or auto")
         self.provenance = {name: {} for name in self.selected}
         if "internal_calibrated_regime" in self.selected:
             self.provenance["internal_calibrated_regime"] = {"fit": "conditional_empirical_shrinkage_and_band_expansion"}
@@ -43,13 +48,21 @@ class PriceModels:
             self.provenance["sklearn_quantile"] = {"fit": "QuantileRegressor(highs)_and_LogisticRegression(lbfgs)",
                                                    "packages": {"scikit-learn": version("scikit-learn")}}
         self.chronos = None
+        self.chronos_device = "cpu"
         if "chronos_bolt" in self.selected:
             _require("chronos_bolt", "chronos", "torch")
+            if requested_device != "cpu":
+                import torch
+
+                if torch.cuda.is_available():
+                    self.chronos_device = "cuda"
+                elif requested_device == "cuda":
+                    raise ResearchModelsUnavailable("Chronos-Bolt requires an available CUDA device")
             self.provenance["chronos_bolt"] = {
                 "weights": CHRONOS_REPO, "revision": CHRONOS_REVISION,
                 "pretraining_cutoff_upper_bound": CHRONOS_CUTOFF_BOUND,
                 "cutoff_basis": "original_public_release; exact_corpus_cutoff_undisclosed",
-                "context_bars": CHRONOS_CONTEXT, "device": "cpu", "dtype": "float32",
+                "context_bars": CHRONOS_CONTEXT, "device": self.chronos_device, "dtype": "float32",
                 "calendar_mapping": "median_matured_session_steps_in_training_tape",
                 "p_below": "linear_cdf_between_native_deciles_clipped_to_p10_p90",
                 "packages": {name: version(name) for name in ("chronos-forecasting", "torch", "transformers")},
@@ -116,16 +129,18 @@ class PriceModels:
             from chronos import ChronosBoltPipeline
 
             self.chronos = ChronosBoltPipeline.from_pretrained(
-                CHRONOS_REPO, revision=CHRONOS_REVISION, device_map="cpu", dtype=torch.float32,
+                CHRONOS_REPO, revision=CHRONOS_REVISION, device_map=self.chronos_device, dtype=torch.float32,
                 use_safetensors=True, token=False,
             )
-        for batch in batched(active, 8):
+        batch_size = 32 if self.chronos_device == "cuda" else 8
+        for batch in batched(active, batch_size):
             contexts = [torch.tensor(close.to_numpy(), dtype=torch.float32) for _, close, _ in batch]
             quantiles, _ = self.chronos.predict_quantiles(
                 contexts, prediction_length=max(max(steps.values()) for _, _, steps in batch),
                 quantile_levels=list(CHRONOS_LEVELS),
             )
-            for (index, close, steps), prediction in zip(batch, quantiles.numpy(), strict=True):
+            predictions_cpu = quantiles.detach().cpu().numpy()
+            for (index, close, steps), prediction in zip(batch, predictions_cpu, strict=True):
                 returns = np.maximum(prediction.astype(float) / close.iat[-1] - 1, -1)
                 if not np.isfinite(returns).all():
                     raise ValueError("Chronos-Bolt returned non-finite forecasts")
