@@ -1,8 +1,8 @@
 """Equibles 可选数据源：A 股 / 港股的最近一期利润表 + Yahoo 拿不到时的日线兜底
 
-Yahoo Finance 仍是默认。只有设了 EQUIBLES_API_KEY 才启用——每个用户自己去
-https://equibles.com/dashboard/apikeys 免费注册拿 key（免费档 100 次/天，REST 与 MCP
-共用额度，00:00 UTC 重置）。没设 key → 一律返回 ""，委员会输入与之前逐字相同。
+Yahoo Finance 仍是默认。客户端并列接入 Equibles 的 OAuth 会话由客户端管理。
+本适配器只读取进程的 EQUIBLES_API_KEY。无 key 时在读取公开行情缓存前退出，
+利润表返回空字符串，日线返回 None。不要在多用户进程内按请求切换环境变量。
 
 为什么走 MCP 而不是 REST：Equibles 的 REST 公司数据端点只认美股 ticker，非美上市
 （MIC:TICKER，如 XHKG:00005）的财报 / 电话会只有 MCP 工具读得到

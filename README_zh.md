@@ -73,6 +73,14 @@ mcp_servers:
 
 </details>
 
+**可选的 [Equibles](https://equibles.com/docs/mcp) 研究工具**
+
+保留 openInvest 连接，用个人免费账号单独授权 Equibles。Codex 执行 `codex mcp add equibles --url https://mcp.equibles.com/mcp`，如需单独登录，再执行 `codex mcp login equibles`。Cursor 可参考[双服务配置](examples/equibles.cursor.json)，只合并缺少的服务，保留已有配置。
+
+分别请 openInvest 运行 `doctor`，请 Equibles 运行 `GetStockPrices(ticker="XHKG:00005", maxResults=1)`。核对交易日期、收盘价和 [Equibles 来源](https://equibles.com)。遇到 401 请登录 Equibles。只向 Equibles 提交公开代码和查询参数，不转发账本、持仓或另一服务的凭证。
+
+客户端 OAuth 供交互研究使用。后台任务无法沿用客户端登录。需要自动补充 A 股和港股利润表、在 Yahoo Finance 失败时补日线，请在个人后端环境中保留 `EQUIBLES_API_KEY`。
+
 **2. OAuth 登录并初始化账本**
 
 1. 打开[连接 MCP](https://openinvest.involutionhell.com/connect/)用 Google 或 GitHub 登录（或在客户端拉起浏览器时直接完成 OAuth 授权）。

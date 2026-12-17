@@ -73,6 +73,14 @@ For clients without OAuth support, generate a personal access token in [Account 
 
 </details>
 
+**Optional research with [Equibles](https://equibles.com/docs/mcp)**
+
+Keep your openInvest connection. Add Equibles separately with your own free account. In Codex run `codex mcp add equibles --url https://mcp.equibles.com/mcp`, then `codex mcp login equibles` if prompted to sign in separately. In Cursor merge the [two-server example](examples/equibles.cursor.json) into `mcpServers` without replacing existing entries.
+
+Check each connection independently. Ask openInvest for `doctor` and Equibles for `GetStockPrices(ticker="XHKG:00005", maxResults=1)`. Expect a dated close with [Equibles attribution](https://equibles.com). A 401 requires Equibles sign-in. Send only the public ticker and query parameters. Keep ledger data and credentials out of the other service.
+
+Client OAuth covers interactive research. For automatic A-share and HK income statements and daily bars when Yahoo Finance fails, keep `EQUIBLES_API_KEY` in your own backend environment. Background jobs cannot use the client's login.
+
 **2. Sign in & initialize**
 
 1. Open [Connect MCP](https://openinvest.involutionhell.com/connect/) and sign in with Google or GitHub (or finish OAuth directly when your client opens the browser).

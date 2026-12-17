@@ -50,6 +50,14 @@ def test_no_key_returns_empty_without_network(monkeypatch):
     assert equibles.build_fundamentals_brief("0005.HK") == ""
 
 
+def test_blank_key_skips_shared_cache_and_requests(monkeypatch):
+    monkeypatch.setenv("EQUIBLES_API_KEY", "  ")
+    monkeypatch.setattr(equibles, "MarketCache", lambda: pytest.fail("cache accessed without key"))
+    monkeypatch.setattr(equibles.requests, "post", lambda *a, **k: pytest.fail("unexpected request"))
+    assert equibles.build_fundamentals_brief("0005.HK") == ""
+    assert equibles.fetch_daily_prices("0005.HK", "2026-06-01") is None
+
+
 def test_non_cn_hk_symbol_skips_network(monkeypatch):
     monkeypatch.setenv("EQUIBLES_API_KEY", "eq_test")
     monkeypatch.setattr(equibles.requests, "post", lambda *a, **k: pytest.fail("不该发请求"))

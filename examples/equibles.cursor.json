@@ -1,0 +1,6 @@
+{
+  "mcpServers": {
+    "openinvest": { "url": "https://openinvest.involutionhell.com/mcp" },
+    "equibles": { "url": "https://mcp.equibles.com/mcp" }
+  }
+}
