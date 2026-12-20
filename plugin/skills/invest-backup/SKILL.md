@@ -36,6 +36,17 @@ openInvest's real data (holdings/strategy/user profile/committee records under `
 - **`backup` is safe to run while the scheduler is running** (`restore` is not — see above). It first flushes (checkpoints) the WAL of the SQLite databases into their main files, and any `*.db-wal` that could not be flushed is packed too — trades that exist only in the write-ahead log are not lost. (Backends older than this behaviour skip the flush with a warning on stderr; the `*.db-wal` files are still packed.)
 - **list**: lists existing backups, newest first, with sizes — both manual `openinvest-backup-*.zip` and the backend's daily automatic `auto_*.zip` (scheduler job `backup`, 03:30 Asia/Shanghai, keeps the latest 14; no `.backtest*` on weekdays, Sunday's `auto_*_full.zip` includes it; `restore` accepts either).
 
+## Backup privacy
+
+Treat ZIP files as private. They contain holdings and may include API or SMTP
+credentials from `.env`. Anyone able to read an archive can open it without a password.
+On POSIX filesystems, new archives and backup directories default to owner-only access,
+including on the legacy path. Existing directory permissions remain unchanged.
+
+Keep backups on a private disk. Ask before sharing an archive and explain which
+financial data and credentials it contains and who will receive it. Restore only
+a trusted archive after confirming the source and any data that would be overwritten.
+
 ## What is not included
 
 - The `memory/.backtest*` family of directories (about 240 MB zipped as of 2026-10, ~90% of a full backup). The historical backtest caches in there are regenerable with scripts like `scripts/backtest_committee.py`, but `memory/.backtest/` also holds the forward paper fleet (from 2026-07-24), which cannot be re-run. The manual `backup` therefore does **not exclude** them (it means "the entire data directory"). The backend's automatic `auto_*.zip` leaves them out on weekdays and includes them once a week (Sunday, Asia/Shanghai) as `auto_*_full.zip`.

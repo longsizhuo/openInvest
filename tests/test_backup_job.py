@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import functools
+import os
 import shutil
 import sqlite3
 import zipfile
@@ -272,3 +273,62 @@ def test_backup_does_not_unlink_another_slow_writers_archive(tmp_path):
     backup.run(root=root, now=T0)
     assert other.read_bytes() == b"still writing"
     assert list(out.glob("*.tmp")) == [other]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file permissions")
+@pytest.mark.parametrize("manual", [False, True])
+def test_new_backup_files_are_private_with_permissive_umask(tmp_path, monkeypatch, manual):
+    """Both scheduler and manual entry points protect archives before publication."""
+    import stat
+
+    root = tmp_path / "home"
+    (root / "memory").mkdir(parents=True)
+    (root / "memory/portfolio.md").write_text("fixture holdings")
+    (root / ".env").write_text("FAKE_KEY=fixture-only")
+    original_zip = zipfile.ZipFile
+
+    def private_zip(file, *args, **kwargs):
+        if args and args[0] == "w":
+            assert stat.S_IMODE(os.fstat(file.fileno()).st_mode) == 0o600
+        return original_zip(file, *args, **kwargs)
+
+    monkeypatch.setattr(backup.zipfile, "ZipFile", private_zip)
+    previous = os.umask(0o022)
+    try:
+        result = backup.run(root=root, now=T0, manual=manual)
+    finally:
+        os.umask(previous)
+    path = Path(result["path"])
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert not list(path.parent.glob("*.tmp"))
+    with original_zip(path) as archive:
+        assert archive.read("memory/portfolio.md") == b"fixture holdings"
+        if manual:
+            assert archive.read(".env") == b"FAKE_KEY=fixture-only"
+        else:
+            assert ".env" not in archive.namelist()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file permissions")
+def test_backup_replaces_same_minute_archive_privately(tmp_path):
+    """Preserve same-minute replacement without reusing broad-permission staging."""
+    import stat
+
+    root = tmp_path / "home"
+    (root / "memory").mkdir(parents=True)
+    portfolio = root / "memory/portfolio.md"
+    portfolio.write_text("old fixture")
+    first = backup.run(root=root, now=T0)
+    path = Path(first["path"])
+    path.chmod(0o644)
+    portfolio.write_text("new fixture")
+    previous = os.umask(0o022)
+    try:
+        second = backup.run(root=root, now=T0)
+    finally:
+        os.umask(previous)
+    assert second["path"] == first["path"]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    with zipfile.ZipFile(path) as archive:
+        assert archive.read("memory/portfolio.md") == b"new fixture"
