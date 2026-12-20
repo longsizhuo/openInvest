@@ -21,7 +21,7 @@ from scripts.research.regret_window import (
     CIO_ACTION, CalibrationCase, ResearchWindow, classify_evidence, score_window, session_history, window_policy,
 )
 
-V1 = Path("experiments/dspy_trainset_v1_2024_05_to_11.json")
+V1 = Path("experiments/archive_dspy/dspy_trainset_v1_2024_05_to_11.json")
 CLOSED_LOOP = Path("experiments/closed-loop-skill-test/data/holdout_baseline_2025-2026.tar.gz")
 V1_HASH = "32bae26b4b19a9f83ce3df263575d4e59758e167a84e90cefa1f36efcb59ebd8"
 HOLDOUT_HASH = "42d8d5cfe2a4c3c89442f3b98604706a4cf38a3fddd282cd1063e5f974603c59"

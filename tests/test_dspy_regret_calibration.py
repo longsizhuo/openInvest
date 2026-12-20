@@ -8,7 +8,7 @@ import pytest
 from openinvest.calc.cashflow import Posting
 from openinvest.calc.regret_utility import HorizonPair, HorizonSession
 from openinvest.calc.user_alpha import HorizonInputs
-from scripts.research.regret_chronology import asof_evidence
+from scripts.research.regret_chronology import asof_evidence, original_actions
 from scripts.research.regret_window import CalibrationCase, ResearchWindow, classify_evidence, score_window
 from scripts.research.rl_optimize_regret import (
     compile_rules, dspy_dataset, evidence_at_cutoff, regret_metric, split_archive, summarize,
@@ -124,3 +124,10 @@ def test_real_dspy_compiler_only_receives_asof_inputs(monkeypatch):
     rules, scores = compile_rules(fit)
     assert rules == {"supported_pullback": "ADD", "downside": "HOLD", "unconfirmed": "HOLD"}
     assert len(scores) == 4
+
+
+def test_archived_training_set_remains_readable():
+    from collections import Counter
+
+    # original_actions verifies the pinned hashes before reading the two cohorts.
+    assert Counter(row[0] for row in original_actions()) == {"fit": 66, "holdout": 520}

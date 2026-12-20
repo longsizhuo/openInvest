@@ -17,13 +17,13 @@ DSPy 怎么帮：
 用法:
     # Smoke test (推荐先跑这个，确认 pipeline 没炸)
     python -m scripts.archive.rl_optimize_prompts \\
-        --trainset experiments/dspy_trainset_v1_2024_05_to_11.json \\
+        --trainset experiments/archive_dspy/dspy_trainset_v1_2024_05_to_11.json \\
         --output experiments/dspy_optimized_v1.json \\
         --smoke-test
 
     # 正式（耗 ~30min ~¥3）
     python -m scripts.archive.rl_optimize_prompts \\
-        --trainset experiments/dspy_trainset_v1_2024_05_to_11.json \\
+        --trainset experiments/archive_dspy/dspy_trainset_v1_2024_05_to_11.json \\
         --output experiments/dspy_optimized_v1.json \\
         --n-candidates 10 --n-bootstrap 4
 """
