@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.77.2](https://github.com/longsizhuo/openInvest/compare/v0.77.1...v0.77.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **ledger:** return the persisted balance after deposits and withdrawals ([#657](https://github.com/longsizhuo/openInvest/issues/657)) ([c014633](https://github.com/longsizhuo/openInvest/commit/c014633c28e8a4d1b2266a2a4a1ce74c18e35ec7))
+
 ## [0.77.1](https://github.com/longsizhuo/openInvest/compare/v0.77.0...v0.77.1) (2026-12-15)
 
 
