@@ -163,22 +163,28 @@ def _impl_analyze_multi_timeframe(symbol: str, label: Optional[str] = None) -> s
 
 
 def _impl_get_macro_snapshot() -> Dict[str, Any]:
+    return _macro_snapshot_at(datetime.now(timezone.utc), historical=False)
+
+
+def _macro_snapshot_at(now: datetime, *, historical: bool) -> Dict[str, Any]:
     from openinvest.utils.exchange_fee import get_history_data, macro_daily_source
     from openinvest.utils.market_observation import frame_observation
     from openinvest.core.config import load_config
-    now = datetime.now(timezone.utc)
     max_age = load_config().staleness.price_stale_days
-    out: Dict[str, Any] = {"as_of": now.isoformat(timespec="seconds"),
-        "as_of_kind": "snapshot_collected_at_not_market_observation", "observations": {},
+    observation_time = now if historical else None
+    out: Dict[str, Any] = {
+        "as_of": now.isoformat(timespec="seconds"),
+        "as_of_kind": "backtest_decision_day_utc" if historical else "snapshot_collected_at_not_market_observation",
+        "observations": {},
         "real_yield_level": None, "real_yield_direction": None,
         "tip_interpretation": "ETF price return only; does not establish real yields or a gold trading signal."}
     def observed(symbol, period, name, *, daily=False):
         try:
             frame = get_history_data(symbol, period)
             last_bar = str(frame.index[-1]) if frame is not None and not frame.empty else None
-            observation = frame_observation(frame)
+            observation = frame_observation(frame, now=observation_time)
             if daily:
-                result = macro_daily_source(frame, symbol, max_age=max_age)
+                result = macro_daily_source(frame, symbol, max_age=max_age, now=observation_time)
                 if result is not None:
                     observation = result[0]
                 available = result is not None and (name != "tip_1mo_pct" or result[2] is not None)

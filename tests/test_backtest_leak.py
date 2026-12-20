@@ -160,3 +160,37 @@ def test_prompt_has_no_decision_date(seeded_tmp_store, monkeypatch, tmp_path):
         blob = f"{sysp}\n{user}"
         assert _LEAK_DATE not in blob, f"{role} prompt 漏了字面 decision_date {_LEAK_DATE}"
         assert _LEAK_YEAR not in blob, f"{role} prompt 漏了年份 {_LEAK_YEAR}（年代指纹）"
+
+
+def test_macro_snapshot_obeys_decision_clock_and_restores_live_tools(seeded_tmp_store):
+    import json
+    from openinvest.capabilities import tools
+    live = tools.TOOL_IMPL["get_macro_snapshot"]
+    with _patch_tools_to_date(CUT):
+        snap = json.loads(tools.execute_tool_call("get_macro_snapshot", {}))
+        assert snap["as_of"] == f"{CUT}T23:59:59+00:00"
+        assert snap["as_of_kind"] == "backtest_decision_day_utc"
+        assert snap["vix"] is not None
+        assert snap["observations"]["vix"]["last_bar"].startswith(CUT)
+        assert snap["dxy"] is None  # daily source evidence is still required
+    assert tools.TOOL_IMPL["get_macro_snapshot"] is live
+    assert tools._impl_get_macro_snapshot is live
+
+
+def test_macro_backtest_keeps_stale_and_missing_rows_unavailable(seeded_tmp_store):
+    from openinvest.capabilities import tools
+
+    with _patch_tools_to_date("2021-04-30"):
+        snap = tools._impl_get_macro_snapshot()
+        assert snap["observations"]["vix"]["last_bar"].startswith("2020-02-13")
+        assert not snap["observations"]["vix"]["available"]
+        assert snap["vix"] is None
+
+
+def test_macro_tool_clock_cannot_be_supplied_by_caller(seeded_tmp_store):
+    import json
+    from openinvest.capabilities import tools
+
+    with _patch_tools_to_date(CUT):
+        result = json.loads(tools.execute_tool_call("get_macro_snapshot", {"now": "2030-01-01"}))
+        assert "error" in result
