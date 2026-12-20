@@ -1,0 +1,88 @@
+"""Consent for sending holdings to a model is independent of ledger writes."""
+import io
+import json
+
+import pytest
+
+from openinvest.cli import build_parser
+from openinvest.services import holdings_import as service
+from openinvest.skill_cmds import lifecycle_cmds
+from openinvest.utils import llm
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    calls = []
+    monkeypatch.setattr(llm, "get_llm_config_safe", lambda: (
+        "fixture", "https://example.invalid:8443/private/v1?key=private", "demo", "demo"
+    ))
+
+    def parse(text, **kwargs):
+        calls.append(text)
+        return {"holdings": [], "cash": {}}
+
+    monkeypatch.setattr(service, "_parse_holdings_with_llm", parse)
+    return calls
+
+
+def test_origin_omits_private_fields():
+    assert service.holdings_origin("https://EXAMPLE.invalid:443/v1?token=test") == "https://example.invalid"
+    assert service.holdings_origin("http://[::1]:123/v1") == "http://[::1]:123"
+    for url in ("https://user:pass@example.invalid/v1", "not-a-url", "file:///test"):
+        with pytest.raises(ValueError, match="LLM_BASE_URL"):
+            service.holdings_origin(url)
+
+
+@pytest.mark.parametrize("commit", [False, True])
+def test_web_requires_approval_even_for_preview(provider, commit, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from openinvest.connectors.web_api.routers import holdings_write
+
+    app = FastAPI()
+    app.include_router(holdings_write.router)
+    app.dependency_overrides[holdings_write.get_pm] = lambda: object()
+    client = TestClient(app)
+    writes = []
+    monkeypatch.setattr(service, "commit_parsed", lambda pm, parsed: writes.append(parsed) or {})
+    url = "/api/holdings/import"
+    origin = "https://example.invalid:8443"
+    assert client.get(url + "/recipient").json() == {"origin": origin}
+    payload = {"content": "synthetic private position", "commit": commit}
+    for allowed in (None, "https://example.invalid", "https://other.invalid"):
+        response = client.post(url, json={**payload, "allow_llm_origin": allowed})
+        assert response.status_code == 403
+        assert "private" not in response.text
+    assert not provider and not writes
+    assert client.post(url, json={**payload, "allow_llm_origin": origin}).status_code == 200
+    assert provider == [payload["content"]]
+    assert len(writes) == int(commit)
+
+
+def test_cli_commit_does_not_imply_permission(provider, capfd):
+    parser = build_parser()
+    args = parser.parse_args(["import", "--text", "private row", "--commit"])
+    with pytest.raises(SystemExit):
+        args.func(args)
+    denial = capfd.readouterr().out
+    assert "private" not in denial and "--allow-llm-origin" in denial
+    assert not provider
+    args = parser.parse_args(["import", "--text", "sample", "--allow-llm-origin", "https://example.invalid:8443"])
+    args.func(args)
+    assert provider == ["sample"]
+
+
+def test_init_denies_before_writes_even_with_existing_key(tmp_path, monkeypatch, capfd):
+    monkeypatch.setattr(lifecycle_cmds, "ROOT", tmp_path)
+    monkeypatch.setattr(lifecycle_cmds, "_parse_holdings_with_llm", lambda *a, **kw: pytest.fail("unexpected parse"))
+    original = "LLM_API_KEY=synthetic\nLLM_BASE_URL=https://example.invalid/v1\n"
+    (tmp_path / ".env").write_text(original)
+    payload = {"profile": {"holdings_description": "private"}, "allow_llm_origin": "https://example.invalid"}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    args = build_parser().parse_args(["init", "--from-stdin", "--force"])
+    with pytest.raises(SystemExit) as exc:
+        args.func(args)
+    assert exc.value.code == 1
+    assert "--allow-llm-origin" in capfd.readouterr().out
+    assert (tmp_path / ".env").read_text() == original
+    assert not (tmp_path / "user_profile.json").exists()

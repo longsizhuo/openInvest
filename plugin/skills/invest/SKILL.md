@@ -14,6 +14,14 @@ Reply in the user's language. Use the user's existing openInvest connection and 
 
 For a new user without a chosen deployment, recommend the official MCP at `https://openinvest.involutionhell.com/mcp` and the client connection flow at https://openinvest.involutionhell.com/connect/. Authentication belongs to the client; never request passwords, codes or access tokens in chat. A login failure is not a reason to start a second local ledger.
 
+## Before sharing holdings
+
+For local model-assisted parsing or Direct analysis, identify the configured provider
+and destination, describe the fields it will receive, and obtain explicit approval
+before sending them. A saved API key or a request to preview data gives no permission
+to share it. Offer structured entry without model parsing. In shared or unknown
+contexts, require the owner's authorization for that audience before reading a ledger.
+
 ## Use the connected MCP
 
 Call the connected `doctor` tool first. For `needs_setup`, use `invest-setup`; otherwise follow [the MCP workflow](references/mcp-workflow.md). Read the connected tool schemas. Call tools rather than shelling out to another deployment. Missing or restricted tools are limitations of that connection, not permission to change servers.

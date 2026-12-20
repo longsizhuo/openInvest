@@ -90,7 +90,7 @@ def _parse_holdings_with_llm(
 
     base_url / model 不传 → 走 utils.llm 默认值（LLM_*，fallback DEEPSEEK_*）
     """
-    from openai import OpenAI
+    from openai import DefaultHttpxClient, OpenAI
 
     from openinvest.utils.llm import (
         get_llm_config_safe,
@@ -103,21 +103,26 @@ def _parse_holdings_with_llm(
     base_url = base_url or _bu
     model = model or _m
 
-    client = OpenAI(**openai_client_kwargs(api_key, base_url, extra_headers=extra_headers))
+    # Keep the approved request on its original endpoint, including on 307/308.
+    transport = DefaultHttpxClient(base_url=base_url, follow_redirects=False)
     # DeepSeek v4 默认 thinking 模式，关掉走旧 chat 行为；千问/智谱不需要
     extra_body = {}
     if needs_thinking_disabled(model):
         extra_body["thinking"] = {"type": "disabled"}
-    resp = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": _HOLDINGS_PARSE_SYSTEM_PROMPT},
-            {"role": "user", "content": description},
-        ],
-        **sampling_kwargs(model, 0.0),
-        **json_object_kwargs(model),
-        extra_body=extra_body or None,
-    )
+    with transport:
+        client = OpenAI(**openai_client_kwargs(
+            api_key, base_url, extra_headers=extra_headers, http_client=transport,
+        ))
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": _HOLDINGS_PARSE_SYSTEM_PROMPT},
+                {"role": "user", "content": description},
+            ],
+            **sampling_kwargs(model, 0.0),
+            **json_object_kwargs(model),
+            extra_body=extra_body or None,
+        )
     raw = resp.choices[0].message.content or "{}"
     parsed = json.loads(raw)
     # 兜底归一化：保证两个顶层 key 都在
@@ -126,7 +131,33 @@ def _parse_holdings_with_llm(
     return enrich_fund_holdings(parsed)
 
 
-def parse_holdings(content: str) -> Dict[str, Any]:
+class HoldingsConsentRequired(ValueError):
+    """Approval applies only to one request to the displayed model origin."""
+
+
+def holdings_origin(base_url: str) -> str:
+    # Use the same URL parser as the SDK. Never return credentials, paths or queries.
+    from httpx import URL, InvalidURL
+    try:
+        url = URL(base_url)
+        if url.scheme in {"https", "http"} and url.host and not url.userinfo:
+            return f"{url.scheme}://{url.netloc.decode('ascii')}"
+    except (InvalidURL, ValueError, UnicodeError):
+        pass
+    raise ValueError("模型服务地址无效，请检查 LLM_BASE_URL")
+
+
+def require_holdings_consent(base_url: str, approved: Optional[str]) -> None:
+    origin = holdings_origin(base_url)
+    if approved != origin:
+        raise HoldingsConsentRequired(
+            f"解析会将完整持仓文本（含数量、成本及现金）发送到 {origin}，预览也需要发送。"
+            f"仅在用户明确同意本次发送后，CLI 才可添加 --allow-llm-origin {origin}，"
+            "或在 API 中提供 allow_llm_origin。也可以使用结构化持仓录入。"
+        )
+
+
+def parse_holdings(content: str, *, allow_llm_origin: Optional[str] = None) -> Dict[str, Any]:
     """freeform 文本 / CSV → {cash, holdings} 预览。Key 从 utils.llm 配置解析。
 
     无 LLM key → ValueError（调用方转 400 / 报错，不静默吞）。
@@ -135,6 +166,7 @@ def parse_holdings(content: str) -> Dict[str, Any]:
     api_key, base_url, model, _ = get_llm_config_safe()
     if not api_key:
         raise ValueError("未配置 LLM_API_KEY / DEEPSEEK_API_KEY，无法解析持仓文本")
+    require_holdings_consent(base_url, allow_llm_origin)
     return _parse_holdings_with_llm(content, api_key=api_key, base_url=base_url, model=model)
 
 

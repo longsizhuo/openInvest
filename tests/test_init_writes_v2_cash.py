@@ -103,7 +103,7 @@ def test_force_reinit_with_key_records_holdings_unless_traded(tmp_path, fake_llm
 
     before = (tmp_path / "memory" / "portfolio.md").read_bytes()
     out = _run_init(tmp_path, {"profile": profile, "env": {"LLM_API_KEY": "sk-fake", "LLM_BASE_URL": fake_llm}},
-                    "--force")
+                    "--force", "--allow-llm-origin", fake_llm.removesuffix("/v1"))
     assert out.returncode == 0, out.stderr
     result = _json(out)
     pm = PortfolioManager(MemoryStore(tmp_path / "memory"))
@@ -218,7 +218,7 @@ def test_parse_failed_and_no_cash_next_steps(tmp_path):
     # 有 key 但 LLM 挂了：不能落到 completed_full（指去 adding-assets 的普通 buy）
     dead = {"profile": _NOKEY["profile"], "env": {"LLM_API_KEY": "sk-fake", "LLM_BASE_URL": "http://127.0.0.1:9",
                                                    "EMAIL_SENDER": "a@example.com", "EMAIL_PASSWORD": "x"}}
-    r = _json(_run_init(tmp_path / "dead", dead))
+    r = _json(_run_init(tmp_path / "dead", dead, "--allow-llm-origin", "http://127.0.0.1:9"))
     assert "LLM parse failed" in r["holdings_parse_note"]
     assert "--existing-position" in r["next_step"] and "adding-assets" not in r["next_step"]
     assert r["cash_recorded"] == {"CNY": 50000.0}
@@ -275,7 +275,7 @@ def test_init_names_fund_it_could_not_convert(tmp_path, fake_llm, monkeypatch):
     for var in ("HTTPS_PROXY", "https_proxy"):   # urllib 小写优先，两个都钉
         monkeypatch.setenv(var, "http://127.0.0.1:9")
     out = _run_init(tmp_path, {"profile": {"name": "T", "holdings_description": "123456 持有金额 1 万，收益 500"},
-                               "env": {"LLM_API_KEY": "sk-fake", "LLM_BASE_URL": fake_llm}})
+                               "env": {"LLM_API_KEY": "sk-fake", "LLM_BASE_URL": fake_llm}}, "--allow-llm-origin", fake_llm.removesuffix("/v1"))
     assert out.returncode == 0, out.stderr
     r = _json(out)
     assert "fund not converted: FUND:123456" in r["holdings_parse_note"]
@@ -291,11 +291,11 @@ def test_parse_without_cash_keeps_current_assets_cash(tmp_path, fake_llm, monkey
     key_env = {"LLM_API_KEY": "sk-fake", "LLM_BASE_URL": fake_llm}
     (tmp_path / "fresh").mkdir()
     (tmp_path / "force").mkdir()
-    r = _json(_run_init(tmp_path / "fresh", {"profile": _NOKEY["profile"], "env": key_env}))
+    r = _json(_run_init(tmp_path / "fresh", {"profile": _NOKEY["profile"], "env": key_env}, "--allow-llm-origin", fake_llm.removesuffix("/v1")))
     assert r["user_review_required"] is True and r["cash_recorded"] == {"CNY": 50000.0}
     # no-key → 配 key 后 init --force（no-key 话术推荐的路径）：已录现金不能被抹掉
     assert _json(_run_init(tmp_path / "force", _NOKEY))["cash_recorded"] == {"CNY": 50000.0}
-    r = _json(_run_init(tmp_path / "force", {"profile": _NOKEY["profile"], "env": key_env}, "--force"))
+    r = _json(_run_init(tmp_path / "force", {"profile": _NOKEY["profile"], "env": key_env}, "--force", "--allow-llm-origin", fake_llm.removesuffix("/v1")))
     assert r["user_review_required"] is True and r["cash_recorded"] == {"CNY": 50000.0}
     pm = PortfolioManager(MemoryStore(tmp_path / "force" / "memory"))
     assert [(h["symbol"], h["units"]) for h in pm.holdings] == [("510300.SS", 3000.0)]
@@ -343,7 +343,7 @@ def test_force_on_real_portfolio_without_write_reports_unchanged(tmp_path, fake_
     # 并让 agent 把描述里的仓位全部 --existing-position 补录 → status 里已有的被重复计数。
     key_env = {"LLM_API_KEY": "sk-fake", "LLM_BASE_URL": fake_llm}
     assert _run_init(tmp_path, {"profile": _NOKEY["profile"],
-                                "env": key_env if case == "parsed" else {}}).returncode == 0
+                                "env": key_env if case == "parsed" else {}}, "--allow-llm-origin", fake_llm.removesuffix("/v1")).returncode == 0
     if case == "parsed":
         # 下面的 --force 测的是无 key：去掉第一次写进 .env 的 key（.env 里有 key 时 init 会直接用）
         envf = tmp_path / ".env"

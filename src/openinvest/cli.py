@@ -217,6 +217,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="读 stdin 上的 JSON（Claude 模式），否则走交互 input()")
     p.add_argument("--force", action="store_true",
                    help="user_profile.json 已存在时也覆盖")
+    p.add_argument("--allow-llm-origin", metavar="ORIGIN",
+                   help="仅授权本次将持仓文本发往指定模型服务（协议、主机、端口）。预览也需授权")
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("history")
@@ -573,6 +575,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--text", help="直接给文本（与 --file 二选一；都不给则读 stdin）")
     p.add_argument("--commit", action="store_true",
                    help="非破坏写入（只加新 symbol、cash 只填当前为 0 的币种）；默认只预览")
+    p.add_argument("--allow-llm-origin", metavar="ORIGIN",
+                   help="仅授权本次将持仓文本发往指定模型服务（协议、主机、端口）。预览也需授权")
     p.set_defaults(func=cmd_import_holdings)
 
     p = sub.add_parser(
