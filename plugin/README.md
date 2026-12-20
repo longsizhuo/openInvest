@@ -75,7 +75,7 @@ They are created only after you approve each job's schedule, time zone, estimate
 provider/data and private destination. Use `hermes cron remove <id>` to turn either off.
 When `connection_mode: local` is explicitly selected, the plugin can inject a
 one-paragraph ledger digest at session start so questions about your tickers reach openInvest.
-A local digest goes into group chats as well (anyone in the group can read your ticker list);
+Only local CLI sessions receive this digest. Gateways, group chats and unknown platforms skip it.
 `plugins.entries.openinvest.settings.inject_digest: false` keeps only the routing rule.
 While the host runs, the MCP server keeps a background scheduler alive (news queue, price sentinel,
 NAV snapshots, daily backup); `run.sh service install` keeps it running when the host is closed.

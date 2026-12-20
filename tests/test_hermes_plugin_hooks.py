@@ -82,13 +82,13 @@ def test_injects_on_first_turn_and_only_when_digest_changes(plugin, monkeypatch)
     clock = [1000.0]
     monkeypatch.setattr(plugin.time, "monotonic", lambda: clock[0])
 
-    assert hook(session_id="s1", platform="discord") == {"context": "[openInvest] Holdings: NVDA."}
-    assert hook(session_id="s1", platform="discord") is None             # 缓存期内，同一摘要
-    assert hook(session_id="s2", platform="qq") == {"context": "[openInvest] Holdings: NVDA."}  # 新会话首轮
+    assert hook(session_id="s1", platform="cli") == {"context": "[openInvest] Holdings: NVDA."}
+    assert hook(session_id="s1", platform="cli") is None             # 缓存期内，同一摘要
+    assert hook(session_id="s2", platform="cli") == {"context": "[openInvest] Holdings: NVDA."}  # 新会话首轮
     clock[0] += plugin.BRIEF_TTL_SECONDS + 1
-    assert hook(session_id="s1", platform="discord") is None             # 重新取到相同摘要，不重复注入
+    assert hook(session_id="s1", platform="cli") is None             # 重新取到相同摘要，不重复注入
     clock[0] += plugin.BRIEF_TTL_SECONDS + 1
-    assert hook(session_id="s1", platform="discord")["context"].endswith("GC=F.")  # 账本变了
+    assert hook(session_id="s1", platform="cli")["context"].endswith("GC=F.")  # 账本变了
     assert calls == ["/data/invest"] * 3                                 # 只在缓存过期时调 run.sh
 
 
@@ -102,9 +102,9 @@ def test_stale_digest_is_served_while_refreshing_in_background(plugin, monkeypat
     ctx = _Ctx({"connection_mode": "local"})
     plugin.register(ctx)
     hook = ctx.hooks["pre_llm_call"]
-    assert hook(session_id="s1", platform="discord")["context"].endswith("NVDA.")
+    assert hook(session_id="s1", platform="cli")["context"].endswith("NVDA.")
     clock[0] += plugin.BRIEF_TTL_SECONDS + 1
-    assert hook(session_id="s2", platform="discord")["context"].endswith("NVDA.")
+    assert hook(session_id="s2", platform="cli")["context"].endswith("NVDA.")
     assert len(calls) == 1 and len(spawned) == 1                          # 刷新交给了后台线程
 
 
@@ -134,7 +134,7 @@ def test_without_session_id_injects_every_turn(plugin, monkeypatch):
     ctx = _Ctx({"connection_mode": "local"})
     plugin.register(ctx)
     hook = ctx.hooks["pre_llm_call"]
-    assert hook(platform="discord") and hook(platform="discord")          # 没法去重：不能只给第一个会话
+    assert hook(platform="cli") and hook(platform="cli")          # 没法去重：不能只给第一个会话
 
 
 @pytest.mark.parametrize("value", [False, "false"])
@@ -144,12 +144,43 @@ def test_inject_digest_off_keeps_only_the_routing_rule(plugin, value):
     assert "pre_llm_call" not in ctx.hooks and "openinvest.routing" in ctx.sections
 
 
-@pytest.mark.parametrize("platform", ["subagent", "cron"])
-def test_skips_subagents_and_cron(plugin, monkeypatch, platform):
-    monkeypatch.setattr(plugin.subprocess, "run", lambda *a, **k: pytest.fail("should not run brief"))
-    ctx = _Ctx()
+@pytest.mark.parametrize("platform", ["subagent", "cron", "discord", "telegram", "qq", "web", "", None, "unknown"])
+def test_only_cli_may_read_or_reuse_local_digest(plugin, monkeypatch, platform):
+    calls = []
+    monkeypatch.setattr(plugin.subprocess, "run", _fake_run(["[openInvest] private"], calls))
+    ctx = _Ctx({"connection_mode": "local"})
     plugin.register(ctx)
-    assert ctx.hooks["pre_llm_call"](session_id="s", platform=platform) is None
+    hook = ctx.hooks["pre_llm_call"]
+    assert hook(session_id="shared", platform=platform) is None
+    assert not calls
+    assert hook(session_id="owner", platform="cli")
+    assert hook(session_id="other", platform=platform, chat_type="private", sender_id="owner") is None
+    assert len(calls) == 1
+    assert "explicit authorization" in ctx.sections["openinvest.routing"]
+
+
+def test_digest_follows_home_and_opt_out(plugin, monkeypatch):
+    calls = []
+    monkeypatch.setattr(plugin.subprocess, "run", _fake_run(["[openInvest] A", "[openInvest] B"], calls))
+    ctx = _Ctx({"invest_home": "/a"})
+    plugin.register(ctx)
+    hook = ctx.hooks["pre_llm_call"]
+    assert hook(platform="cli")["context"] == "[openInvest] A"
+    ctx.config["invest_home"] = "/b"
+    assert hook(platform="cli")["context"] == "[openInvest] B"
+    ctx.config["inject_digest"] = False
+    assert hook(platform="cli") is None
+    assert calls == ["/a", "/b"]
+
+
+def test_switch_during_fetch_discards_result(plugin, monkeypatch):
+    ctx = _Ctx({"connection_mode": "local"})
+    plugin.register(ctx)
+    def fetch(home):
+        ctx.config["connection_mode"] = "remote"
+        return "[openInvest] private"
+    monkeypatch.setattr(plugin, "_fetch_brief", fetch)
+    assert ctx.hooks["pre_llm_call"](platform="cli") is None
 
 
 @pytest.mark.parametrize("result", [
