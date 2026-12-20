@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/longsizhuo/openInvest/compare/invest-setup-skill-v0.7.0...invest-setup-skill-v0.7.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **import:** require model origin approval before sending holdings ([#686](https://github.com/longsizhuo/openInvest/issues/686)) ([0b69d7f](https://github.com/longsizhuo/openInvest/commit/0b69d7fa381670d1399e9eea2a26b6b2b11051d9))
+
 ## [0.7.0](https://github.com/longsizhuo/openInvest/compare/invest-setup-skill-v0.6.0...invest-setup-skill-v0.7.0) (2026-12-07)
 
 
