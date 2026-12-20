@@ -118,18 +118,18 @@ def run(*, root: Optional[Path] = None, keep: int = KEEP_AUTO,
         return {"status": "skipped", "reason": "memory/ 与 db/ 下没有可备份的文件"}
 
     out_dir = Path(output_dir) if output_dir is not None else root / ".backups"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = now.astimezone(timezone.utc).strftime("%Y%m%d_%H%M")
     dest = out_dir / (f"openinvest-backup-{stamp}-UTC.zip" if manual else f"auto_{stamp}{'_full' if include_backtest else ''}.zip")
     # A timed-out worker can still be writing its archive. Only remove our own temporary file.
-    with tempfile.NamedTemporaryFile(dir=out_dir, prefix=dest.name + ".", suffix=".tmp", delete=False) as temp:
-        tmp = Path(temp.name)
+    temp = tempfile.NamedTemporaryFile(dir=out_dir, prefix=dest.name + ".", suffix=".tmp", delete=False)
+    tmp = Path(temp.name)
     database_files = {arc for _, arc in files if Path(arc).suffix in (".db", ".sqlite", ".sqlite3")}
     n = 0
     try:
-        with tempfile.TemporaryDirectory(prefix="sqlite-backup-", dir=out_dir) as directory:
+        with temp, tempfile.TemporaryDirectory(prefix="sqlite-backup-", dir=out_dir) as directory:
             verified = {}
-            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=1, strict_timestamps=False) as zf:
+            with zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED, compresslevel=1, strict_timestamps=False) as zf:
                 for src, arc in files:
                     if arc.endswith("-wal") and arc[:-4] in database_files:
                         continue  # the online snapshot already includes committed WAL data
