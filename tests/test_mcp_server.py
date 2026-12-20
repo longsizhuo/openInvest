@@ -32,7 +32,7 @@ EXPECTED_TOOLS = {
     # 新闻源管理（用户级额外源，顾问模式放行——只动本实例 rss_feeds.yml）
     "news_sources", "add_news_source", "remove_news_source",
     # 知识库 Wiki & TrendRadar 热点雷达
-    "kb_search", "kb_ingest_note", "radar_brief",
+    "kb_search", "kb_ingest_note", "radar_brief", "discover_supply_chain",
 }
 
 
@@ -121,8 +121,8 @@ MONEY_TOOLS = {"buy", "sell", "deposit", "withdraw", "record_existing_position",
                "untrack_asset", "remove_news_source", "delete_holding", "import_holdings"}
 
 
-# 写、非资金、但重复调用会累加记录（反事实干预 / dream 事件）
-NON_IDEMPOTENT_WRITES = {"prepare_committee", "daily_report", "collect_news"}
+# 写、非资金、但重复调用会累加记录（反事实干预 / dream 事件 / 发现审计快照）
+NON_IDEMPOTENT_WRITES = {"prepare_committee", "daily_report", "collect_news", "discover_supply_chain"}
 
 
 def test_tool_annotations():
@@ -231,6 +231,7 @@ def test_advisory_mode_blocks_non_whitelisted_tools(monkeypatch):
         "kb_search": {"query": "test"},
         "kb_ingest_note": {"title": "t", "content": "c"},
         "radar_brief": {},
+        "discover_supply_chain": {"theme": "800G optical transceiver"},
     }
     assert set(calls) == EXPECTED_TOOLS - m.ADVISORY_ALLOWED_TOOLS
     for name, kwargs in calls.items():
@@ -276,6 +277,7 @@ CLI_ALIASES = {
     "kb_search": ("kb", None),
     "kb_ingest_note": ("kb", None),
     "radar_brief": ("radar", None),
+    "discover_supply_chain": ("discover-supply-chain", "--as-of"),
 }
 
 

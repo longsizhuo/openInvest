@@ -32,10 +32,10 @@ class _CacheEntry(NamedTuple):
 
 
 class MarketCache:
-    def __init__(self):
+    def __init__(self, *, path: Path | None = None):
         shared = os.getenv("OPENINVEST_SHARED_CACHE_DIR", "").strip()
         root = Path(shared).expanduser() if shared else INVEST_ROOT / "db"
-        self.path = root / "market-cache.sqlite3"
+        self.path = path if path is not None else root / "market-cache.sqlite3"
 
     def fill_lock(self, source: str, *key: str):
         """Serialize fills for one key across processes without holding a SQL write lock."""

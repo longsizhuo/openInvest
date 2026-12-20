@@ -709,6 +709,20 @@ def build_parser() -> argparse.ArgumentParser:
     r_status.set_defaults(func=cmd_radar)
 
     p = sub.add_parser(
+        "discover-supply-chain",
+        help="从 SEC 公告发现供应链主题关联标的（需配置 OPENINVEST_SEC_USER_AGENT）",
+        description="按 SEC EDGAR Fair Access 要求设置 OPENINVEST_SEC_USER_AGENT，"
+                    "使用可打印 ASCII，包含应用标识和实际可联系的邮箱。",
+    )
+    p.add_argument("theme", help='例如 "800G optical transceiver" 或 "900MHz spectrum"')
+    p.add_argument("--exclude-watchlist", action=argparse.BooleanOptionalAction, default=True,
+                   help="排除当前持仓与策略关注标的（默认）")
+    p.add_argument("--max-candidates", type=int, default=10, help="候选上限（1–25）")
+    p.add_argument("--as-of", help="美东公告日（YYYY-MM-DD，含当日）或带时区的 ISO 时间戳（仅已结束的美东公告日）")
+    p.add_argument("--json", action="store_true", dest=argparse.SUPPRESS, help="输出 JSON（默认）")
+    p.set_defaults(func=cmd_discover_supply_chain)
+
+    p = sub.add_parser(
         "config",
         help="读/改可经 API 配置的白名单参数（concentration_lens / risk_profile / "
              "gold_defense_dca / dreaming.llm_verify）。等价 GET/PUT /api/config。",
