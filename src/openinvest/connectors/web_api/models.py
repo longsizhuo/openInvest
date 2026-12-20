@@ -207,9 +207,14 @@ class HoldingPatchRequest(BaseModel):
     is_tracking_only: Optional[bool] = None
 
 
+class HoldingsImportRecipient(BaseModel):
+    origin: str = Field(description="模型服务来源，仅含协议、主机和非默认端口")
+
+
 class HoldingsImportRequest(BaseModel):
     """POST /api/holdings/import body — 自由文本/CSV 持仓描述 → 结构化持仓"""
     content: str = Field(..., min_length=1, max_length=20000, description="自然语言或 CSV 持仓描述")
+    allow_llm_origin: Optional[str] = Field(default=None, description="用户明确批准本次发送的模型服务来源，预览也需要")
     commit: bool = Field(default=False, description="false=只预览解析结果不落盘；true=非破坏写入（只加新 symbol、cash 只填当前为 0 的币种）")
 
 

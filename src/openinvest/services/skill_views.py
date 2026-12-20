@@ -623,7 +623,7 @@ INIT_PAYLOAD_SHAPE: Dict[str, Any] = {
     "profile": {
         "name": "<display name>",
         "risk_tolerance": "Conservative|Balanced|Aggressive",
-        "holdings_description": "<用户原话描述持仓，有 LLM key 时后端解析>",
+        "holdings_description": "<用户原话描述持仓，使用模型解析需单独授权 --allow-llm-origin，或用 holdings_v2 结构化录入>",
         "current_assets": {"cash_cny": 0, "aud_cash": 0},
         "investment_strategy": {"max_single_invest_cny": 10000},
     },

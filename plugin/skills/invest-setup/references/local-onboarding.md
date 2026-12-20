@@ -143,16 +143,25 @@ The payload **must** be nested as `{"profile": {...}}` — a flat object
 (no top-level `"profile"`) is rejected with `status: "error"` and an `expected_shape` field.
 Fill it with the user's real answers (the numbers below are placeholders):
 
-```bash
-echo '{
-  "profile": {
-    "name": "<Q1>",
-    "risk_tolerance": "<Q2: Conservative | Balanced | Aggressive>",
-    "holdings_description": "<the user's exact words from Q3>",
-    "current_assets": {"cash_cny": 0, "aud_cash": 0}
-  }
-}' | <skill-dir>/scripts/run.sh init --from-stdin
+Prefer `profile.holdings_v2` for structured cash and positions without model parsing.
+Use a JSON serializer and a private file with owner-only permissions. Never paste
+user answers into a shell command. Delete the temporary file after use.
+
+```json
+{"profile":{"name":"Example","risk_tolerance":"Balanced","holdings_v2":{"cash":{"CNY":500},"holdings":[]}}}
 ```
+
+```bash
+<skill-dir>/scripts/run.sh init --from-stdin < "/absolute/path/to/private-onboarding.json"
+```
+
+If the user prefers `holdings_description`, the configured model service receives
+the entire text, including quantities, costs and cash. The CLI reports the destination
+before writing or sending when approval is missing. Show the user the origin and
+request permission for this transfer. Only after explicit approval, add
+`--allow-llm-origin ORIGIN` to this invocation. Never store approval in the profile.
+A configured key alone gives no permission to send holdings.
+
 
 - `current_assets.cash_cny` / `aud_cash`: the cash the user mentioned in Q3 — this is what
   gets recorded when there is no LLM key (or the parse fails) on a fresh install. Positions are

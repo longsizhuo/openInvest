@@ -270,14 +270,12 @@ tempted to call names like `get_committee_context` / `analyze_asset`, stop and c
 table — you are most likely hallucinating; you probably want `prepare_committee`
 or `run_committee`. All output is JSON; **always quote numbers from the JSON**, never from memory/*.md.
 
-### Importing holdings from a broker-app **screenshot** (you do the OCR; backend has zero dependencies)
+### Importing holdings
 
-When the user sends a broker holdings **screenshot**: **read the image yourself** (you
-have vision), convert each row into text as
-`symbol/quantity/cost/currency/channel`, then use `import --text "..."` (or POST
-/api/holdings/import) — the backend LLM only parses text, it never receives images.
-Preview first without `--commit`; after the user verifies, run with `--commit` for a
-non-destructive write.
+Prefer structured MCP rows. Before using local model parsing, including a preview,
+follow the [per-request approval steps](tools.md#importing-holdings). For Direct
+analysis, disclose the provider and the portfolio, cash, risk and strategy data
+included in the request, and wait for permission before running it.
 
 ## Feeding news (your search beats any crawler)
 

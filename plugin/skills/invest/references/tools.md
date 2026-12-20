@@ -73,7 +73,7 @@ For Hosted calls to the two write tools, use distinct `idempotency_key` values f
 | `cancel_fund_order --order-id ID` | Universal, write | Cancel an order still in transit (cash returns). A confirmed order is refused — use `sell` | JSON cash returned |
 | `backfill_raw_close [--symbols A,B]` | Operator (run once after upgrading) | Backfill `daily_prices.close_raw` (raw close, split-adjusted but not dividend-adjusted) for existing market-DB rows: networked yfinance `period=max`, UPDATE-only, idempotent. Default = holdings + `target_assets`; OTC funds and the gold-per-gram proxy are skipped (no dividend-free series / no dividends). Without it every symbol stays `price_basis: adjusted` | JSON per-symbol `updated` / `null_rows` |
 | `delete_holding --symbol S [--force]` | Universal, write | Delete a holding row (units must be 0, or use --force) | JSON deleted |
-| `import [--file F \| --text T] [--commit]` | Universal, read/write | Free-text/CSV holdings description → LLM-parsed structured holdings (broker-position paste, bulk entry). Preview-only by default; `--commit` performs a non-destructive write (only adds new symbols; cash only fills currencies currently at 0; re-importing is idempotent). Equivalent to POST /api/holdings/import. `parsed.warnings` (present only when non-empty) names each off-exchange fund whose amount could not be converted to units (stays 0 units) — tell the user | JSON `{parsed, committed, summary?}` |
+| `import --allow-llm-origin ORIGIN [--file F \| --text T] [--commit]` | Universal, read/write | Free-text/CSV holdings description → LLM-parsed structured holdings (broker-position paste, bulk entry). Preview-only by default; `--commit` performs a non-destructive write (only adds new symbols; cash only fills currencies currently at 0; re-importing is idempotent). Equivalent to POST /api/holdings/import. `parsed.warnings` (present only when non-empty) names each off-exchange fund whose amount could not be converted to units (stays 0 units) — tell the user | JSON `{parsed, committed, summary?}` |
 | `config [--set KEY VALUE] [--clear KEY]` | Universal, read/write | Read/modify the whitelist of API-configurable parameters (concentration_lens / **cash_opportunity_cost_rule** (opportunity-cost rule, default OFF, ADR-024) / risk_profile / gold_defense_dca / dreaming.llm_verify / **dca.auto_dca_enabled / dca.auto_dca_amount_cny** — auto-DCA switch and amount, ADR-018 / **event.watch_schedule** — event_watch scan-window crontab (interpreted in Asia/Shanghai; default Beijing 8:00 to 2:30 next day; the scheduler picks changes up automatically within ≤10 minutes, no restart needed) / **event.sentinel_enabled / event.sentinel_atr_mult / event.sentinel_cooldown_min / event.sentinel_schedule** — price-anomaly sentinel (vertical-move detection; sends an alert email first, then triggers the committee, ADR-025): master switch / trigger multiple (× daily ATR, default 0.8) / cooldown minutes for the same symbol + same direction (default 120) / scan-window crontab (default every 5 minutes). There are also several event.*/staleness.* keys — see GET /api/config for the full list). No args = read everything. Equivalent to GET/PUT /api/config (ADR-017) | JSON of all effective values |
 | `maintenance cleanup [--dry-run\|--apply] [--keep N] [--days D]` | Operator (not for daily agent use) | Prune `memory/*.bak.<timestamp>` backups (keep newest N per family OR younger than D days; defaults 20 / 7) and stale `*.lock` sidecars. **Dry-run by default** (counts only); `--apply` deletes. Local only — works on this machine's data dir even when `INVEST_API_BASE` is set | JSON with per-category counts |
 | `brief [--text]` | Host hooks (read-only) | Offline ledger digest for the host agent: holdings, watchlist, today's committee verdicts, pending news / committee runs, whether the background scheduler is running. No network, does not mark queues as drained, hides holdings in advisory mode. Plugin hooks inject `--text` at session start so the agent knows a question about a held symbol belongs here | JSON (default) or one paragraph of text |
@@ -165,15 +165,24 @@ Advice requires qualified parent evidence and independent field approvals bound 
 
 Both `prepare_committee` and `run_committee` accept `--research-bundle-ref ref.json` on the instance with the verified cache. The preview sizes qualified weights against available cash, the cash floor, loss budget, fees, tradable units and lot sizes. It returns a plan without placing orders.
 
-### Importing holdings from broker-app **screenshots** (you do the OCR; zero backend dependency)
+### Importing holdings
 
-When the user sends a **screenshot** of broker holdings: **read the image yourself** (you have
-vision), convert each row into text as `symbol/units/cost/currency/channel`, then run
-`import --text "..."` (or POST /api/holdings/import). The backend `import`'s LLM parses **text
-only** — do not feed it the image (DeepSeek and most chat models don't accept images and will
-error). In short: screenshot → you transcribe to text → import. This is more accurate than
-backend OCR and doesn't depend on the backend model. Run `--text` first (without `--commit`)
-so the user can verify the preview, then `--commit` for the non-destructive write.
+For screenshots, transcribe the rows and offer structured MCP `import_holdings` with
+`rows` or a CSV header. This route skips the separate parsing model. Confirm the
+selected ledger and any write with the user.
+
+Local free-text and CSV parsing sends the entire input, including quantities, costs
+and cash, to the configured model service. This also happens for a preview. Prefer
+stdin or a private file to putting holdings in shell arguments. Remove unrelated
+account identifiers first.
+
+1. Read `GET /api/holdings/import/recipient` or use the origin reported by the CLI
+   when approval is missing. Show the user the origin and fields. Never print keys.
+2. Ask permission for this send. Only after approval, pass `--allow-llm-origin ORIGIN`
+   to `import` or set `allow_llm_origin` in the POST body. Use the exact scheme,
+   hostname and port shown. Stop if the origin changes.
+3. Review the preview with the user. A new call with `--commit` sends the input
+   again and writes new positions. Obtain approval for both actions.
 
 ## Web API write endpoints (agents can call these too)
 
@@ -195,7 +204,7 @@ Call these when the user says "record a trade" (记一笔交易) / "I plan to bu
 | `GET /api/trades?limit=N` | View the last N intended / executed trades | — |
 | `PATCH /api/trades/{id}/status` | **Mark as executed** (status: "executed") → auto-syncs portfolio.md (updates holdings + deducts cash) | `{status: "executed"}` |
 | `POST /api/holdings` | Add a yfinance-tracked asset (places no order; only records holding data) | `{symbol, kind, units, avg_cost, cost_currency, channel?}` |
-| `POST /api/holdings/import` | Free-text/CSV holdings description → LLM parse (broker-position paste, bulk entry). `commit:false` previews only, no write; `commit:true` non-destructive write (only adds new symbols; cash only fills currencies currently at 0). Requires backend LLM key | `{content, commit?}` |
+| `POST /api/holdings/import` | Requires per-request `allow_llm_origin` even to preview.  Free-text/CSV holdings description → LLM parse (broker-position paste, bulk entry). `commit:false` previews only, no write; `commit:true` non-destructive write (only adds new symbols; cash only fills currencies currently at 0). Requires backend LLM key | `{content, commit?}` |
 | `PUT /api/holdings/{symbol}` | Modify holding fields | `{units?, avg_cost?, channel?}` |
 | `POST /api/skill/deposit` / `/withdraw` | Adjust cash (same implementation as CLI/MCP `deposit`/`withdraw`; optional `idempotency_key` in body or `Idempotency-Key` header) | `{currency: "CNY"\|"AUD"\|..., amount}` |
 | `POST /api/skill/buy` / `/sell` | Record a buy/sell of any holding, gold (`GC=F`) included (same implementation as CLI/MCP `buy`/`sell`; optional idempotency key as above) | `{symbol, units, price, currency?}` |

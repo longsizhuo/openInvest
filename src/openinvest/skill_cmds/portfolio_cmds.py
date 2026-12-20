@@ -189,7 +189,7 @@ def cmd_delete_holding(args: argparse.Namespace) -> None:
 def cmd_import_holdings(args: argparse.Namespace) -> None:
     """把自由文本/CSV 持仓描述用 LLM 解析成结构化持仓（等价 POST /api/holdings/import）。
 
-    示例:
+    以下示例需在用户授权后加 --allow-llm-origin ORIGIN，预览也会发送原文。
         skill import --file holdings.csv            # 只预览解析结果，不落盘
         skill import --text "510300 ETF 3000股 4.2元 + 余额宝 5万" --commit
         cat brokerage.csv | skill import --commit   # 不给 --file/--text 则读 stdin
@@ -214,7 +214,7 @@ def cmd_import_holdings(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     try:
-        parsed = parse_holdings(content)
+        parsed = parse_holdings(content, allow_llm_origin=getattr(args, "allow_llm_origin", None))
     except ValueError as e:  # 无 LLM key
         _print_json({"status": "error", "error": str(e)})
         sys.exit(1)

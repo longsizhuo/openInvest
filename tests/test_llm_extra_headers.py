@@ -289,13 +289,15 @@ class TestPropagation:
                 model="test-model",
             )
         assert out["cash"] == {"CNY": 100}
-        with mock_cls.call_args.kwargs["http_client"] as http_client:
-            mock_cls.assert_called_once_with(
-                api_key="sk-test",
-                base_url="https://opencode.ai/zen/go/v1",
-                default_headers={"x-opencode-session": "imp-sess"},
-                http_client=http_client,
-            )
+        http_client = mock_cls.call_args.kwargs["http_client"]
+        assert http_client.is_closed
+        assert not http_client.follow_redirects
+        mock_cls.assert_called_once_with(
+            api_key="sk-test",
+            base_url="https://opencode.ai/zen/go/v1",
+            default_headers={"x-opencode-session": "imp-sess"},
+            http_client=http_client,
+        )
 
     def test_scheduler_env_keys_includes_extra_headers(self):
         from openinvest.scheduler.lock import _JOB_ENV_KEYS
