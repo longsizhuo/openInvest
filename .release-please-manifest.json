@@ -1,6 +1,6 @@
 {
   ".": "0.78.0",
-  "plugin/skills/invest": "0.38.0",
+  "plugin/skills/invest": "0.39.0",
   "plugin/skills/invest-setup": "0.7.1",
   "skills/okf-frontmatter": "0.3.0",
   "plugin/skills/invest-backup": "0.3.3",
