@@ -13,8 +13,8 @@ server's `instructions` into the prompt, so the agent only reached for openInves
 - a `pre_llm_call` hook that injects `run.sh brief --text` (offline ledger digest: holdings, today's
   verdicts, pending queues) on a session's first turn and again only when the digest changes.
 The digest is available only after local mode is selected (or a legacy local data directory
-is explicitly configured). Remote/unselected mode never runs the local launcher. In local mode,
-group chats can receive the digest too; `inject_digest: false` keeps only the routing rule.
+is explicitly configured). Remote/unselected mode never runs the local launcher. Only local CLI sessions
+can receive a digest; `inject_digest: false` keeps only the routing rule.
 """
 import logging
 import os
@@ -31,8 +31,10 @@ RUN_SH = Path(__file__).resolve().parent / "skills" / "invest" / "scripts" / "ru
 ROUTING_RULE = (
     "openInvest is installed: the owner's own investment ledger, live prices and a 4-role committee. "
     "For any question about stocks, funds, ETFs, gold, crypto, markets, macro, buying or selling, or the "
-    "owner's money, call the openinvest tools first (status / live_prices; the symbol may already be a holding) "
+    "owner's money, call the openinvest tools first (live_prices for public prices) "
     "and only then add web search. Use the already configured connection; do not switch ledgers. "
+    "In shared or unknown contexts, require the owner's explicit authorization for that audience "
+    "before accessing portfolio data, status or personalized analysis. "
     "Load the openinvest:invest skill before running a committee."
 )
 BRIEF_TTL_SECONDS = 300
@@ -40,12 +42,6 @@ BRIEF_TIMEOUT_SECONDS = 15
 # After a failed brief (first install still downloading the backend via uvx, older backend without
 # `brief`) wait this long before trying again, so a turn does not stall up to 15s every 5 minutes.
 BRIEF_RETRY_SECONDS = 1800
-SKIP_PLATFORMS = {"subagent", "cron"}  # our own cron prompts call the tools explicitly; children inherit context
-
-_brief_cache = {"at": float("-inf"), "text": None, "ttl": 0.0}
-_refreshing = threading.Lock()
-# ponytail: per-session "last injected" lives in this process; a gateway restart re-injects once per session
-_last_injected: dict = {}
 
 
 def _spawn(fn):
@@ -83,51 +79,75 @@ def _fetch_brief(invest_home):
     out = r.stdout.strip()
     if r.returncode == 0 and out.startswith("[openInvest]"):
         return out
-    log.info("[openinvest] brief unavailable (rc=%s): %s", r.returncode, (out or r.stderr)[-200:])
+    log.info("[openinvest] brief unavailable (rc=%s)", r.returncode)
     return None
 
 
-def _refresh(invest_home):
-    if not _refreshing.acquire(blocking=False):  # another turn is already fetching
-        return
+def _digest_enabled(ctx):
+    # A failed settings read must never enable a local ledger.
     try:
-        text = _fetch_brief(invest_home)
-        if text:
-            _brief_cache.update(at=time.monotonic(), text=text, ttl=BRIEF_TTL_SECONDS)
-        else:  # keep the last good digest; retry later
-            _brief_cache.update(at=time.monotonic(), ttl=BRIEF_RETRY_SECONDS)
-    finally:
-        _refreshing.release()
+        return str(ctx.get_config("inject_digest", True)).strip().lower() in ("true", "1", "yes", "on")
+    except Exception:
+        return False
 
 
-def _brief_text(invest_home):
-    """The digest, cached for BRIEF_TTL_SECONDS. Hermes runs this hook on the session's worker thread, so
-    only a fetch with nothing cached yet blocks the turn; afterwards the previous digest is served while a
-    background thread refreshes it."""
-    if time.monotonic() - _brief_cache["at"] >= _brief_cache["ttl"]:
-        if _brief_cache["text"] is None:
-            _refresh(invest_home)
-        else:
-            _spawn(lambda: _refresh(invest_home))
-    return _brief_cache["text"]
+def _make_pre_llm_call(ctx, selected_local):
+    # Keep caches private to this registration. An outstanding refresh writes
+    # only into the cache for the ledger it started with.
+    cache = None
+    refreshing = threading.Lock()
 
+    def allowed_home():
+        if not selected_local() or not _digest_enabled(ctx):
+            return None
+        try:
+            return ctx.get_config("invest_home") or os.environ.get("INVEST_HOME") or ""
+        except Exception:
+            return None
 
-def _make_pre_llm_call(invest_home, local_selected=True):
+    def refresh(entry):
+        if not refreshing.acquire(blocking=False):
+            return
+        try:
+            if entry["home"] != allowed_home():
+                return
+            text = _fetch_brief(entry["home"])
+            if text:
+                entry["text"] = text
+            entry.update(at=time.monotonic(), ttl=BRIEF_TTL_SECONDS if text else BRIEF_RETRY_SECONDS)
+        finally:
+            refreshing.release()
+
     def pre_llm_call(session_id=None, platform=None, **_):
-        selected = local_selected() if callable(local_selected) else local_selected
-        if not selected or platform in SKIP_PLATFORMS:
+        nonlocal cache
+        # No reliable audience or owner identity is available for gateway sessions.
+        if platform != "cli":
             return None
-        text = _brief_text(invest_home)
-        if not text:
+        home = allowed_home()
+        if home is None:
+            cache = None
             return None
-        if session_id is None:  # Hermes always passes one; without it there is nothing to dedupe on
-            return {"context": text}
-        if _last_injected.get(session_id) == text:
+        entry = cache
+        if entry is None or entry["home"] != home:
+            entry = dict(home=home, at=float("-inf"), ttl=0.0, text=None, sent={})
+            cache = entry
+        if time.monotonic() - entry["at"] >= entry["ttl"]:
+            if entry["text"] is None:
+                refresh(entry)
+            else:
+                _spawn(lambda: refresh(entry))
+        text = entry["text"]
+        if not text or entry is not cache or home != allowed_home():
             return None
-        if len(_last_injected) > 1000:  # ponytail: long-lived gateway, bound the map instead of tracking session ends
-            _last_injected.clear()
-        _last_injected[session_id] = text
+        if session_id is not None:
+            sent = entry["sent"]
+            if sent.get(session_id) == text:
+                return None
+            if len(sent) >= 1000:
+                sent.clear()
+            sent[session_id] = text
         return {"context": text}
+
     return pre_llm_call
 
 
@@ -149,21 +169,13 @@ def register(ctx):
         except Exception:  # A settings read failure must not expose a local ledger.
             return False
 
-    invest_home, inject_digest = None, True
-    if hasattr(ctx, "get_config"):
-        try:
-            invest_home = ctx.get_config("invest_home")
-            # `hermes config set ... false` may store the string "false"
-            inject_digest = str(ctx.get_config("inject_digest", True)).strip().lower() not in ("false", "0", "no", "off")
-        except Exception:  # noqa: BLE001  config read must never break plugin load
-            invest_home = None
     if hasattr(ctx, "register_system_prompt_section"):
         try:
             ctx.register_system_prompt_section("openinvest.routing", ROUTING_RULE)
         except (TypeError, ValueError) as e:
             log.info("[openinvest] system prompt section not registered: %s", e)
-    if hasattr(ctx, "register_hook") and inject_digest:
-        ctx.register_hook("pre_llm_call", _make_pre_llm_call(invest_home, selected_local))
+    if hasattr(ctx, "register_hook") and _digest_enabled(ctx):
+        ctx.register_hook("pre_llm_call", _make_pre_llm_call(ctx, selected_local))
 
     # Offer local MCP configuration without granting persistent trust for unattended jobs.
     log.info(
