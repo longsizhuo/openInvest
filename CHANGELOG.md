@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.78.0](https://github.com/longsizhuo/openInvest/compare/v0.77.2...v0.78.0) (2026-12-20)
+
+
+### Features
+
+* **discovery:** add SEC EDGAR supply-chain bottleneck discovery ([#681](https://github.com/longsizhuo/openInvest/issues/681)) ([ada0d0a](https://github.com/longsizhuo/openInvest/commit/ada0d0a098102189c33b5830a0f647125256a9f3))
+
+
+### Bug Fixes
+
+* **backup:** keep new archives private and protect legacy backup destinations ([#685](https://github.com/longsizhuo/openInvest/issues/685)) ([e6c8847](https://github.com/longsizhuo/openInvest/commit/e6c8847eb5a3067354568d80b3d008d2f5a58320))
+* **import:** require model origin approval before sending holdings ([#686](https://github.com/longsizhuo/openInvest/issues/686)) ([0b69d7f](https://github.com/longsizhuo/openInvest/commit/0b69d7fa381670d1399e9eea2a26b6b2b11051d9))
+* **plugin:** restrict automatic ledger digests to local Hermes CLI sessions ([#684](https://github.com/longsizhuo/openInvest/issues/684)) ([64cd1d2](https://github.com/longsizhuo/openInvest/commit/64cd1d24d7568743a9a054b74021e6808601533f))
+
 ## [0.77.2](https://github.com/longsizhuo/openInvest/compare/v0.77.1...v0.77.2) (2026-12-20)
 
 
