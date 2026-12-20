@@ -223,6 +223,33 @@ def _calc_return_30d(close: pd.Series, lookback: int = LOOKBACK_30D) -> Optional
     return float(cur / prev - 1)
 
 
+def _calc_trend_spread_norm_delta(
+    df: pd.DataFrame,
+    lookback: int = 20,
+) -> Optional[float]:
+    """MA20 − MA120 有符号价差在 lookback 个交易日内的变化，以当前 ATR 为单位。
+
+    两个时点共用同一分母。正负号描述价差的增减，不能直接推断趋势强弱。
+    """
+    if df is None or df.empty or len(df) < 120 + lookback:
+        return None
+    atr_pct_series = _atr_pct_series(df, period=14)
+    if atr_pct_series is None:
+        return None
+    # ATR% → ATR 的价格单位
+    atr_abs = (atr_pct_series / 100.0 * df["Close"]).iloc[-1]
+    if pd.isna(atr_abs) or atr_abs <= 0:
+        return None
+    ma20 = df["Close"].rolling(window=20).mean()
+    ma120 = df["Close"].rolling(window=120).mean()
+    gap = ma20 - ma120
+    now = gap.iloc[-1]
+    prev = gap.iloc[-1 - lookback]
+    if pd.isna(now) or pd.isna(prev):
+        return None
+    return float((now - prev) / atr_abs)
+
+
 def _calc_rebound_off_low(close: pd.Series, window: int = LOOKBACK_30D) -> Optional[float]:
     """当前价相对近 window 个交易日最低收盘价的反弹幅度 (cur/low - 1, 正数=已反弹)。
 
@@ -281,6 +308,7 @@ def compute_metrics(df: pd.DataFrame) -> Dict[str, Any]:
             regime crash 波动腿 + 独立快崩防御共用；样本 <120 时 None
           atr_pct_median_1y: 近 1 年滚动中位 ATR%（regime 趋势腿归一化因子）；
             样本 <120 时 None
+          trend_spread_norm_delta_20d: 20 个交易日的 MA20 − MA120 价差变化 / 当前 ATR
           volatility_annualized: 年化波动率（基于实际相邻有效收盘价的收益）
           max_drawdown: 最大回撤（负数）
           return_30d: 过去 30 交易日累计收益率（regime crash 跌幅腿）
@@ -299,6 +327,7 @@ def compute_metrics(df: pd.DataFrame) -> Dict[str, Any]:
             "atr_pct": None,
             "atr_spike_ratio": None,
             "atr_pct_median_1y": None,
+            "trend_spread_norm_delta_20d": None,
             "volatility_annualized": None,
             "max_drawdown": None,
             "return_30d": None,
@@ -318,6 +347,7 @@ def compute_metrics(df: pd.DataFrame) -> Dict[str, Any]:
         "atr_pct": _calc_atr_pct(df, period=14),
         "atr_spike_ratio": _calc_atr_spike_ratio(df, period=14),
         "atr_pct_median_1y": _calc_atr_pct_median_1y(df, period=14),
+        "trend_spread_norm_delta_20d": _calc_trend_spread_norm_delta(df),
         "volatility_annualized": _calc_volatility_annualized(close),
         "max_drawdown": _calc_max_drawdown(close),
         "return_30d": _calc_return_30d(close),
