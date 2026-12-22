@@ -210,4 +210,4 @@ openInvest 不在单个 Prompt 里模拟多角色对话，而是在 `core/commit
 
 ## 开源协议
 
-MITNC-1.0（源码可用协议） — 详见 [LICENSE](LICENSE)。原有 MIT 授权、第三方贡献和独立插件的许可不变，参见 [许可说明](LICENSES.md)。
+MITNC-1.0（源码可用协议） — 详见 [LICENSE](LICENSE)。原有 MIT 授权、第三方贡献和独立插件的许可不变，参见 [许可说明](NOTICE.md)。

@@ -212,4 +212,4 @@ Instead of simulating a debate in a single prompt, `core/committee/` enforces an
 
 ## License
 
-MITNC-1.0 (source-available) — see [LICENSE](LICENSE). Existing MIT grants, third-party contributions and the separately licensed plugin retain their terms; see [licensing notices](LICENSES.md).
+MITNC-1.0 (source-available) — see [LICENSE](LICENSE). Existing MIT grants, third-party contributions and the separately licensed plugin retain their terms; see [licensing notices](NOTICE.md).
