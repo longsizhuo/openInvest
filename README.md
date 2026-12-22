@@ -11,7 +11,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.13+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20Hermes%20%7C%20OpenClaw-informational)](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/20-agent-usage-tutorial.md)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/longsizhuo/openInvest?style=social)](https://github.com/longsizhuo/openInvest)
 [![Glama MCP server](https://glama.ai/mcp/servers/longsizhuo/openInvest/badges/score.svg)](https://glama.ai/mcp/servers/longsizhuo/openInvest)
 
@@ -212,4 +212,4 @@ Instead of simulating a debate in a single prompt, `core/committee/` enforces an
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MITNC-1.0 (source-available) — see [LICENSE](LICENSE). Existing MIT grants, third-party contributions and the separately licensed plugin retain their terms; see [licensing notices](LICENSES.md).

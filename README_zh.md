@@ -11,7 +11,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.13+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20Hermes%20%7C%20OpenClaw-informational)](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/20-agent-usage-tutorial.md)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/longsizhuo/openInvest?style=social)](https://github.com/longsizhuo/openInvest)
 [![Glama MCP server](https://glama.ai/mcp/servers/longsizhuo/openInvest/badges/score.svg)](https://glama.ai/mcp/servers/longsizhuo/openInvest)
 
@@ -210,4 +210,4 @@ openInvest 不在单个 Prompt 里模拟多角色对话，而是在 `core/commit
 
 ## 开源协议
 
-MIT License — 详见 [LICENSE](LICENSE)。
+MITNC-1.0（源码可用协议） — 详见 [LICENSE](LICENSE)。原有 MIT 授权、第三方贡献和独立插件的许可不变，参见 [许可说明](LICENSES.md)。

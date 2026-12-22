@@ -286,7 +286,7 @@ ADR 流程：
 
 ## 8. License
 
-MIT。提交 PR 即代表你同意以 MIT 协议授权这部分代码。
+项目自有代码采用 MITNC-1.0；既有 MIT 授权与第三方贡献的许可保持不变，详见 [LICENSE](LICENSE) 和 [LICENSES.md](LICENSES.md)。新 PR 的贡献按所修改部分的适用许可授权；如涉及第三方代码或许可不明确，请提前说明。
 
 如果你 PR 里包含别人代码（CC / Apache / GPL），必须**提前说明**，可能不被接受（避免 license incompatibility）。
 

@@ -3,7 +3,8 @@ name = "openinvest"
 version = "0.78.0"
 description = "Investment runtime built for AI agents — 4-role LLM investment committee, portfolio ledger, decision accounting, MCP server"
 readme = "PYPI_README.md"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0 AND MIT"
+license-files = ["LICENSE", "LICENSE-MIT", "LICENSES.md"]
 keywords = ["investing", "llm", "agent", "mcp", "portfolio", "trading-journal", "investment-committee", "claude"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -86,7 +87,7 @@ packages = ["src/openinvest"]
 
 [tool.hatch.build.targets.sdist]
 # 只打包源码 + 元数据——默认会把整仓（docs/static/experiments，20MB）都塞进 sdist
-only-include = ["src/openinvest", "PYPI_README.md", "LICENSE", "pyproject.toml"]
+only-include = ["src/openinvest", "PYPI_README.md", "LICENSE", "LICENSE-MIT", "LICENSES.md", "pyproject.toml"]
 
 [dependency-groups]
 dev = [

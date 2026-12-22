@@ -79,4 +79,4 @@ LLM-driven decision support — **not investment advice**. LLMs make mistakes an
 - [Hosted MCP Guide](https://openinvest.involutionhell.com/docs/hosted-mcp)
 - [GitHub Repository](https://github.com/longsizhuo/openInvest)
 - [Architecture Wiki](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/README.md)
-- License: MIT
+- License: MITNC-1.0; retained MIT material and previous grants remain under MIT. See the [license text](https://github.com/longsizhuo/openInvest/blob/main/LICENSE) and [licensing notices](https://github.com/longsizhuo/openInvest/blob/main/LICENSES.md).
