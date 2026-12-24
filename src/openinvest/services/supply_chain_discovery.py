@@ -249,9 +249,13 @@ def _cutoff(as_of: str | None, now: datetime) -> _Cutoff:
         raise ValueError("as_of must be an ISO date (Eastern filing day) or an ISO timestamp with a time zone") from exc
 
 
-def _watchlist(exclude: bool) -> tuple[set[str], str, dict | None]:
+def _watchlist(exclude: bool, *, live: bool) -> tuple[set[str], str, dict | None]:
     if not exclude:
         return set(), "disabled", None
+    if not live:
+        # A later holding can otherwise erase a candidate from a historical search.
+        # No versioned holdings + strategy snapshot is available to this tool yet.
+        return set(), "unavailable_as_of", _error("watchlist", "watchlist_unavailable_as_of")
     try:
         with read_only_storage():
             pm = PortfolioManager()
@@ -464,7 +468,7 @@ def _search(theme: str, cutoff: _Cutoff, exclude: bool, maximum: int, deadline: 
             errors.append(_error("sec_tickers", "directory_unavailable_as_of"))
             return {**result, "search_failed": True}
         directory = (*cached, "cached")
-    excluded, watchlist_status, watchlist_error = _watchlist(exclude)
+    excluded, watchlist_status, watchlist_error = _watchlist(exclude, live=live)
     result.update(watchlist_status=watchlist_status, watchlist_excluded=watchlist_status == "applied")
     if watchlist_error:
         errors.append(watchlist_error)
@@ -793,7 +797,8 @@ def discover_supply_chain(
     if result["candidates"]:
         snapshot_id = uuid4().hex
         snapshot = {key: result[key] for key in ("theme", "as_of", "filing_cutoff_date", "discovered_at",
-                                                "ticker_directory", "candidates", "news_context")}
+                                                "ticker_directory", "watchlist_status", "watchlist_excluded",
+                                                "candidates", "news_context")}
         saved = _submit(_save_snapshot, snapshot_id, snapshot, discovered, deadline)
         try:
             _result(saved, deadline, "audit_snapshot")
