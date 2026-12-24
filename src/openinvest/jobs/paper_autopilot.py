@@ -281,10 +281,11 @@ def run(today: Optional[str] = None) -> Dict[str, Any]:
             portfolio["ledger_domain"] = "paper_simulation"
         pm._reload()
     today = today or datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
-    # 只取今天的、还没有 execution 记录的方向性裁决；先卖后买（卖出回款可供当天买入），其余按 symbol 字母序，保证确定性
+    # 只消费当日已经发布的版本。同标的旧稿和只完成封存的建议都留在审计视图。
     todo = sorted(
         (d for d in list_decisions(days=3)
-         if d["date"] == today and d.get("simulated_execution") is None and d["verdict"] in _BUY + _SELL),
+         if d["date"] == today and d["is_current_for_day"] and d.get("simulated_execution") is None
+         and d["verdict"] in _BUY + _SELL),
         key=lambda d: (d["verdict"] in _BUY, d["symbol"]))
     filled: List[Dict[str, Any]] = []
     skipped: List[Dict[str, str]] = []
@@ -307,7 +308,7 @@ def run(today: Optional[str] = None) -> Dict[str, Any]:
             elif s.terminal:
                 try:
                     record_execution(d["decision_id"], False, reason=f"{_CLAIM}:{s.reason}",
-                                     execution_domain="paper_simulation", evidence_basis="paper_simulated_fill",
+                                     execution_domain="paper_simulation", evidence_basis="paper_simulation_skip",
                                      source_reference=f"paper_autopilot:{d['decision_id']}")
                 except Exception as e:  # noqa: BLE001
                     log.warning(f"[autopilot] {symbol} 记 skip 失败: {e}")

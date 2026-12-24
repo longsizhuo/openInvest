@@ -15,7 +15,11 @@ def test_one_corrupt_decision_cannot_block_queued_risk_delivery(tmp_path,monkeyp
                       category="test",policy="decision",now=datetime.now(timezone.utc))
     sent=[]
     monkeypatch.setattr("openinvest.services.notification_outbox.send_channel",lambda channel,payload:sent.append(channel) or True)
-    notification_delivery.run()
+    import pytest
+    from openinvest.core.evidence_eligibility import EvidenceIntegrityError
+
+    with pytest.raises(EvidenceIntegrityError):
+        notification_delivery.run()
     assert sorted(sent)==["discord","email"]
     assert box.receipt(ident)["accepted"]
     assert "broken.json" in store.state_get("notification_reconcile_errors")
@@ -81,8 +85,9 @@ def test_starting_delivery_does_not_replay_historical_advice(tmp_path):
     from openinvest.jobs.notification_delivery import reconcile_decisions
     store=MemoryStore(tmp_path/"memory");now=datetime.now(timezone.utc)
     folder=store.root/".evidence/decisions";folder.mkdir(parents=True)
-    payload={"origin":"prospective","recorded_at":(now-timedelta(hours=3)).isoformat()}
-    (folder/"old.json").write_text(json.dumps({"payload":payload,"sha256":digest(payload)}))
+    ident = "a" * 32
+    payload = {"decision_id": ident, "origin": "prospective", "recorded_at": (now-timedelta(hours=3)).isoformat()}
+    (folder / (ident + ".json")).write_text(json.dumps({"payload":payload, "sha256":digest(payload)}))
     box=NotificationOutbox(store)
     assert reconcile_decisions(store,box,now=now)==0
     with box.connection() as db:
@@ -102,3 +107,18 @@ def test_custom_store_followup_cannot_dispatch_to_global_http_runtime(tmp_path,m
     with box.connection() as db:
         row=db.execute("SELECT status,error FROM followups WHERE notification_id=?",(ident,)).fetchone()
         assert tuple(row)==("unknown","instance_dispatch_unverified")
+
+
+def test_delayed_signal_hold_needs_current_signal_binding_for_each_channel(tmp_path):
+    from openinvest.core.config import set_config_override
+    store = MemoryStore(tmp_path/'memory')
+    outbox = NotificationOutbox(store)
+    payload = {'subject':'review','plain':'facts','html':'facts','discord':'facts',
+               'symbol':'SYNTH','decision_id':'a'*32,'reviewed_signal_hold':True,
+               'reviewed_signal_trigger':{'request_id':'synthetic'}}
+    set_config_override({'event':{'email_mode':'daily_and_signals'}})
+    ident = outbox.enqueue('hold-reviewed',payload,category='committee_result',policy='decision')
+    sent = []
+    outbox.flush(only_id=ident,sender=lambda *a:sent.append(a))
+    assert not sent
+    assert all(x['status']=='suppressed' for x in outbox.receipt(ident)['channels'].values())

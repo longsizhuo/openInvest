@@ -50,6 +50,23 @@ memory/
     └── processed_emails.json
 ```
 
+## user.md 的账户约束
+
+委员会从 frontmatter 的 `future_cash_need` 和 `loss_budget` 读取用户明确声明的用款需求与损失预算。每项的 `scope` 记录适用资产、用途或明确日期范围。以下为字段格式示例。
+
+```yaml
+future_cash_need:
+  status: explicitly_absent
+  scope: 2026-12-01 至 2026-12-15 的计划提款
+loss_budget:
+  status: reported
+  scope: 2026 年 12 月的新增投资
+  value: 0
+  currency: CNY
+```
+
+上述声明只覆盖各自的范围。明确报告的零金额产生 `verified_zero`。省略字段或提供 null 产生 `unknown`。账户截图、市场流动性、风险偏好和模型压力情景均不能替代用户声明。委员会用 `source_ref` 标识字段及其内容，并保留文件记录的可见时间。
+
 ## portfolio.md 文件格式（v2，2026-05+）
 
 ```markdown
@@ -160,7 +177,7 @@ uv run python scripts/import_commsec.py --lookback 30 --apply
 2. **REM Sleep** — 按 `(asset, verdict, regime)` 聚合事后命中率；HOLD 用波动率感知阈值 + 机会成本方向区分（踏空 vs 躲跌）→ `.dreams/candidates.json`
 3. **Deep Sleep** — 阈值门 `score≥0.8 / count≥3` 通过的 → 写 `insights/*.md` + 更新 `MEMORY.md` 索引
 
-> 完整设计见 [docs/wiki/03-dreaming.md](wiki/03-dreaming.md)。改源/阈值/窗口请同步更新该文档，避免脱节。
+> 完整设计见 [docs/wiki/03-dreaming.md](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/03-dreaming.md)。改源/阈值/窗口请同步更新该文档，避免脱节。
 
 详见 [OpenClaw Dreaming Guide](https://dev.to/czmilo/openclaw-dreaming-guide-2026-background-memory-consolidation-for-ai-agents-585e)。
 
@@ -174,3 +191,23 @@ uv run python scripts/import_commsec.py --lookback 30 --apply
 | `llm_usage.jsonl` | 每次 LLM 调用的 token / latency / cost | `/api/llm/usage` |
 | `.committee/<task_id>/tool_calls.jsonl` | agent 调 tool 的 audit trail | `/api/agents/run/{run_id}/tool_calls` |
 | `.committee/<task_id>/status.json` | 异步任务 progress（SSE 推送源）| `/api/committee/live/{task_id}` |
+
+## 知识库 Wiki 与热点雷达（`memory/kb/` + TrendRadar）
+
+自 2026-12 起，`intel.mode` 默认切换为 `kb_and_radar`，以结构化 OKF Markdown Wiki 作为可编译/可审计的唯一事实源，配合外部 `@tobilu/qmd` 混合检索与 `TrendRadar` 只读 SQLite：
+
+```
+memory/kb/
+├── INDEX.md              # 原子生成的知识库索引
+├── LOG.md                # 编译与入库追加日志
+├── calendar.yml          # 可选财报/宏观硬事件日历
+├── tickers/*.md          # 标的策略、近期委员会决议与已核验洞察（kb-ticker）
+├── accuracy/*.md         # 经 Eligibility 门控的实证准确率汇总（kb-accuracy，n<30 显式警告）
+├── lessons/*.md          # 确定性规则拦截与反事实教训（kb-lesson）
+├── reports/*.md          # 人工/Agent 录入的研报与标的分析笔记（kb-report）
+└── themes/*.md           # 宏观/行业主题页面（kb-theme）
+```
+
+- **每日自动编译与索引**：`src/openinvest/jobs/kb_sync.py`（`03:15 Asia/Shanghai`）调用 `export_kb()` → `lint_kb()` → `sync_qmd_index()`，并通过 `openinvest kb {export,sync,search,ingest,lint}` 与 MCP 工具（`kb_search`、`kb_ingest_note`）对 Agent 暴露。
+- **热点情报源（TrendRadar）**：openInvest 通过 `src/openinvest/services/radar_adapter.py` 以只读模式挂载外部 `TrendRadar` 的 SQLite 数据库（由 `INVEST_INTEL_TRENDRADAR_PATH` / `intel.trendradar_path` 指定），执行去重聚类、时间衰减与私库交叉打分（`openinvest radar {brief,status}` / MCP `radar_brief`），不再依赖旧 `event_watch` 轮询写入 `events.db`。
+- **前视与角色隔离契约**：每篇 OKF 页面均携带 `visibility`（`public_macro` / `public_asset` / `private_portfolio`）、`published_at`、`acquired_at`、`compiled_at` 与 `decay_half_life_days`；委员会各角色通过 `calc/intel_radar.py:filter_for_role` 获取严格隔离的上下文切片，回测强制锁定 `as_of <= 2024-06-30` 且禁用 `qmd` 外部进程。

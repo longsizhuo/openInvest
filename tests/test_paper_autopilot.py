@@ -30,17 +30,8 @@ CNY_POS = {"symbol": "510300.SS", "kind": "etf", "units": 300.0, "avg_cost": 5.0
            "unit_label": "股", "cost_currency": "CNY", "proxy_kind": "direct"}
 
 
-class _FakeTradesDB:
-    def __init__(self, *a, **kw):
-        pass
-
-    def list_trades(self, limit=10000):
-        return []
-
-
 def _freeze_ledger_clock(monkeypatch):
-    """list_decisions 的 days 窗口 / 7 天匹配窗、portfolio_history 的成交 ts 都按真实时钟算；
-    TODAY 写死 → 钉到 TODAY 收盘后，否则过几天就找不到裁决 / 成交匹配不上"""
+    """list_decisions 的 days 窗口和成交时间按真实时钟计算。固定收盘时间以覆盖当日裁决。"""
     class _FakeDT(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -53,7 +44,7 @@ def _freeze_ledger_clock(monkeypatch):
 def home(tmp_path, monkeypatch):
     mem = tmp_path / "memory"
     monkeypatch.setattr(ms, "MEMORY_ROOT", mem)
-    monkeypatch.setattr(trades_db_mod, "TradesDB", _FakeTradesDB)
+    monkeypatch.setattr(trades_db_mod, "DB_PATH", str(tmp_path / "trades.db"))
     _freeze_ledger_clock(monkeypatch)
     reset_config()
     store = MemoryStore(mem)
@@ -206,7 +197,8 @@ def test_accumulate_lot_buy_fee_and_execution(home, monkeypatch):
     assert d["matched_trades"] == [] and d["simulated_executed"] is True
     assert d["simulated_execution"]["reason"] == "paper_autopilot"
     persisted = json.loads((home.root / ".dreams" / "executions.jsonl").read_text().strip())
-    assert persisted["executed"] is False and persisted["simulated_execution"] is True
+    assert persisted["executed"] is None and persisted["simulated_execution"] is True
+    assert d["feedback_status"] == "no_response" and d["execution_evidence"] == "paper"
 
 
 def test_trim_sells_by_amount_and_sell_clears(home, monkeypatch):
@@ -272,7 +264,8 @@ def test_sell_without_position_is_skipped_and_recorded(home, monkeypatch):
     out = ap.run(TODAY)
     assert out["filled"] == [] and out["skipped"] == [{"symbol": "510300.SS", "reason": "no_position"}]
     ex = _decision(f"{TODAY}/510300.SS")["simulated_execution"]
-    assert ex["executed"] is False and ex["reason"] == "paper_autopilot:no_position"
+    assert ex["executed"] is None and ex["simulated_execution"] is False
+    assert ex["evidence_basis"] == "paper_simulation_skip" and ex["reason"] == "paper_autopilot:no_position"
 
 
 def test_otc_fund_unsupported_is_recorded_not_filled(home, monkeypatch):
@@ -283,8 +276,43 @@ def test_otc_fund_unsupported_is_recorded_not_filled(home, monkeypatch):
     out = ap.run(TODAY)
     assert out["filled"] == [] and out["skipped"] == [{"symbol": "FUND:000001", "reason": "unsupported_otc_fund"}]
     ex = _decision(f"{TODAY}/FUND:000001")["simulated_execution"]
-    assert ex["executed"] is False and ex["reason"] == "paper_autopilot:unsupported_otc_fund"
+    assert ex["executed"] is None and ex["simulated_execution"] is False
+    assert ex["evidence_basis"] == "paper_simulation_skip" and ex["reason"] == "paper_autopilot:unsupported_otc_fund"
     assert home.read_history() == [] and _pm(home).cash_amount("CNY") == 30000.0
+
+
+def test_only_published_decision_can_drive_a_paper_fill(home, monkeypatch):
+    from tests.integrity_helpers import bind_cached_transcript
+
+    _enable(monkeypatch)
+    _seed(home)
+    symbol = "510300.SS"
+    _market(monkeypatch, {symbol: (5.0, "CNY")})
+    _verdict(home, symbol, "HOLD")
+    md = home.root / ".committee" / TODAY / f"{ms_safe(symbol)}.md"
+    published = bind_cached_transcript(home.root, symbol, md.read_text())
+    md.write_text(published)
+    buy = published.split("## Input Health")[0].replace(
+        "**Verdict**: HOLD", "**Verdict**: BUY") + "**Suggested allocation CNY**: 3000\n"
+    bind_cached_transcript(home.root, symbol, buy)  # Newer seal without a daily publication.
+    views = {r["verdict"]: r for r in list_decisions(days=3)}
+    assert views["HOLD"]["is_current_for_day"] and not views["BUY"]["is_current_for_day"]
+    assert ap.run(TODAY)["filled"] == []
+    assert home.read_history() == []
+
+
+def test_ambiguous_legacy_decision_cannot_create_an_unbound_fill(home, monkeypatch):
+    _enable(monkeypatch)
+    _seed(home)
+    symbol = "510300.SS"
+    _verdict(home, symbol, "HOLD")
+    folder = home.root / ".committee" / TODAY
+    (folder / "runs").mkdir()
+    (folder / f"{ms_safe(symbol)}.md").rename(folder / "runs" / f"{ms_safe(symbol)}_090000.md")
+    _verdict(home, symbol, "BUY", 3000)
+    assert all(not row["is_current_for_day"] for row in list_decisions(days=3))
+    assert ap.run(TODAY)["filled"] == []
+    assert home.read_history() == []
 
 
 def test_hold_and_no_alloc_do_nothing(home, monkeypatch):

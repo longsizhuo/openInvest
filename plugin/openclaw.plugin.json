@@ -1,9 +1,9 @@
 {
   "id": "openinvest",
   "name": "openInvest",
-  "description": "Self-hosted multi-asset AI investment committee — 4 LLM roles debate any yfinance symbol and return a calibrated BUY/HOLD/SELL verdict. Never places real orders.",
-  "version": "0.34.5",
-  "icon": "https://raw.githubusercontent.com/longsizhuo/openInvest/main/plugin/assets/logo.png",
+  "description": "Portfolio ledger, market data and Agent-run investment research. Use the selected MCP connection; official remote connection is recommended, with local deployment optional.",
+  "version": "0.39.0",
+  "icon": "https://openinvest.involutionhell.com/mcp-icon.png",
   "skills": [
     "skills/invest",
     "skills/invest-setup",

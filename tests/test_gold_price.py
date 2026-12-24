@@ -24,6 +24,27 @@ def test_snapshot_dataclass_has_is_stale_field():
     assert snap.is_stale is False  # default
 
 
+def test_gold_report_shares_reference_and_channel_valuation_labels():
+    from openinvest.calc.gold import GOLD_OZ_PER_GRAM, format_gold_report
+    from openinvest.utils.gold_price import format_gold_report as public_formatter
+
+    futures, fx, offset = 2100.0, 7.25, 0.015
+    reference = futures * fx / GOLD_OZ_PER_GRAM
+    snap = GoldPriceSnapshot(
+        gold_usd_per_oz=futures, usdcny_rate=fx, spot_cny_per_gram=reference,
+        bank_cny_per_gram=reference * (1 + offset), offset_pct=offset, is_stale=True,
+        gold_asof="2026-11-30T13:15:00+00:00", fx_asof="2026-11-30T13:10:00+00:00",
+    )
+    assert public_formatter is format_gold_report
+    text = public_formatter(snap)
+    assert "COMEX 黄金期货参考 (GC=F): 2100.00 USD/oz" in text
+    assert f"期货×汇率换算参考: ¥{reference:.2f}/g" in text
+    assert f"(1 + 配置偏移)，偏移 1.50%）: ¥{reference * (1 + offset):.2f}/g" in text
+    assert f"期货asof: {snap.gold_asof}; 汇率asof: {snap.fx_asof}" in text
+    assert "来源陈旧" in text and "银行双边挂牌和账户实际成交价未知" in text
+    assert "伦敦金现货" not in text and "渠道点差估算" not in text
+
+
 def test_db_fallback_returns_stale_snapshot():
     """yfinance 都挂时 DB 兜底返回 is_stale=True"""
     with patch("openinvest.utils.gold_price.MarketStore" if False else "openinvest.db.market_store.MarketStore") as MockStore:

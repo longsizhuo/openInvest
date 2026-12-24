@@ -31,8 +31,11 @@ jobs:
           VIRTUAL_ENV=.venv-fresh uv pip install --no-deps -e .
           diff <(uv export --frozen --no-dev --no-hashes --no-emit-project | grep '==' | sort) <(grep '==' fresh.txt | sort) || true
 
+      - name: Install test isolation
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+
       - name: Run pytest
-        run: .venv-fresh/bin/python -m pytest tests/ -q --tb=short
+        run: python3 scripts/run_isolated_tests.py --python .venv-fresh/bin/python -- tests/ -q --tb=short
         env:
           DEEPSEEK_API_KEY: test-fake-key
           INVEST_LLM_BASE_DELAY: "0.01"

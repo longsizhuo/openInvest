@@ -16,7 +16,10 @@ from openinvest.core.runner.coordinator import *  # noqa: F401,F403
 from openinvest.core.committee import (  # noqa: F401
     atr_defense_from_text,
     parse_cio_memo,
+    text_proposal_direction,
     regime_label_from_text,
     run_committee,
     run_macro_view,
 )
+from openinvest.core.committee.scenarios import decision_display_memo  # noqa: F401
+from openinvest.core.runner.loaders import load_committee_history  # noqa: F401

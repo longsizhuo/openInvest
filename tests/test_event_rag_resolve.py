@@ -377,3 +377,17 @@ import pytest
 
 # These tests exercise storage/ranking/dispatch with explicitly reviewed fixtures.
 pytestmark = pytest.mark.usefixtures("reviewed_event_storage")
+
+
+def test_macro_brief_preserves_each_excerpt_acquisition_clock_for_warning_review():
+    event = {"event_id": "synthetic-clock", "ts": "2026-01-06T10:00:00Z",
+             "affected_symbols": ["SYNTH"], "stance": "risk", "severity": "mid",
+             "sources": [{"src_name": "publisher", "snippet": "First report",
+                          "published_at": "2026-01-06T10:00:00Z", "fetched_at": "2026-01-06T22:30:00+08:00"},
+                         {"src_name": "archive", "snippet": "Undated reprint",
+                          "fetched_at": "2026-01-06T09:30:00"}]}
+    text = format_event_brief([event], max_corroboration=1)
+    first, second = [line for line in text.splitlines() if '截取前500字符' in line]
+    assert 'published_as_reported=2026-01-06T10:00:00+00:00' in first
+    assert 'acquired_at=2026-01-06T14:30:00+00:00' in first
+    assert 'published_as_reported=unknown' in second and 'acquired_at=unknown' in second

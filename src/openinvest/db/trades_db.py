@@ -64,6 +64,12 @@ class TradesDB:
         self._lock = threading.RLock()
         self._init_db()
 
+    def __enter__(self) -> TradesDB:
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.conn.close()
+
     def checkpoint(self) -> Dict[str, int]:
         """把 WAL 里已提交的写刷进主库文件并截断（备份前调用，见 db/wal.py）。"""
         with self._lock:
@@ -144,7 +150,7 @@ class TradesDB:
             units:         数量（股数 / 克数）
             price:         每单位价格，None 表示市价
             cost_currency: 计价货币，默认 CNY
-            verdict_id:    关联决议 decision_id（"<date>/<symbol>"，如 "2026-07-03/GC=F"；
+            verdict_id:    关联决议 UUID（唯一的历史日键如 "2026-07-03/GC=F" 及
                            历史 transcript 路径写法仍被 decision_ledger 兼容匹配）（可选）
             note:          备注（可选）
             ts:            记录意向时刻（ISO 8601 时间戳，默认 UTC now）

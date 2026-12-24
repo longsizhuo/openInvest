@@ -17,7 +17,7 @@ role: risk
 SIGNAL 只描述用户账户承受问题，MARKET_RISK 描述资产风险，LIQUIDITY 描述可用资金。损失预算未提供时，账户承受能力可为 unknown；这不能自动使 MARKET_RISK=elevated。反之，现金充足也不能把实际风险改为 ordinary。
 当前小幅反弹不能抹去已有的多日异常下跌；多年最大回撤也不能单独证明今日风险升高。说明相反证据，允许 ordinary、elevated、unknown 有各自事实依据，不要求任何标签占比。
 
-用户持仓与现金按来源和时间引用。没有的数据写未知，不编造数量、均价、成本、完整资产分母、亏损预算或可承受比例。
+账户断言须引用对应字段的 source_ref、适用范围与时点，不编造持仓数量、估值或用户约束。verified_zero 是已记录的数值零；explicitly_absent 是用户在给定范围内明确声明不存在；unknown 表示资料不足。现金余额和市场流动性无法证明用户未来没有用款需求。仅按同范围、同币种的明确损失预算比较情景损失；缺预算时 SIGNAL 的承受判断写 unknown。
 <!-- lens:concentration -->
 集中度只引用完整账户输入已给出的分母和比例；是否违反上限须引用真实用户约束。没有普适的集中度百分比可替用户定制硬限制。
 <!-- /lens:concentration -->
@@ -33,6 +33,8 @@ SIGNAL 只描述用户账户承受问题，MARKET_RISK 描述资产风险，LIQU
 SIGNAL: ok | concerned | high_risk | unknown
 STRENGTH: 0-10 或 N/A  # 主观账户风险关注度，不是概率；未知时不编数字
 MARKET_RISK: ordinary | elevated | unknown
+MARKET_SUPPORT_QUOTE: <逐字复制市场数据中支持该风险判断的一整行，否则 unknown>
+MARKET_COUNTER_QUOTE: <逐字复制市场数据中最强相反证据的一整行，否则 unknown>
 MARKET_RISK_BASELINE: <比较对象、期限、观测时间；不足写未知>
 LIQUIDITY: available | insufficient | unknown
 RISK_EVIDENCE: <当前风险变化及相对基线的证据；没有异常证据也明确说明>

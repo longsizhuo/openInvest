@@ -1,15 +1,10 @@
 name: release-please
 
-# 读 conventional commits 自动开 Release PR（3 条独立线）：
-#   - 根目录 Python 后端     → tag v0.x.y       + CHANGELOG.md
-#   - skills/invest          → tag invest-skill-v0.x.y        + skills/invest/CHANGELOG.md
-#   - skills/invest-setup    → tag invest-setup-skill-v0.x.y  + skills/invest-setup/CHANGELOG.md
-#
-# 全自动闭环（2026-07-05）：[main CI 绿灯门] → 开 Release PR → 本 workflow 直接合并 → 再跑一轮
-# release-please 切 tag/GitHub Release → 后端（"."）发版时顺手 uv publish 到 PyPI。
-# 不依赖 tag push 事件触发后续 workflow——GITHUB_TOKEN 造的事件不会触发别的
-# workflow，所以全部动作收在同一个 run 里。
-#
+# 各组件按 release-please-config.json 独立发版。
+# 主分支 CI 通过后生成并合并版本 PR，再从发布标签构建。
+# GitHub 要求批准 GITHUB_TOKEN 触发的 PR 工作流。生成的提交用 [skip ci]
+# 避免自动合并时留下过期的待审批运行。普通 PR 与 main 的触发条件保持不变。
+
 # 多组件同时有 Release PR 时，合并第一个会让其余的 manifest 冲突——第二轮
 # release-please 会刷新它们，下一次 main push 自动合并。不追求一轮清空。
 
@@ -36,8 +31,7 @@ jobs:
     steps:
       - id: gate
         name: CI 绿灯门（main 头 ci.yml 不绿就不合并、不发版）
-        # 门卡在 main 头的 ci.yml push run 上。release PR 自己的 CI 不可信：GITHUB_TOKEN
-        # 开的 PR 不正常触发 workflow（#252 那条 pull_request run 是 0 job 的空壳 failure）。
+        # 检查 main 上对应提交的 ci.yml push 运行结果。
         # bot commit（release 合并 / ClawHub 版本盖章）本身不跑 CI，沿 first-parent 跳到
         # 最近的人类 commit。放在 release-please 之前，Release PR 就基于刚验过的 main 生成；
         # 每轮重解析 main 头，等待期间来了新 push 就改等新的。验过的 sha 写进 outputs.sha：
@@ -82,35 +76,38 @@ jobs:
           manifest-file: .release-please-manifest.json
 
       - name: Auto-merge release PRs
-        # 不用 prs_created 门（它只在新建时为 true，更新已有 PR 时是 false）——
-        # 直接扫 open 的 release-please 分支 PR，幂等
+        # 包含本轮之前创建、仍在等待合并的发版 PR。
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GATED: ${{ steps.gate.outputs.sha }}
         run: |
           . "$RUNNER_TEMP/resolve_main.sh"
-          gh pr list --repo "$GITHUB_REPOSITORY" --state open \
-            --json number,headRefName \
-            -q '.[] | select(.headRefName | startswith("release-please--")) | .number' \
-          | while read -r n; do
+          gh pr list --repo "$GITHUB_REPOSITORY" --base main --state open \
+            --json number,headRefName,headRefOid,isCrossRepository,author,title \
+            --jq '.[] | select(.isCrossRepository == false)
+              | select(.author.login == "app/github-actions" or .author.login == "github-actions[bot]")
+              | select(.headRefName | startswith("release-please--branches--main--components--"))
+              | [.number, .headRefOid, .headRefName, (.title | rtrimstr(" [skip ci]"))] | @tsv' \
+          | while IFS=$'\t' read -r n sha branch title; do
             # 门检后 main 进了新的人类 commit → 本轮不合并，push 触发的下一轮会门检新头
             head=$(resolve_main)
             if [ "$head" != "$GATED" ]; then
               echo "::notice::main 已从门检的 $GATED 前进到 $head，本轮不合并 release PR"
               break
             fi
-            # 保持 --merge 不换 squash：release 合并 commit 的 body 是 "chore(main): release x"
-            # （隐藏类型 + 正好是 tag 边界），从没进过 CHANGELOG；0.32.0 的重复条目来自人工
-            # 合并 feature PR #239 的 merge body，换这里的合并方式治不了。
-            if gh pr merge "$n" --merge --repo "$GITHUB_REPOSITORY"; then
+            # 仅合并刚检查过的 PR 提交，避免将跳过标记带入 main 的合并消息。
+            if gh pr merge "$n" --merge --repo "$GITHUB_REPOSITORY" --match-head-commit "$sha" \
+              --subject "Merge pull request #$n from $GITHUB_REPOSITORY_OWNER/$branch" --body "$title"; then
               echo "merged #$n"
             else
               # "下轮自愈"对 manifest 行冲突不成立（2026-07-16 #218 实证：
               # release-please 见 PR 内容没变就不刷新分支，冲突永远挂着）。
               # CONFLICTING 直接关闭删分支——release PR 内容是确定性生成的，
               # 下轮 release-please 从当前 main 干净重建，无损失。
-              state=$(gh pr view "$n" --repo "$GITHUB_REPOSITORY" --json mergeable -q .mergeable)
-              if [ "$state" = "CONFLICTING" ]; then
+              state=$(gh pr view "$n" --repo "$GITHUB_REPOSITORY" --json headRefOid,mergeable \
+                --jq '[.headRefOid, .mergeable] | join(" ")')
+              if [ "$state" = "$sha CONFLICTING" ]; then
                 gh pr close "$n" --repo "$GITHUB_REPOSITORY" --delete-branch \
                   --comment "manifest 冲突（多组件同轮发版的已知竞态），自动关闭重建"
                 echo "closed conflicted #$n（下轮重建）"

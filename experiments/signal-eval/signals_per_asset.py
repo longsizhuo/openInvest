@@ -23,6 +23,8 @@ from typing import Callable, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from openinvest.calc.technical_signals import sig_breakout, sig_meanrev, sig_trend, sig_voltarget
+
 sys.path.insert(0, os.path.dirname(__file__))
 import mstat  # noqa: E402
 from eval_config import OUT_DIR  # noqa: E402
@@ -32,62 +34,6 @@ TRADING_DAYS = 252
 # 每资产单边成本:黄金 repo 实测 0.38%/侧;A股 ETF / 纳指 ETF 流动性好,取 0.10%/侧(保守略高)。
 COST = {"GC=F": 0.0038, "510300.SS": 0.0010, "NDQ.AX": 0.0010}
 GOLD_START = "2000-01-01"
-
-
-# ---- 信号族:close → 仓位序列(0..1,0 前视:只用 ≤t 数据,迟滞有状态用 O(n) 循环)----
-
-def sig_trend(close: pd.Series, window: int, buf: float) -> pd.Series:
-    ma = close.rolling(window, min_periods=window).mean()
-    cv, mv = close.values, ma.values
-    pos = np.zeros(len(close)); state = 0
-    for i in range(len(close)):
-        m = mv[i]
-        if not np.isfinite(m):
-            pos[i] = np.nan; continue   # 暖机 → NaN(evaluate dropna 丢弃,不当作"flat"拉低 avg_exp)
-        if cv[i] > m * (1 + buf): state = 1
-        elif cv[i] < m * (1 - buf): state = 0
-        pos[i] = state
-    return pd.Series(pos, index=close.index)
-
-
-def sig_meanrev(close: pd.Series, window: int, z_enter: float) -> pd.Series:
-    """均值回归 long/flat:z<−z_enter(超卖)做多,z>+z_enter(超买)空仓,中间保持。"""
-    ma = close.rolling(window, min_periods=window).mean()
-    sd = close.rolling(window, min_periods=window).std(ddof=0)
-    z = (close - ma) / sd
-    zv = z.values
-    pos = np.zeros(len(close)); state = 0
-    for i in range(len(close)):
-        v = zv[i]
-        if not np.isfinite(v):
-            pos[i] = np.nan; continue   # 暖机 / std=0 → NaN(无信号,不算 flat)
-        if v < -z_enter: state = 1
-        elif v > z_enter: state = 0
-        pos[i] = state
-    return pd.Series(pos, index=close.index)
-
-
-def sig_voltarget(close: pd.Series, window: int, target_ann: float) -> pd.Series:
-    """波动率目标:敞口 = clip(target/realized_vol, 0, 1),无杠杆。realized 用 ≤t 收益。"""
-    ret = close.pct_change()
-    rv = ret.rolling(window, min_periods=window).std(ddof=0) * np.sqrt(TRADING_DAYS)
-    pos = (target_ann / rv).clip(lower=0.0, upper=1.0)
-    return pos.where(rv > 1e-12)   # 暖机(rv NaN)/ 零波动(div0) → NaN;不留 inf/"零波动满仓"假象
-
-
-def sig_breakout(close: pd.Series, window: int) -> pd.Series:
-    """Donchian:close 创 window 日新高→做多,跌破 window 日新低→空仓。用 shift(1) 排除当日。"""
-    hi = close.rolling(window, min_periods=window).max().shift(1)
-    lo = close.rolling(window, min_periods=window).min().shift(1)
-    cv, hv, lv = close.values, hi.values, lo.values
-    pos = np.zeros(len(close)); state = 0
-    for i in range(len(close)):
-        if not (np.isfinite(hv[i]) and np.isfinite(lv[i])):
-            pos[i] = np.nan; continue   # 暖机 → NaN
-        if cv[i] > hv[i]: state = 1
-        elif cv[i] < lv[i]: state = 0
-        pos[i] = state
-    return pd.Series(pos, index=close.index)
 
 
 # 变体网格:(family, fn, kwargs, label)

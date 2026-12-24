@@ -22,6 +22,7 @@ from .tunable import (
     FleetConfig,
     FundConfig,
     IbkrConfig,
+    IntelConfig,
     LanguageConfig,
     MacroBucketConfig,
     MarketRulesConfig,
@@ -86,7 +87,7 @@ def _read_env_overrides() -> dict[str, Any]:
     _KNOWN_SECTIONS = sorted(
         ["oracle_accuracy", "macro_buckets", "staleness", "language", "portfolio",
          "regime", "verdict", "dreaming", "reward", "sentiment", "valuation", "path", "dca", "autopilot", "ibkr", "event",
-         "scheduler", "fund", "market_rules"],
+         "scheduler", "fund", "market_rules", "intel"],
         key=len,
         reverse=True,
     )
@@ -101,6 +102,7 @@ def _read_env_overrides() -> dict[str, Any]:
         "INVEST_EVENT_RAG_WINDOW_DAYS": "event.rag_window_days",
         "INVEST_EVENT_RAG_MIN_SEVERITY": "event.rag_min_severity",
         "INVEST_EVENT_RAG_TOP_K": "event.rag_top_k",
+        "INVEST_EVENT_FINBERT_ENABLED": "event.finbert_enabled",
         "INVEST_EVENT_MAX_PER_SOURCE": "event.max_per_source",
         "INVEST_EVENT_MIN_SEVERITY": "event.min_severity",
         "INVEST_EVENT_MAX_ROUNDS": "event.max_rounds",
@@ -226,6 +228,7 @@ def _build_tunable_from_dict(data: dict[str, Any]) -> TunableConfig:
     sonnet_data = (data.get("fleet") or {}).get("sonnet_arm") or {}
     fleet = FleetConfig(sonnet_arm=SonnetArmConfig(
         **{k: v for k, v in sonnet_data.items() if k in {f.name for f in fields(SonnetArmConfig)}}))
+    intel = IntelConfig(**{k: v for k, v in data.get("intel", {}).items() if k in {f.name for f in fields(IntelConfig)}})
 
     return TunableConfig(
         language=language,
@@ -248,6 +251,7 @@ def _build_tunable_from_dict(data: dict[str, Any]) -> TunableConfig:
         scheduler=scheduler,
         fund=fund,
         fleet=fleet,
+        intel=intel,
     )
 
 
@@ -493,7 +497,7 @@ API_SETTABLE: Dict[str, Dict[str, Any]] = {
     },
     "event.email_enabled": {"type":"bool", "label":"投资邮件", "help":"只控制邮件发送；保留监控、记录与分析，不代表已送达"},
     "event.operational_alerts_enabled": {"type":"bool", "label":"监控状态汇总", "help":"维护类信息最多每24小时一份简明汇总；详细诊断仍保留"},
-    "event.email_mode": {"type":"enum", "choices":["all","daily_and_risk","daily","off"], "label":"投资邮件频率", "help":"每日摘要及新风险 / 仅每日摘要 / 关闭；all为兼容模式，仍受总预算约束"},
+    "event.email_mode": {"type":"enum", "choices":["all","daily_and_risk","daily_and_signals","daily","off"], "label":"投资邮件频率", "help":"每日摘要及新风险 / 每日摘要、风险与机会 / 仅每日摘要 / 关闭；all为兼容模式，仍受总预算约束"},
     "event.email_daily_cap": {"type":"int", "label":"邮件24小时总预算", "help":"所有投资邮件入口共享发送预算；0暂停邮件，未投递记录保留，不改市场判断"},
     "event.risk_tail_probability": {"type":"float", "label":"风险观察尾部分位", "help":"告警敏感度；实际价格阈值由资产此前历史分布计算，不代表未来下跌概率"},
     "event.risk_reference_sessions": {"type":"int", "label":"风险观察历史窗口", "help":"参考的已完成交易日数，不包含当前交易日"},
@@ -522,6 +526,12 @@ API_SETTABLE: Dict[str, Dict[str, Any]] = {
         "type": "int",
         "label": "价格陈旧熔断天数",
         "help": "所有价格数据均超过此天数时，硬熔断跳过日报运行（默认 7 天）",
+    },
+    "intel.mode": {
+        "type": "enum",
+        "choices": ["kb_and_radar", "kb_only", "radar_only", "none", "legacy"],
+        "label": "情报与知识库模式",
+        "help": "默认 kb_and_radar（OKF 知识库 Wiki + TrendRadar 热点雷达四角色隔离）；可切回 legacy/none/单腿做消融",
     },
 }
 

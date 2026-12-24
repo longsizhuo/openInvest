@@ -77,13 +77,6 @@ def main(force: bool = False):
 
 - **姓名**: {user_data['display_name']}
 - **风险偏好**: {user_data['risk_tolerance']}
-
-## 备注
-
-风险偏好用于 manager agent 决策时的仓位上限：
-- Conservative: 单次最多 30% 可投资金
-- Balanced: 单次最多 60%
-- Aggressive: 单次最多 100%
 """
     store.write("user", "user", user_data, user_body)
     print(f"✓ memory/user.md 已写入")
@@ -105,12 +98,6 @@ def main(force: bool = False):
 - **股票仓位目标**: {strategy_data['target_allocation_stock']:.0%}
 - **现金仓位目标**: {strategy_data['target_allocation_cash']:.0%}
 - **单次入场上限 (CNY)**: ¥{strategy_data['max_single_invest_cny']:,}
-
-## 决策约束
-
-1. 即使现金充足，单次投入也不得超过上限（防梭哈）
-2. 当 macro_score < 0 时强制降低仓位至 10%-20%
-3. 当 RSI(14) >= 60 或价格分位 >= 70% 时禁止买入
 """
     store.write("strategy", "strategy", strategy_data, strategy_body)
     print(f"✓ memory/strategy.md 已写入")

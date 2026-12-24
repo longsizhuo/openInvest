@@ -38,7 +38,7 @@ import logging
 import re
 import sqlite3
 import statistics
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Collection, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -76,6 +76,34 @@ def _trigger(schedule: str, tz: str) -> CronTrigger:
     return crontab_trigger(schedule, timezone=tz)
 
 
+def _recent_timeouts(conn, enabled, now):
+    """Use the same completed runs as denominator and numerator, even after a recovery."""
+    timeouts, stats = {}, {}
+    cutoff = now - TIMEOUT_LOOKBACK
+    # Mixed ISO offsets and historical naive local dates. Prefilter conservatively,
+    # then compare instants instead of lexicographic timestamps.
+    first_date = cutoff.astimezone(timezone.utc).date() - timedelta(days=1)
+    rows = conn.execute(
+        "SELECT job_name,id,started_at,finished_at,status,CASE WHEN status='timeout' THEN error END "
+        "FROM job_runs WHERE finished_at >= ? AND status IN ('success','failed','timeout') ORDER BY id",
+        (first_date.isoformat(),),
+    )
+    for name, rid, started, end, status, error in rows:
+        if name not in enabled:
+            continue
+        finished = _ts(end)
+        if not cutoff < finished <= now:
+            continue
+        item = stats.setdefault(name, {"job": name, "total": 0, "timeouts": 0, "last_at": finished})
+        item["total"] += 1
+        if finished >= item["last_at"]:
+            item.update(last_at=finished, latest=status)
+        if status == "timeout":
+            item["timeouts"] += 1
+            timeouts.setdefault(name, []).append((rid, started, finished, error))
+    return timeouts, stats
+
+
 def find_problems(
     conn: sqlite3.Connection, jobs: List[Tuple[str, str, str]], now: datetime,
     scheduled_since: Optional[Dict[str, datetime]] = None,
@@ -88,20 +116,15 @@ def find_problems(
     该异常变得"可报警"的时刻。
     """
     out: List[Dict[str, Any]] = []
+    timeouts, stats = _recent_timeouts(conn, {name for name, _, _ in jobs}, now)
     for name, schedule, tz in jobs:
-        for rid, s_at, f_at, err in conn.execute(
-            "SELECT id, started_at, finished_at, error FROM job_runs "
-            "WHERE job_name = ? AND status = 'timeout' ORDER BY id DESC LIMIT 20", (name,),
-        ).fetchall():
-            if f_at is None or now - _ts(f_at) > TIMEOUT_LOOKBACK:
-                continue
+        for rid, started_at, finished, error in timeouts.get(name, ()):
             out.append({
                 "key": f"{name}:timeout:{rid}",
-                "since": _ts(f_at),
-                "text": (f"`{name}` 执行超时：run #{rid}（{s_at} 启动）{err or 'timeout'}。"
-                         f"该线程已被放弃；同一 job 的超时线程累计达上限（runner.MAX_ORPHANS，"
-                         f"默认 3）仍未退出时调度器会拒绝再启动它（届时转为停摆告警，重启调度器清空）。"
-                         f"超时时刻的线程调用栈见 job_runs.output_excerpt。"),
+                "since": finished,
+                "text": (f"{name} 执行超时，run #{rid}（{started_at} 启动）{error or 'timeout'}。"
+                         "超时时刻的调用栈保留在 job_runs.output_excerpt。"),
+                "timeout_stats": stats[name],
             })
         if name in alert_on_failure:
             done = conn.execute(
@@ -211,24 +234,39 @@ def find_problems(
 def find_agent_backlog(now: datetime) -> List[Dict[str, Any]]:
     """Track actual unfinished requests, including expired ones; polling is not completion."""
     from openinvest.services import agent_queue as q
-    news=q.pending_news_items(now,include_expired=True)
-    committees=q.pending_committee_items(now,include_expired=True)
-    findings=[]
-    legacy=q.legacy_news_items()
+    findings = []
+    legacy = q.legacy_news_items()
     if legacy:
-        findings.append({"key":"agent_legacy_source_verification","since":now,"one_shot":True,
-                         "text":f"{len(legacy)} 条升级前的来源队列记录仅限审计，需要重新取得原始来源；不算已处理或已验证新闻。"})
-    for item in committees:
-        queued=datetime.fromisoformat(item["queued_at"])
-        deadline=queued+timedelta(hours=1)
-        if now<deadline:continue
-        findings.append({"key":f"agent_committee_unfinished:{item['symbol']}:{item['queued_at']}","since":deadline,
-                         "text":f"{item['symbol']} 有 {len(item.get('request_ids',[]))} 个委员会触发请求尚无绑定输入的完成回执（状态 {item.get('status','pending')}，最早排队 {queued.isoformat()}；轮询待办不等于完成。"})
-    if news:
-        oldest=min(datetime.fromisoformat(item["queued_at"]) for item in news)
-        if now-oldest>AGENT_DRAIN_STALE:
-            findings.append({"key":f"agent_news_unfinished:{oldest.isoformat()}","since":oldest+AGENT_DRAIN_STALE,
-                             "text":f"{len(news)} 条新闻尚未完成归一化，最早排队 {oldest.isoformat()}。"})
+        findings.append({
+            "key": "agent_legacy_source_verification", "since": now, "one_shot": True,
+            "text": f"{len(legacy)} 条旧版来源记录仅限审计，需重新获取原始来源。",
+        })
+    for item in q.pending_committee_items(now, include_expired=True):
+        queued = datetime.fromisoformat(item["queued_at"])
+        deadline = queued + timedelta(hours=1)
+        if now < deadline:
+            continue
+        findings.append({
+            "key": f"agent_committee_unfinished:{item['symbol']}:{item['queued_at']}",
+            "since": deadline,
+            "text": (f"{item['symbol']} 有 {len(item.get('request_ids', []))} 个委员会触发请求尚无绑定输入的完成回执"
+                     f"（状态 {item.get('status', 'pending')}，最早排队 {queued.isoformat()}）。"),
+        })
+    oldest = None
+    active = expired = 0
+    for item in q.iter_pending_news(now, include_expired=True):
+        queued = datetime.fromisoformat(item["queued_at"])
+        oldest = min(oldest, queued) if oldest else queued
+        if item["status"] == "expired_unprocessed":
+            expired += 1
+        else:
+            active += 1
+    if oldest and now - oldest > AGENT_DRAIN_STALE:
+        findings.append({
+            "key": f"agent_news_unfinished:{oldest.isoformat()}", "since": oldest + AGENT_DRAIN_STALE,
+            "active_news": active, "expired_news": expired,
+            "text": f"新闻待处理 {active} 条，已过期未处理 {expired} 条，最早排队 {oldest.isoformat()}。",
+        })
     return findings
 
 
@@ -284,18 +322,66 @@ def find_silent_sources(health: Dict[str, Dict[str, Optional[str]]]) -> List[Dic
     return out
 
 
+_JOB_LABELS = {
+    "event_watch": "新闻监控", "notification_delivery": "通知投递", "job_watchdog": "监控自检",
+    "price_sentinel": "价格监控", "backup": "备份", "verdict_review": "决策复盘",
+    "fund_confirm": "基金确认", "daily_report": "日报",
+}
+
+
+def _finding_label(key):
+    if key.startswith(("quality:plan", "quality:next_bank_posting_expiry:")):
+        return "历史计划异常记录"
+    if key.startswith("quality:ledger"):
+        return "账本来源或数量待核实"
+    if key.startswith(("news_source_error:", "news_source:", "quality:source", "agent_legacy_source")):
+        return "新闻来源异常"
+    if key.startswith(("quality:reasoning_review:", "quality:untrusted:", "verdict_failed:", "quality:proposal_plan")):
+        return "未通过核验的分析"
+    if key.startswith("agent_committee_unfinished:"):
+        return "缺少完成回执的分析"
+    if key.startswith(("quality:notification", "quality:followup")):
+        return "通知状态待核实"
+    if key.startswith("quality:long_hold:"):
+        return "连续持有的分析记录"
+    if key.startswith("event_watch:zero_fetch:"):
+        return "新闻连续抓取为空"
+    if key.startswith("event_watch:normalize_failed:"):
+        return "新闻归一化连续失败"
+    job, _, suffix = key.partition(":")
+    if suffix.startswith(("stale:", "hung:", "failed:")):
+        return _JOB_LABELS.get(job, "后台任务") + "停摆或失败"
+    return "其他监控异常"
+
+
+def _summary_text(findings):
+    """Render only vetted labels and numbers. Claims and diagnostics stay private."""
+    counts, runs, lines = {}, {}, []
+    for finding in findings:
+        if stats := finding.get("timeout_stats"):
+            runs[stats["job"]] = stats
+        elif "active_news" in finding:
+            lines.append(f"- 新闻待处理 {finding['active_news']} 条，另有 {finding['expired_news']} 条已过期未处理")
+        else:
+            label = _finding_label(finding["key"])
+            counts[label] = counts.get(label, 0) + 1
+    if runs:
+        states = {"timeout": "超时", "success": "成功", "failed": "失败"}
+        total = sum(r["timeouts"] for r in runs.values())
+        details = [f"过去 24 小时，{len(runs)} 类任务共超时 {total} 次（超时次数 / 已结束次数）"]
+        for job, stats in sorted(runs.items(), key=lambda pair: -pair[1]["timeouts"]):
+            label = _JOB_LABELS.get(job, "其他后台任务")
+            details.append(f"- {label} {stats['timeouts']}/{stats['total']}，最近一次{states[stats['latest']]}")
+        if "event_watch" in runs or "notification_delivery" in runs or "price_sentinel" in runs:
+            details.append("行情或新闻提醒可能延迟。超时次数按任务运行统计，无需逐条确认。")
+        lines = details + lines
+    lines.extend(f"- {label} {count} 项" for label, count in counts.items())
+    return "\n".join(lines)
+
+
 def _send(findings: List[Dict[str, Any]]) -> dict:
     subject = "openInvest 监控状态汇总"
-    counts = {}
-    for finding in findings:
-        key = finding['key']
-        label = ('历史计划需要核对' if key.startswith('quality:plan') else
-                 '账户数据需要核对' if key.startswith('quality:ledger') else
-                 '新闻来源需要核对' if key.startswith(('quality:source', 'news_source:')) else
-                 '分析或监控记录需要核对')
-        counts[label] = counts.get(label, 0) + 1
-    md = ('## 监控状态汇总\n\n' + '\n'.join(f'- {label}：{count} 项' for label,count in counts.items()) +
-          '\n\n这些是需要核对的状态，不是新的买卖信号。详细诊断已保留，可向助手查询。')
+    md = _summary_text(findings)
     from openinvest.services.notification_outbox import NotificationOutbox
     from openinvest.core.evidence_eligibility import digest
     outbox=NotificationOutbox(MemoryStore())
@@ -330,8 +416,11 @@ def run(now: Optional[datetime] = None) -> Dict[str, Any]:
     from openinvest.services.decision_quality import findings as decision_findings
     from openinvest.core.config import load_config
     findings += decision_findings(store.root, hold_window=load_config().scheduler.decision_hold_review_days)
+    if findings:
+        log.warning("[job_watchdog] %s", _summary_text(findings))
     for f in findings:
-        log.warning(f"[job_watchdog] {f['text']}")
+        if "timeout_stats" not in f:
+            log.warning("[job_watchdog] %s", f["text"])
 
     from openinvest.core.memory_store import _file_lock
     with _file_lock(store.root/'.state/job_watchdog_notification_cycle'):
@@ -353,10 +442,16 @@ def run(now: Optional[datetime] = None) -> Dict[str, Any]:
             receipt=_send([{**f,'notification_claim':claim} for claim,f in fresh])
             if not isinstance(receipt,dict) or not receipt.get('notification_id'):
                 raise RuntimeError('watchdog summary was not durably queued')
-            for claim,_ in fresh:
-                store.state_claim(_STATE,claim)  # Queue receipt, never a delivery claim.
-                queued.append(claim)
-                if receipt.get('accepted'):accepted.append(claim)
+            queued = [claim for claim, _ in fresh]
+            # One atomic receipt for the complete summary, never a delivery claim.
+            def record_claims(old):
+                if old is not None and not isinstance(old, list):
+                    raise ValueError("invalid_watchdog_claims")
+                return list(dict.fromkeys([*(old or []), *queued])), None
+
+            store.state_update(_STATE, record_claims)
+            if receipt.get("accepted"):
+                accepted = queued.copy()
             store.state_update('job_watchdog_summary_delivery',lambda old: (
                 {'queued_at':now.timestamp(),'notification_id':receipt['notification_id']}, None))
     return {

@@ -170,3 +170,19 @@ def test_compound_nouns_before_dates_are_not_currency_prefixes(text):
 @pytest.mark.parametrize('text',['亏了10块','亏了 1000 元','USD 1000','美元1000','1000 CNY','预算为1000块'])
 def test_currency_suffixes_symbols_and_unambiguous_prefixes_stay_financial(text):
     assert validate_scenarios(position(),[],memo=text)['errors']
+
+
+@pytest.mark.parametrize("field,metric", [
+    ("quantity", "mark_to_market_change"), ("quote", "mark_to_market_change"), ("cost", "scenario_unrealized_pnl"),
+])
+def test_sealed_scenario_uses_only_account_fields_visible_at_its_cutoff(field, metric):
+    snapshot = position()
+    snapshot[field]["visible_at"] = "2025-01-02T08:01:00+08:00"
+    snapshot["position_ref"] = digest({key: value for key, value in snapshot.items() if key != "position_ref"})
+    early = validate_scenarios(snapshot, [scenario(snapshot)], analysis_as_of="2025-01-02T00:00:00Z")
+    timely = validate_scenarios(snapshot, [scenario(snapshot)], analysis_as_of="2025-01-02T00:01:00Z")
+    assert not early["errors"] and not timely["errors"]
+    assert early["results"][0]["metrics"][metric]["value"] is None
+    assert timely["results"][0]["metrics"][metric]["value"] is not None
+    if field == "cost":
+        assert early["results"][0]["metrics"]["mark_to_market_change"]["value"] == pytest.approx(-95.13)

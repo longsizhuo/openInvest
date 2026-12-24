@@ -200,3 +200,104 @@ def test_legacy_queue_is_explicitly_audit_only_and_requires_reacquisition(source
     assert result["pending"]==0 and result["legacy_verification_required"]==1
     legacy=result["legacy_items"][0]
     assert legacy["allowed_use"]=="audit_only" and "source_snapshot_id" not in legacy
+
+
+def test_batch_acquisition_is_ordered_durable_and_retries_do_not_rewrite(source_context, monkeypatch):
+    from openinvest.core import memory_store
+    from openinvest.core.evidence_eligibility import Eligibility
+
+    write = memory_store._atomic_write_text
+    registry_writes = []
+
+    def count(path, text):
+        if path.name == "eligibility.json":
+            registry_writes.append(path)
+        write(path, text)
+
+    monkeypatch.setattr(memory_store, "_atomic_write_text", count)
+    items = [news("first"), news("correction"), news("correction"), news("first")]
+    assert q.enqueue_news(items) == 3
+    assert q.enqueue_news([news("first")]) == 0
+    assert len(registry_writes) == 1
+    pending = q.pending_news_items()
+    assert [row["title"] for row in pending] == ["first", "correction", "first"]
+    assert pending[-1]["source_regression"] is True
+    ids = [r["source_snapshot_id"] for r in pending]
+    assert len(set(ids)) == 3
+    audited, _ = Eligibility(source_context)._state()
+    assert all(audited["source_snapshot:" + key]["allowed_uses"] == ["audit"] for key in ids)
+
+
+def test_registry_failure_leaves_no_visible_source_and_retry_can_succeed(source_context, monkeypatch):
+    from openinvest.core import memory_store
+
+    def full(*args):
+        raise OSError("synthetic registry failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(memory_store, "_atomic_write_text", full)
+        with pytest.raises(OSError, match="synthetic registry failure"):
+            q.enqueue_news([news("a"), news("b")])
+    assert q.canonical_news_inputs() == []
+    assert q.enqueue_news([news("a"), news("b")]) == 2
+
+
+def test_batch_receipts_recover_after_db_write_failure_without_upgrading_audit(source_context):
+    q.enqueue_news([news("first"), news("second")])
+    first, second = (r["source_snapshot_id"] for r in q.pending_news_items())
+    path = source_context / "db/source_snapshots.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TRIGGER interrupt BEFORE UPDATE ON raw_input_snapshots "
+                   "BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic interruption"):
+        q.acknowledge_news_sources([(first, "e1", "audit_only"), (second, "e2", "stored_or_duplicate")])
+    assert len(q.pending_news_items()) == 2
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TRIGGER interrupt")
+    q.acknowledge_news_sources([(first, "e1", "stored_or_duplicate"), (second, "e2", "stored_or_duplicate")] * 2)
+    assert q.pending_news_items() == []
+    assert q.completed_news_statuses([first, second], memory_root=source_context / "memory") == {
+        first: "audit_only", second: "stored_or_duplicate",
+    }
+    assert len(q._read("news_completions.jsonl")) == 2
+
+
+def test_reporting_view_is_shared_only_within_job_and_revocation_is_immediate(source_context):
+    from openinvest.core.evidence_eligibility import Eligibility
+    from openinvest.services.source_reporting import reporting_batch, reporting_policy
+
+    q.enqueue_news([news()])
+    ident = "source_snapshot:" + q.pending_news_items()[0]["source_snapshot_id"]
+    with reporting_batch():
+        policy = reporting_policy(source_context)
+        assert reporting_policy(source_context) is policy
+        assert reporting_policy(source_context / "second") is not policy
+        Eligibility(source_context).revoke(ident, "fixture")
+        after = reporting_policy(source_context)
+        assert after is not policy and ident in after.excluded_ids()
+        assert q.pending_news_items() == []
+    assert reporting_policy(source_context) is not after
+
+
+def test_watchdog_counts_expired_and_live_without_acknowledging_either(source_context, monkeypatch):
+    from openinvest.jobs.job_watchdog import find_agent_backlog
+    now = datetime.now(timezone.utc)
+    with monkeypatch.context() as patch:
+        patch.setattr(q, "_now", lambda: now - timedelta(hours=49))
+        q.enqueue_news([news("old")])
+    q.enqueue_news([news("current")])
+    finding, = find_agent_backlog(now)
+    assert (finding["active_news"], finding["expired_news"]) == (1, 1)
+    assert len(q.pending_news_items(now, include_expired=True)) == 2
+    assert q.last_drained() is None
+
+
+def test_completed_news_remains_acknowledged_if_a_later_item_fails(source_context):
+    first, second = news("first"), news("second")
+    q.enqueue_news([first, second])
+    with pytest.raises(RuntimeError, match="fixture"):
+        with q.news_receipts() as record:
+            record(first, {"event": {"event_id": "first"}})
+            raise RuntimeError("fixture")
+    assert [row["title"] for row in q.pending_news_items()] == ["second"]
+    assert len(q._read("news_completions.jsonl")) == 1

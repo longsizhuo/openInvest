@@ -1,14 +1,17 @@
 <div align="center">
 
-<img width="120" height="120" alt="owl-02-lineart-gold" src="https://github.com/user-attachments/assets/e4c1efa0-026a-4777-ae62-48b9b0be435c" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="plugin/assets/icon-dark.png">
+  <img width="120" height="120" alt="OpenInvest roundtable owl" src="plugin/assets/icon.png">
+</picture>
 
 # openInvest
 
-**A self-hosted investment decision engine for AI agents, with strict information isolation, cross-challenge debate, and an auditable decision trail.**
+**An investment decision engine for AI agents — connect in 1 minute via Hosted MCP, with strict information isolation, cross-challenge debate, and an auditable decision trail.**
 
 [![Python](https://img.shields.io/badge/Python-3.13+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20Hermes%20%7C%20OpenClaw-informational)](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/20-agent-usage-tutorial.md)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/longsizhuo/openInvest?style=social)](https://github.com/longsizhuo/openInvest)
 [![Glama MCP server](https://glama.ai/mcp/servers/longsizhuo/openInvest/badges/score.svg)](https://glama.ai/mcp/servers/longsizhuo/openInvest)
 
@@ -22,21 +25,68 @@ openInvest powers existing personal agents (Claude Code, Codex, Hermes, OpenClaw
 
 ---
 
-## Quick Start
+## Quick Start — Hosted MCP (Recommended)
 
-### 1. Hosted MCP (Recommended)
-
-Add the Streamable HTTP endpoint to your agent client and sign in via OAuth at [Connect MCP](https://openinvest.involutionhell.com/connect/):
+Zero local Python, `uv`, or API keys required. Connect over **Streamable HTTP** with 1-minute OAuth sign-in (Google or GitHub) and share your portfolio ledger and decision trail across devices:
 
 ```text
 https://openinvest.involutionhell.com/mcp
 ```
 
-Your agent runs the reasoning; the service persists your ledger and decision trail. See the [client guide](https://openinvest.involutionhell.com/docs/hosted-mcp) and [privacy policy](https://openinvest.involutionhell.com/docs/privacy) (research recording defaults to on after notice and can be disabled in account settings).
+**1. Add the endpoint to your AI client**
 
-### 2. Local Plugin or MCP
+```bash
+# Claude Code (then run /mcp to complete OAuth sign-in)
+claude mcp add --transport http openinvest https://openinvest.involutionhell.com/mcp
 
-Keep all ledgers and configs on your own machine (do not connect both hosted and local MCP to the same client unintentionally):
+# Codex (complete browser OAuth when prompted)
+codex mcp add openinvest --url https://openinvest.involutionhell.com/mcp
+```
+
+<details>
+<summary>Cursor, ChatGPT, Hermes &amp; Bearer-token clients</summary>
+
+**Cursor / Generic Streamable HTTP MCP JSON**
+
+```json
+{
+  "mcpServers": {
+    "openinvest": {
+      "url": "https://openinvest.involutionhell.com/mcp"
+    }
+  }
+}
+```
+
+**Hermes (`config.yaml`)**
+
+```yaml
+mcp_servers:
+  openinvest:
+    url: https://openinvest.involutionhell.com/mcp
+    auth: oauth
+```
+
+**ChatGPT** — In ChatGPT Plugins, choose **Add → Add custom MCP server**, enter `https://openinvest.involutionhell.com/mcp`, select **OAuth**, and authorize.
+
+For clients without OAuth support, generate a personal access token in [Account Settings](https://openinvest.involutionhell.com/account/?view=settings). Full setup instructions: [Hosted MCP Guide](https://openinvest.involutionhell.com/docs/hosted-mcp).
+
+</details>
+
+**2. Sign in & initialize**
+
+1. Open [Connect MCP](https://openinvest.involutionhell.com/connect/) and sign in with Google or GitHub (or finish OAuth directly when your client opens the browser).
+2. Send your agent your first prompt:
+   > Check openInvest's setup state. If a ledger is needed, ask me which base currency to use.
+
+Your agent runs the reasoning; openInvest persists your ledger and auditable decision trail. Data retention, deletion, and research-recording preferences can be managed anytime in [Account Settings](https://openinvest.involutionhell.com/account/?view=settings) and the [Privacy Policy](https://openinvest.involutionhell.com/docs/privacy).
+
+<details>
+<summary>Advanced: Local Self-Hosting &amp; Serverless (GitHub Actions)</summary>
+
+Only needed if you want to keep the ledger fully on your own machine or run unattended via a private GitHub repository.
+
+**Local Plugin or stdio MCP**
 
 ```bash
 # Claude Code
@@ -53,15 +103,42 @@ hermes plugins install openinvest --enable
 # OpenClaw
 openclaw plugins install clawhub:openinvest
 
-# Any local MCP client
+# Any local stdio MCP client
 claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest-mcp
 ```
 
 For full self-hosting setup and LLM provider configuration (DeepSeek by default, or any OpenAI-compatible API), see [docs/QUICK_START.md](docs/QUICK_START.md) and [docs/wiki/22-configuration.md](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/22-configuration.md).
 
-### 3. Serverless (GitHub Actions)
+**Serverless (GitHub Actions)**
 
 Fork this repository as **Private** (workflow commits holdings and verdicts back to the repo—a public fork will leak your financial data). Initialize `memory/` locally (`git add -f memory/`), add `LLM_API_KEY` (or `DEEPSEEK_API_KEY`), `EMAIL_SENDER`, `EMAIL_PASSWORD`, and `DIGEST_EMAIL_TO` to repository Secrets, then enable the `daily-report` workflow (runs daily at 10:00 CST).
+
+</details>
+
+### Mode Comparison: CLI vs Local MCP vs Hosted MCP
+
+> **Why Hosted MCP?**
+> - **One ledger across multiple agents & devices**: Connect Claude Code, Codex, Cursor, ChatGPT, and desktop/web clients to the exact same live holdings, cash ledger, and decision audit trail—no manual file syncing.
+> - **Zero self-hosting overhead**: No Python/uv environment, local database maintenance, or backup scripts to manage; your ledger lives in an isolated volume with automated R2 backups.
+> - **Managed extras out of the box**: Built-in OAuth 2.1 login & web portal (revoke any client anytime), server-warmed read-only Chronos-Bolt risk ranges attached automatically with zero local PyTorch setup, and zero extra LLM API keys required (runs on your own agent's reasoning).
+
+| Capability | CLI | Local MCP | Hosted MCP | Notes |
+| --- | :---: | :---: | :---: | --- |
+| Multi-agent / multi-device shared ledger (zero self-hosting & auto backups) | ❌ | ❌ | ✅ | Hosted MCP exclusive: share one live ledger across all your agents |
+| Zero local install / OAuth 2.1 login / Web portal | ❌ | ❌ | ✅ | Google / GitHub sign-in, PAT support, one-click client revocation |
+| Ledger setup & strategy config (`setup_ledger`, `set_allocations`, `track_asset`) | ✅ | ✅ | ✅ | Hosted initializes via `/connect/` or `setup_ledger` in chat |
+| Bookkeeping & cashflows (buy/sell, deposits, dividends, fees, splits, fund orders) | ✅ | ✅ | ✅ | Hosted writes enforce idempotency keys against duplicate retries |
+| Portfolio status, quotes, what-if, discipline & rebalancing (`rebalance_plan`) | ✅ | ✅ | ✅ | Same deterministic calculation engine across all modes |
+| One-shot action plan & behavioral alpha (`user_action_plan`, `user_alpha_scoreboard`) | ✅ | ✅ | ✅ | Surfaces target drift and read-only risk ranges |
+| 4-stage committee & fact verification (`prepare_committee` + `submit_committee`) | ✅ | ✅ | ✅ | Hosted reuses your agent's LLM—no extra API key needed |
+| Chronos-Bolt read-only risk ranges (auto-attached, zero config) | ✅ | ✅ | ✅ | Hosted warms popular tickers after market close; zero local PyTorch |
+| Performance analytics, correlation & compact brief (`performance`, `correlate`, `portfolio_brief`) | ✅ | ✅ | ✅ | Account returns and drawdown, pairwise daily-return correlation, and an offline ledger digest |
+| Bulk import of external holdings (`import_holdings`) | ✅ | ✅ | ✅ | Paste CSV or provide structured rows. The MCP tool previews by default |
+| Delete mis-entered holding row (`delete_holding`) | ✅ | ✅ | ✅ | Preview the ledger correction with `confirm=false`. Deletion requires `confirm=true` |
+| News collection & local FinBERT scoring (`collect_news`, `ingest_event`) | ✅ | ✅ | ❌ | Hosted omits per-user scrapers (shared public news pool planned) |
+| Research bundle publishing & preview (`research_bundle publish/preview`) | ✅ | ❌ | ❌ | MCP consumes signed refs only (Hosted exposes `cache_research_bundle`) |
+| Paper / IBKR automated execution (`autopilot_daily`, `ibkr_autopilot`) | ✅ | ❌ | ❌ | Hosted MCP is decision-support only; never holds broker credentials |
+| System ops, config & background scheduler (`config`, `maintenance`, `service`) | ✅ | ❌ | ❌ | Host/operator responsibilities managed by the hosted control plane |
 
 ---
 
@@ -135,4 +212,4 @@ Instead of simulating a debate in a single prompt, `core/committee/` enforces an
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MITNC-1.0 (source-available) — see [LICENSE](LICENSE). Existing MIT grants, third-party contributions and the separately licensed plugin retain their terms; see [licensing notices](NOTICE.md).

@@ -20,6 +20,14 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 command -v clawhub >/dev/null || { echo "缺 clawhub CLI：npm i -g clawhub" >&2; exit 1; }
+# ClawHub 0.23 only packed text in standalone skills. Refuse a publisher
+# that would silently drop the icon files referenced by agents/openai.yaml.
+cli_version="$(clawhub --cli-version)"
+if [[ ! "$cli_version" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+) ]] || (( BASH_REMATCH[1] == 0 && BASH_REMATCH[2] < 28 )); then
+  echo "ClawHub CLI 0.28.0 or newer is required to include standalone skill icons." >&2
+  exit 1
+fi
+
 command -v jq >/dev/null || { echo "缺 jq" >&2; exit 1; }
 
 VERSION=$(grep -m1 '^version:' plugin/skills/invest/SKILL.md | sed 's/version:[[:space:]]*//; s/[[:space:]]*#.*//')

@@ -73,7 +73,79 @@ def test_explicit_zero_is_distinguished_from_a_missing_balance():
     holding.update(units=0, avg_cost=0)
     result = facts(holding, evidence, frame)
     assert result['quantity']['value'] == result['cost']['value'] == 0
-    assert result['quantity']['status'] == result['cost']['status'] == 'qualified'
+    assert result['quantity']['status'] == 'verified_zero'
+    assert result['cost']['status'] == 'qualified'
+    assert result['valuation']['status'] == 'verified_zero'
+    from openinvest.calc.position_scenarios import no_trade_price_scenario
+    scenario = no_trade_price_scenario(result, 80, 'CNY', 'share')
+    assert scenario['metrics']['mark_to_market_change']['value'] == 0
+
+
+def test_cash_declarations_and_valuation_bind_independent_sources():
+    holding, evidence, frame = inputs()
+    evidence['allocation_cash_eligible'] = True
+    constraints = {'future_cash_need': {'status': 'explicitly_absent', 'scope': 'next 7 days'},
+                   'loss_budget': {'status': 'reported', 'scope': 'this position', 'currency': 'CNY', 'value': 0}}
+    result = facts(holding, evidence, frame, cash={'USD': 0, 'AUD': -5}, cash_currency='CNY',
+                   user_constraints=constraints)
+    assert result['cash']['USD']['status'] == 'verified_zero'
+    assert result['cash']['AUD']['value'] == -5
+    assert result['cash']['CNY']['status'] == 'unknown'
+    assert result['cash']['USD']['source_ref'] == f"ledger:{evidence['content_sha256']}:cash:USD"
+    assert result['future_cash_need']['status'] == 'explicitly_absent'
+    assert result['future_cash_need']['scope'] == 'next 7 days'
+    assert result['future_cash_need']['value'] is None
+    assert result['loss_budget']['status'] == 'verified_zero'
+    assert result['loss_budget']['value'] == 0 and result['loss_budget']['currency'] == 'CNY'
+    assert result['loss_budget']['source_ref'].startswith('user.md:loss_budget:')
+    assert result['valuation']['source_refs'] == [result[k]['source_ref'] for k in ('quantity', 'quote')]
+    assert result['valuation']['value'] == 20 * 99.7565
+    constraints['loss_budget']['value'] = 5
+    with_budget = facts(holding, evidence, frame, user_constraints=constraints)
+    assert with_budget['loss_budget']['value'] == 5
+    assert with_budget['loss_budget']['source_ref'] != result['loss_budget']['source_ref']
+    assert with_budget['future_cash_need'] == result['future_cash_need']
+
+
+def test_missing_account_never_inherits_market_liquidity_or_scenario_authority():
+    holding, evidence, frame = inputs()
+    evidence.update(status='unavailable', allocation_cash_eligible=False)
+    result = facts(holding, evidence, frame, cash={'CNY': 0},
+                   user_constraints={'loss_budget': {'status': 'reported', 'currency': 'CNY', 'scope': 'today'}})
+    assert result['quote']['status'] == 'qualified'
+    for field in (result['cash']['CNY'], *(result[k] for k in ('future_cash_need', 'loss_budget', 'quantity', 'valuation'))):
+        assert field['status'] == 'unknown' and field['value'] is None and field['source_ref'] is None
+    assert result['loss_budget']['reason'] == 'invalid_user_declaration:loss_budget'
+
+
+@pytest.mark.parametrize('later', ['2026-01-03T00:00:00Z', '2099-01-01 00:00:00', '2026-15-42T24:00:00+18:00'])
+def test_future_or_invalid_dated_facts_are_not_available_at_decision_time(later):
+    holding, evidence, frame = inputs()
+    evidence['allocation_cash_eligible'] = True
+    cutoff = '2026-01-02T00:00:00Z'
+    declaration = {'status': 'explicitly_absent', 'scope': 'January withdrawals'}
+    snapshot = facts(holding, evidence, frame, cash={'USD': 0}, ledger_visible_at=later,
+                     user_constraints={'future_cash_need': declaration}, user_visible_at=later, analysis_as_of=cutoff)
+    for item in [snapshot['future_cash_need'], snapshot['quantity'], snapshot['valuation'], snapshot['cash']['USD']]:
+        assert item['status'] == 'unknown' and item['value'] is None and item['source_ref'] is None
+    assert snapshot['quote']['price'] is None
+    assert snapshot['future_cash_need']['reason'] == 'unavailable_at_analysis_cutoff'
+    undated = facts(holding, evidence, frame, user_constraints={'future_cash_need': declaration}, analysis_as_of=cutoff)
+    assert undated['future_cash_need']['status'] == 'explicitly_absent' and undated['quantity']['status'] == 'qualified'
+
+
+def test_observed_valuation_without_native_quote_stays_bound_to_statement():
+    holding, evidence, frame = inputs()
+    grade = evidence['holdings']['TEST']
+    grade.update(current_value='client_observed_balance', balance_observations={'current_value': {
+        'observation_id': 'receipt', 'status': 'client_reported_balance_confirmed',
+        'reported': {'value': 73, 'currency': 'CNY'}, 'as_of': '2026-01-01T12:00:00+00:00',
+        'temporal_status': 'current'}})
+    result = facts(holding, evidence, frame, current_price=None)
+    assert result['valuation']['value'] == 73 and result['quote']['status'] == 'unknown'
+    assert result['valuation']['source_ref'] == 'account_observation:receipt:current_value'
+    grade['balance_observations']['current_value']['temporal_status'] = 'last_observed'
+    assert facts(holding, evidence, frame, current_price=None)['valuation']['status'] == 'unknown'
 
 
 @pytest.mark.parametrize('unit', [None, 'BANANA', 'USD'])
@@ -93,8 +165,11 @@ def test_shared_loader_reuses_account_and_market_inputs_without_another_fetch(mo
         def find(self, symbol): seen.append(symbol); return holding
     monkeypatch.setattr('openinvest.utils.quotes.get_history_data', lambda *a, **k: pytest.fail('extra market fetch'))
     monkeypatch.setattr('openinvest.services.ledger_evidence.account_source_status', lambda *a: pytest.fail('account reread'))
-    result = load_position_facts('TEST', SimpleNamespace(holdings=Holdings()), evidence, frame, 99.7565)
+    pm = SimpleNamespace(holdings=Holdings(), portfolio={}, cash={}, user={
+        'future_cash_need': {'status': 'reported', 'value': 300, 'currency': 'USD', 'scope': 'next month'}})
+    result = load_position_facts('TEST', pm, evidence, frame, 99.7565)
     assert result['quote']['status'] == 'qualified' and seen == ['TEST']
+    assert result['future_cash_need']['value'] == 300 and result['loss_budget']['status'] == 'unknown'
 
 
 @pytest.mark.parametrize('change', ['unobserved', 'wrong_bar', 'wrong_provider', 'old_quote', 'wrong_current', 'minor_currency', 'missing_asof'])
@@ -150,13 +225,16 @@ def test_advisory_loader_does_not_read_private_account_or_invent_zero_holdings()
         {'private': 'must_not_be_used'}, frame, 99.7565, advisory=True)
     assert result['quantity']['status'] == result['cost']['status'] == 'unknown'
     assert result['quantity']['value'] is None and result['ledger_domain'] == 'unknown'
+    assert result['cash']['CNY']['status'] == result['future_cash_need']['status'] == 'unknown'
     assert 'private' not in json.dumps(result)
 
 
 def test_primitive_risk_and_cio_receive_the_same_typed_position_source(monkeypatch):
     from openinvest.core.committee import debate
     holding, evidence, frame = inputs()
-    snapshot = facts(holding, evidence, frame)
+    snapshot = facts(holding, evidence, frame,
+                     user_constraints={'future_cash_need': {'status': 'explicitly_absent', 'scope': 'FUTURE-WITHDRAWAL-SCOPE'}},
+                     user_visible_at='2099-01-01T00:00:00Z')
     contexts = {}
     class Agent:
         last_tool_calls = []
@@ -169,9 +247,13 @@ def test_primitive_risk_and_cio_receive_the_same_typed_position_source(monkeypat
     monkeypatch.setattr(debate, '_create_agent', lambda prompt, role='unknown', **kw: Agent(role))
     monkeypatch.setattr('openinvest.services.reasoning_review.review_once', lambda *a, **k: {'status': 'passed'})
     result = debate.run_committee(asset={'symbol': 'TEST'}, market_data='provided', macro_view='provided',
-        portfolio_summary='provided', position_facts=snapshot, persist_to_memory=False)
+        portfolio_summary='provided', position_facts=snapshot, persist_to_memory=False,
+        input_health={'analysis_as_of': datetime.now(timezone.utc).isoformat()})
     for role in ('risk', 'cio'):
         assert snapshot['position_ref'] in contexts[role] and 'TYPED POSITION FACTS' in contexts[role]
+        assert snapshot['quantity']['source_ref'] in contexts[role]
+        assert 'FUTURE-WITHDRAWAL-SCOPE' not in contexts[role]
+        assert snapshot['future_cash_need']['source_ref'] not in contexts[role]
     assert result['report'].position_facts == snapshot
 
 
@@ -206,3 +288,21 @@ def test_coordinator_seals_and_discloses_the_same_shared_position_loader_result(
     assert stored['inputs']['position_facts'] == snapshot
     for role in ('risk_round1', 'risk_round2_after_quant', 'cio'):
         assert snapshot['position_ref'] in result['prompts'][role]
+
+
+@pytest.mark.parametrize("status,scope,expected_error", [
+    ("unknown", "本月", True), ("explicitly_absent", "下月", True),
+    ("verified_zero", "本月", True), ("explicitly_absent", "本月", False),
+])
+def test_declared_cash_need_applies_only_within_its_recorded_scope(status, scope, expected_error):
+    from openinvest.core.committee.account_claims import unsupported_account_claims
+
+    declaration = {"value": 0 if status == "verified_zero" else None, "status": status,
+                   "source_ref": None if status == "unknown" else "user.md:future_cash_need:example", "scope": scope}
+    if status == "verified_zero":
+        declaration["currency"] = "CNY"
+        assert not unsupported_account_claims("本月用户没有人民币用款需求。", {}, {"future_cash_need": declaration})
+        assert unsupported_account_claims("本月用户没有用款需求（美元）。", {}, {"future_cash_need": declaration})
+    result = unsupported_account_claims("本月用户没有用款需求。", {}, {"future_cash_need": declaration})
+    assert bool(result) == expected_error
+    assert unsupported_account_claims("本月及下月用户没有用款需求。", {}, {"future_cash_need": declaration})

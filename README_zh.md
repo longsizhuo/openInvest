@@ -1,14 +1,17 @@
 <div align="center">
 
-<img width="120" height="120" alt="owl-02-lineart-gold" src="https://github.com/user-attachments/assets/e4c1efa0-026a-4777-ae62-48b9b0be435c" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="plugin/assets/icon-dark.png">
+  <img width="120" height="120" alt="OpenInvest 圆桌雪鸮" src="plugin/assets/icon.png">
+</picture>
 
 # openInvest
 
-**面向 AI Agent 的自托管投资决策引擎——强制信息隔离、多轮交叉质询，并保留完整可审计的决策记录。**
+**面向 AI Agent 的投资决策引擎——托管 MCP 1 分钟 OAuth 接入，强制信息隔离、多轮交叉质询，并保留完整可审计的决策记录。**
 
 [![Python](https://img.shields.io/badge/Python-3.13+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20Hermes%20%7C%20OpenClaw-informational)](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/20-agent-usage-tutorial.md)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/longsizhuo/openInvest?style=social)](https://github.com/longsizhuo/openInvest)
 [![Glama MCP server](https://glama.ai/mcp/servers/longsizhuo/openInvest/badges/score.svg)](https://glama.ai/mcp/servers/longsizhuo/openInvest)
 
@@ -22,21 +25,66 @@ openInvest 旨在赋能 Claude Code、Codex、Hermes、OpenClaw 等个人 Agent�
 
 ---
 
-## 快速开始
+## 快速开始 — 托管 MCP（推荐）
 
-### 1. 连接托管 MCP（推荐）
-
-打开[连接 MCP](https://openinvest.involutionhell.com/connect/)，在客户端添加以下 Streamable HTTP 地址并通过 OAuth 登录：
+无需本地安装 Python、`uv` 或配置 API Key。通过 **Streamable HTTP** 添加端点并用 Google / GitHub 1 分钟完成 OAuth 登录，即可在多端共享个人账本与决策审计记录：
 
 ```text
 https://openinvest.involutionhell.com/mcp
 ```
 
-推理由你的 Agent 完成，服务端负责保存个人账本与决策记录。详见[接入教程](https://openinvest.involutionhell.com/docs/zh/hosted-mcp)与[隐私政策](https://openinvest.involutionhell.com/docs/zh/privacy)（研究记录默认开启，可在账户设置中随时关闭）。
+**1. 在你的 AI 客户端中添加端点**
 
-### 2. 本地插件或 MCP
+```bash
+# Claude Code（添加后执行 /mcp 完成 OAuth 登录）
+claude mcp add --transport http openinvest https://openinvest.involutionhell.com/mcp
 
-如果希望数据完全保存在本地（注意不要在同一客户端同时误装托管与本地两份 MCP）：
+# Codex（按浏览器提示完成 OAuth 授权）
+codex mcp add openinvest --url https://openinvest.involutionhell.com/mcp
+```
+
+<details>
+<summary>Cursor、ChatGPT、Hermes 及 Bearer Token 客户端配置</summary>
+
+**Cursor / 通用 Streamable HTTP MCP JSON**
+
+```json
+{
+  "mcpServers": {
+    "openinvest": {
+      "url": "https://openinvest.involutionhell.com/mcp"
+    }
+  }
+}
+```
+
+**Hermes（`config.yaml`）**
+
+```yaml
+mcp_servers:
+  openinvest:
+    url: https://openinvest.involutionhell.com/mcp
+    auth: oauth
+```
+
+**ChatGPT** — 在 ChatGPT Plugins 中选择 **Add → Add custom MCP server**，填入 `https://openinvest.involutionhell.com/mcp`，选择 **OAuth** 并完成授权。
+
+不支持 OAuth 的客户端可在[账户设置](https://openinvest.involutionhell.com/account/?view=settings)生成个人访问令牌（Personal Access Token）。完整客户端指南见[托管 MCP 接入教程](https://openinvest.involutionhell.com/docs/zh/hosted-mcp)。
+
+</details>
+
+**2. OAuth 登录并初始化账本**
+
+1. 打开[连接 MCP](https://openinvest.involutionhell.com/connect/)用 Google 或 GitHub 登录（或在客户端拉起浏览器时直接完成 OAuth 授权）。
+2. 在对话里直接发送第一句指令：
+   > 检查 openInvest 的初始化状态；如果需要新建账本，请先问我使用什么基准币种。
+
+推理由你的 Agent 完成，服务端负责持久保存个人账本与决策审计记录。数据保留、删除与研究记录开关可在[账户设置](https://openinvest.involutionhell.com/account/?view=settings)与[隐私政策](https://openinvest.involutionhell.com/docs/zh/privacy)中随时管理。
+
+<details>
+<summary>进阶：本地自托管与 GitHub Actions（仅适合需要完全离线部署的开发者）</summary>
+
+**本地插件或 stdio MCP**
 
 ```bash
 # Claude Code
@@ -53,15 +101,42 @@ hermes plugins install openinvest --enable
 # OpenClaw
 openclaw plugins install clawhub:openinvest
 
-# 本地 MCP
+# 本地 stdio MCP
 claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest-mcp
 ```
 
 完整自托管部署及 LLM 配置（默认 DeepSeek，支持任意 OpenAI 兼容接口）见 [docs/QUICK_START.md](docs/QUICK_START.md) 与 [docs/wiki/22-configuration.md](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/22-configuration.md)。
 
-### 3. Serverless 自托管（GitHub Actions）
+**Serverless 自托管（GitHub Actions）**
 
 将本仓库 Fork 为 **Private**（工作流会将持仓与决议提交回仓库，**设为 Public 会泄露财务隐私**）。在本地初始化 `memory/` 并推送（`git add -f memory/`），在仓库 Secrets 中配置 `LLM_API_KEY`（或 `DEEPSEEK_API_KEY`）、`EMAIL_SENDER`、`EMAIL_PASSWORD` 和 `DIGEST_EMAIL_TO`，然后启用 `daily-report` 工作流即可（默认每天北京时间 10:00 自动运行）。
+
+</details>
+
+### 接入方式对比：CLI vs 本地 MCP vs Hosted MCP
+
+> **为什么推荐 Hosted MCP？**
+> - **多端、多 Agent 共享同一份账本**：同时连上 Claude Code、Codex、Cursor、ChatGPT 或桌面/网页端，所有 Agent 实时读写同一份持仓、流水与决策审计，无需手动同步本地文件。
+> - **零部署、免自托管数据**：不用自己装 Python 环境、管数据库或配定时备份，账本隔离持久化在托管卷并自动定时备份到 R2。
+> - **开箱即用的服务端增强**：内置 OAuth 2.1 一键登录与网页控制台（可随时吊销任意客户端）、服务端收盘后自动预热的 Chronos-Bolt 只读风险区间，且直接复用你客户端自带的 AI 推理，无需额外配置 LLM API Key。
+
+| 能力类别 | CLI | 本地 MCP | Hosted MCP | 说明 |
+| --- | :---: | :---: | :---: | --- |
+| 多端 / 多 Agent 共享同一账本（免自托管 & 自动备份） | ❌ | ❌ | ✅ | Hosted MCP 独有：多工具/多设备无缝共用同一账本 |
+| 零本地安装 / OAuth 2.1 一键登录 / 网页控制台 | ❌ | ❌ | ✅ | Google / GitHub 登录，支持 PAT 与一键断开客户端 |
+| 账本初始化与策略配置（`setup_ledger` / `set_allocations` / `track_asset`） | ✅ | ✅ | ✅ | Hosted 可在网页 `/connect/` 或对话内 `setup_ledger` 建账 |
+| 日常记账与资金流水（买卖、出入金、分红、费用、拆股、基金单） | ✅ | ✅ | ✅ | Hosted 写操作带幂等键保护，防止重试重复入账 |
+| 持仓总览、行情、推演、纪律与再平衡（`status` / `what_if` / `rebalance_plan`） | ✅ | ✅ | ✅ | 全端一致的确定性计算引擎 |
+| 新手一步行动方案 & 行为阿尔法成绩单（`user_action_plan` / `user_alpha_scoreboard`） | ✅ | ✅ | ✅ | 自动附带仓位偏离与只读风险区间 |
+| 四阶段投委会与事实核查（`prepare_committee` + `submit_committee`） | ✅ | ✅ | ✅ | Hosted 复用你的 Agent 推理，免配额外 LLM Key |
+| Chronos-Bolt 只读风险区间（自动无感附带） | ✅ | ✅ | ✅ | Hosted 由服务端收盘后自动预热，客户端零 PyTorch 依赖 |
+| 账户绩效统计、持仓相关性与紧凑摘要（`performance` / `correlate` / `portfolio_brief`） | ✅ | ✅ | ✅ | 纯只读：收益率/回撤、相关性矩阵与一跳全局摘要 |
+| 批量导入外部历史持仓与流水（`import_holdings`） | ✅ | ✅ | ✅ | 支持粘贴 CSV / 结构化账单批量迁移，默认 `dry_run` 预览 |
+| 误录持仓强制删除（`delete_holding`） | ✅ | ✅ | ✅ | 强制 `confirm=true` 才删除，带审计留痕与幂等保护 |
+| 新闻采集与本地 FinBERT 情绪打分（`collect_news` / `ingest_event`） | ✅ | ✅ | ❌ | Hosted 暂不开放自建新闻源（规划中：公共新闻池） |
+| 研究包发布与本地预览（`research_bundle publish/preview`） | ✅ | ❌ | ❌ | MCP 仅支持消费研究包引用（Hosted 提供 `cache_research_bundle`） |
+| 模拟盘 / IBKR 自动执行（`autopilot_daily` / `ibkr_autopilot`） | ✅ | ❌ | ❌ | Hosted MCP 定位纯决策支持，不托管券商密钥或代客下单 |
+| 系统运维、配置修改与后台调度（`config` / `maintenance` / `service`） | ✅ | ❌ | ❌ | 属于宿主机/机房运维职责，Hosted 由服务端统一管理 |
 
 ---
 
@@ -135,4 +210,4 @@ openInvest 不在单个 Prompt 里模拟多角色对话，而是在 `core/commit
 
 ## 开源协议
 
-MIT License — 详见 [LICENSE](LICENSE)。
+MITNC-1.0（源码可用协议） — 详见 [LICENSE](LICENSE)。原有 MIT 授权、第三方贡献和独立插件的许可不变，参见 [许可说明](NOTICE.md)。

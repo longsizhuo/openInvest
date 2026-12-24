@@ -370,7 +370,8 @@ def _llm_verify_candidates(
 
     try:
         from openai import OpenAI
-        client = OpenAI(api_key=api_key, base_url=base_url)
+        from openinvest.utils.llm import openai_client_kwargs
+        client = OpenAI(**openai_client_kwargs(api_key, base_url))
         # DeepSeek v4 默认 thinking 模式且不兼容 response_format，需 disable thinking；
         # 千问/智谱/OpenAI 等不需要这个 extra_body
         extra_body = {}

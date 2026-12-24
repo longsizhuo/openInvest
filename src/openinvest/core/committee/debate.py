@@ -73,23 +73,32 @@ class CommitteeReport:
     position_facts: Dict[str,Any] = field(default_factory=dict)
     market_reference: Dict[str,Any] = field(default_factory=dict)
     cio_model_memo: str = ""
+    research_view: dict | None = None
+    news_reaction: dict | None = None
+    intel_context: Dict[str, str] = field(default_factory=dict)
 
     def to_cio_brief(self) -> str:
         """组装给 CIO 看的输入 - 含 cross-challenge round 后的调整"""
-        from openinvest.core.committee.evidence import cio_source_context
+        from openinvest.core.committee.evidence import (
+            cio_source_context, descriptive_risk_context, news_reaction_context, research_context,
+        )
+        from openinvest.services.position_facts import (
+            market_reference_context, position_facts_context, position_inputs_at, position_scenario_context,
+        )
+        position = position_inputs_at(self.position_facts, self.analysis_as_of)
         lines = [
             f"=== ASSET: {self.asset.get('display_name', self.asset.get('symbol'))} ===",
             cio_source_context(self.market_data, self.regime_brief, self.analysis_as_of,
                                macro_data=self.source_macro_data, event_brief=self.source_event_brief,
-                               historical_qualification=self.historical_qualification),
+                               historical_qualification=self.historical_qualification) + research_context(self.research_view)
+            + descriptive_risk_context(self.research_view) + news_reaction_context(self.news_reaction),
             f"\n=== MACRO STRATEGIST (跨资产共享) ===\n{self.macro_view}",
         ]
-        if self.position_facts:
-            from openinvest.services.position_facts import position_facts_context
-            lines.append(position_facts_context(self.position_facts))
+        if position:
+            lines.append(position_facts_context(position))
         if self.market_reference:
-            from openinvest.services.position_facts import market_reference_context
-            lines.append(market_reference_context(self.market_reference))
+            lines.append(market_reference_context(self.market_reference)
+                         + position_scenario_context(position, self.market_reference))
         # 确定性事实块（必须纳入推理，非投票）：估值 + 情绪表盘
         if self.valuation_brief:
             lines.append(
@@ -99,6 +108,9 @@ class CommitteeReport:
             lines.append(
                 f"\n=== MARKET SENTIMENT 表盘 (区分当前观测、历史参考与未知) ===\n{self.sentiment_brief}"
             )
+        cio_intel = (self.intel_context or {}).get("cio")
+        if cio_intel:
+            lines.append(f"\n{cio_intel}")
         lines.extend([
             "\n=== ROUND 1 (独立陈述) ===",
             f"\n--- QUANT ---\n{self.quant_view}",
@@ -143,11 +155,16 @@ def run_committee(
     input_health: Optional[Dict[str, Any]] = None,
     source_macro_data: str = "",
     source_event_brief: str = "",
+    research_view: dict | None = None,
+    news_reaction: dict | None = None,
     verification_memory_root=None,
     execution_constraint_facts=None,
     historical_qualification=None,
     position_facts=None,
     market_reference=None,
+    forecast_evaluation=None,
+    named_gold_close=None,
+    intel_context: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """对单个资产跑 Macro + Quant/Risk 多轮辩论 + CIO
 
@@ -178,6 +195,9 @@ def run_committee(
               - "converged" (提前退出)
               - "cio_start" / "cio_done"
     """
+    from openinvest.core.committee.scenarios import market_citation_catalog, market_citation_prompt, visible_market_reference
+    cutoff = (input_health or {}).get("analysis_as_of") or (input_health or {}).get("prepared_at")
+    market_reference = visible_market_reference(market_reference, cutoff, (input_health or {}).get("native_bank_quote"))
     sym = asset["symbol"]
 
     def emit(phase: str, **extra: Any) -> None:
@@ -197,12 +217,14 @@ def run_committee(
         sentiment_brief=sentiment_brief,
         valuation_brief=valuation_brief,
         regime_brief=regime_brief,
-        analysis_as_of=(input_health or {}).get("prepared_at"),
+        analysis_as_of=cutoff,
+        intel_context=dict(intel_context or {}),
         source_macro_data=source_macro_data,
         source_event_brief=source_event_brief,
         historical_qualification=historical_qualification or {},
         position_facts=position_facts or {},
         market_reference=market_reference or {},
+        research_view=research_view, news_reaction=news_reaction,
     )
     from openinvest.core.committee.agent_io import worker_output_status
     worker_calls=[];worker_outputs=[]
@@ -212,6 +234,19 @@ def run_committee(
         worker_calls.append(call);worker_outputs.append({"role":role,"round":round_label,"text":text})
         return call
     record_worker("macro","macro",macro_view)
+
+    def finish(verdict, meta):
+        if persist_to_memory:
+            health = _persist(report, verdict, debate_meta=meta, input_health=input_health)
+        else:
+            from openinvest.core.committee.persist import build_input_health
+            from openinvest.core.decision_evidence import enforce_input_health
+            from openinvest.core.committee.scenarios import decision_display_memo
+            health = build_input_health(report, verdict, meta, input_health)
+            enforce_input_health(verdict, health)
+            if verdict.get("scenario_validation"):
+                report.cio_memo = decision_display_memo(verdict, report.cio_memo, verdict["scenario_validation"])
+        return {"asset": sym, "verdict": verdict, "report": report, "debate": meta, "input_health": health}
 
     def provider_abort():
         failures=[call for call in worker_calls if call.get("used",True) and call.get("transport")=="failed"
@@ -230,15 +265,17 @@ def run_committee(
                  "proposal_available":False,"raw_market_verdict":None,
                  "provider_failure":{"role":failures[0]["role"],"http_status":failures[0].get("http_status"),"reason":failures[0].get("reason")},
                  "reasoning_review":{"status":"unavailable","reason":"provider_unavailable"}}
-        if persist_to_memory:_persist(report,verdict,debate_meta=meta,input_health=input_health)
-        return {"asset":sym,"verdict":verdict,"report":report,"debate":meta}
+        return finish(verdict, meta)
 
     aborted=provider_abort()
     if aborted:return aborted
 
     quant_history: List[str] = []   # Round 1, 2, ..., N
     risk_history: List[str] = []
-    from openinvest.core.committee.evidence import historical_reference_context
+    from openinvest.core.committee.evidence import (
+        descriptive_risk_context, historical_reference_context, news_reaction_context, research_context,
+    )
+    research_block = research_context(research_view) + descriptive_risk_context(research_view) + news_reaction_context(news_reaction)
     regime_section = (
         f"# 市场 Regime (规则分类结果，不代表风险正常):\n{historical_reference_context(regime_brief,qualification=historical_qualification,kind='regime')}\n\n"
         if regime_brief else ""
@@ -261,13 +298,33 @@ def run_committee(
         f"# 市场数据 (技术指标 + 多周期):\n{market_data}\n\n"
         f"{valuation_section}"
         f"{sentiment_section}"
-        f"请按 Quant Analyst 格式输出技术信号。"
+        f"请按 Quant Analyst 格式输出技术信号。{research_block}"
     )
-    from openinvest.core.committee.evidence import execution_constraints_context, risk_opening_context, risk_rebuttal_context
+    quant_intel = (intel_context or {}).get("quant")
+    if quant_intel:
+        quant_input_r1 += f"\n\n{quant_intel}"
+    from openinvest.core.committee.evidence import (
+        execution_constraints_context, risk_market_handoff, risk_opening_context, risk_rebuttal_context,
+    )
+    from openinvest.services.position_facts import position_inputs_at
     constraint_context=execution_constraints_context(single_invest_cap,execution_constraint_facts)
     risk_input_r1=risk_opening_context(asset,market_data,portfolio_summary,prior_insights=prior_insights,
         regime_brief=regime_brief,sentiment_brief=sentiment_brief,historical_qualification=historical_qualification,
-        single_invest_cap=single_invest_cap,execution_constraint_facts=execution_constraint_facts,position_facts=position_facts)
+        single_invest_cap=single_invest_cap,execution_constraint_facts=execution_constraint_facts,
+        position_facts=position_inputs_at(position_facts, cutoff))
+    if forecast_evaluation:
+        market_question = (
+            "\n\n=== REGISTERED MARKET QUESTION ===\n"
+            "Assess this feed from the supplied anchor mark to the close after the specified number of sessions. "
+            "Discuss shorter-term moves and execution costs separately.\n"
+            + json.dumps(forecast_evaluation, ensure_ascii=False, sort_keys=True)
+        )
+        quant_input_r1 += market_question
+        risk_input_r1 += market_question
+    risk_input_r1 += research_block
+    risk_intel = (intel_context or {}).get("risk")
+    if risk_intel:
+        risk_input_r1 += f"\n\n{risk_intel}"
     if market_reference:
         from openinvest.services.position_facts import market_reference_context
         risk_input_r1 += '\n\n' + market_reference_context(market_reference)
@@ -309,14 +366,16 @@ def run_committee(
     for round_idx in range(2, max(2, max_debate_rounds + 1)):
         emit(f"round_{round_idx}_start", round=round_idx, mode="cross_challenge")
 
-        debate_block = _format_debate_history(quant_history, risk_history)
+        quant_debate = _format_debate_history(
+            quant_history, [risk_market_handoff(text, market_data) for text in risk_history],
+        )
 
         quant_input_rN = (
             quant_input_r1 + "\n\n"
             + f"# 现在是第 {round_idx} 轮 cross-challenge（最多 {max_debate_rounds} 轮）\n\n"
-            + debate_block
+            + quant_debate
             + "\n\n# 任务\n"
-            + "请基于完整辩论历史调整或维持你的 SIGNAL/STRENGTH。"
+            + "请结合你此前的判断和 Risk 对公开市场证据的质询，调整或维持 SIGNAL/STRENGTH。"
             + "先核对上方原始输入。改判须说明新增证据、纠错或分析期限变化；历史分组统计不能单独消除当前风险。"
             + "如果你认为意见已经稳定，重申当前判断即可。"
         )
@@ -386,10 +445,28 @@ def run_committee(
     # CIO 看完整辩论历史（不只是最后一轮），让它能识别 agent 是否在讨论中漂移
     cio_brief = report.to_cio_brief()
     cio_brief+="\n\n"+constraint_context
-    from openinvest.core.committee.scenarios import market_citation_catalog
-    citation_sources=market_citation_catalog({'market_data':market_data,'macro_data':source_macro_data,'event_brief':source_event_brief})
-    cio_brief+='\n\n=== MARKET CITATION CATALOG ===\n'+json.dumps({
-        'context_ref':(input_health or {}).get('context_id'),'sources':citation_sources},ensure_ascii=False,sort_keys=True)
+    market_inputs = {'market_data': market_data, 'macro_data': source_macro_data, 'event_brief': source_event_brief,
+                     'market_reference': market_reference, 'native_bank_quote': (input_health or {}).get('native_bank_quote'),
+                     'analysis_as_of': report.analysis_as_of, 'symbol': sym, 'low_price': (input_health or {}).get("low_price")}
+    from openinvest.core.committee.evidence import allocation_review
+    if comparison := allocation_review(sym, market_inputs["low_price"], research_view):
+        cio_brief += "\nALLOCATION_REVIEW_JSON: " + json.dumps(comparison, ensure_ascii=False)
+    citation_sources = market_citation_catalog(market_inputs)
+    cio_brief += market_citation_prompt(citation_sources)
+    if named_gold_close is not None:
+        from openinvest.services.gold_named_review import CIO_INSTRUCTIONS
+        cio_brief += "\n\n" + CIO_INSTRUCTIONS
+    if forecast_evaluation:
+        cio_brief += (
+            "\n\n=== REGISTERED FORECAST TARGET ===\n"
+            "If assessing this registered market direction, copy `target` exactly to the optional "
+            "`market_assessment.forecast_target` field (inside MARKET_ASSESSMENT_JSON for text output). "
+            "The target is the given market anchor to the close after the named number of sessions. "
+            "Assess that exact feed, currency, unit and horizon. Use `unknown` when evidence is insufficient. "
+            "Bind only the terminal_return event for this exact price and horizon. An uncertain or unknown answer can bind the question. "
+            "Keep first-touch conditions and cost-inclusive break-even events separate. This target grants no trade authority.\n"
+            + json.dumps(forecast_evaluation, ensure_ascii=False, sort_keys=True)
+        )
     if len(quant_history) > 1:
         cio_brief += (
             "\n\n=== 完整辩论历史（含所有 cross-challenge 轮）===\n"
@@ -472,23 +549,28 @@ def run_committee(
     from openinvest.core.committee.scenarios import validate_scenarios,apply_scenario_validation,proposed_scenarios,render_scenarios
     scenario_check=validate_scenarios(position_facts,proposed_scenarios(cio_parsed),memo=report.cio_memo,
         context_id=(input_health or {}).get('context_id'),fields=cio_parsed.get('_raw_proposal'),market_reference=market_reference,
-        market_sources=citation_sources)
+        market_sources=citation_sources, analysis_as_of=cutoff)
     if duplicate_cio_json:
         scenario_check['errors'].append({'code':'duplicate_cio_json_key'})
         scenario_check['status']='invalid'
     apply_scenario_validation(cio_parsed,scenario_check)
+    from openinvest.core.evaluation_protocol import retain_bound_forecast_target
+    retain_bound_forecast_target(cio_parsed, forecast_evaluation)
 
     from openinvest.core.committee.reasoning_quality import make_request,proposal_sources,apply_review
     from openinvest.services.reasoning_review import review_once
     from openinvest.utils.llm import get_llm_config_safe
-    analyst_sections={"MACRO":macro_view,"QUANT_R1":quant_history[0],"RISK_R1":risk_history[0]}
-    if len(quant_history)>1:analyst_sections['QUANT_R2']=quant_history[-1]
-    if len(risk_history)>1:analyst_sections['RISK_R2']=risk_history[-1]
-    request=make_request(sources=proposal_sources({"market_data":market_data,"macro_data":source_macro_data,
-        "event_brief":source_event_brief,"regime_brief":regime_brief,"portfolio_summary":portfolio_summary,
+    analyst_sections = {"MACRO": macro_view}
+    for round_number, (quant, risk) in enumerate(zip(quant_history, risk_history, strict=True), start=1):
+        analyst_sections[f"QUANT_R{round_number}"] = quant
+        analyst_sections[f"RISK_R{round_number}"] = risk
+    request=make_request(sources=proposal_sources({**market_inputs,
+        "regime_brief":regime_brief,"portfolio_summary":portfolio_summary,
         "path_reference":reentry_reference,"valuation_brief":valuation_brief,"sentiment_brief":sentiment_brief,
-        "single_invest_cap":single_invest_cap,"execution_constraint_facts":execution_constraint_facts,"analysis_as_of":report.analysis_as_of,
-        "historical_qualification":historical_qualification,"position_facts":position_facts,"market_reference":market_reference,
+        "single_invest_cap":single_invest_cap,"execution_constraint_facts":execution_constraint_facts,
+        "historical_qualification":historical_qualification,"position_facts":position_facts,
+        "forecast_evaluation":forecast_evaluation, "named_gold_close":named_gold_close,
+        "research_view": research_view, "news_reaction": news_reaction,
         "context_id":(input_health or {}).get("context_id")},
         analyst_sections),
         proposal={"fields":cio_parsed.get("_raw_proposal") or {},"memo":report.cio_memo,"wire":report.cio_raw_response},
@@ -516,23 +598,7 @@ def run_committee(
         "worker_calls":worker_calls,
         "worker_outputs":worker_outputs,
     }
-    # Qualification is independent of persistence. Advisory/no-memory calls
-    # must not skip input-health enforcement merely because they do not write.
-    from openinvest.core.committee.persist import build_input_health
-    from openinvest.core.decision_evidence import enforce_input_health
-    final_health = build_input_health(report, cio_parsed, debate_meta, input_health)
-    enforce_input_health(cio_parsed, final_health)
-    from openinvest.core.committee.scenarios import decision_display_memo
-    report.cio_memo=decision_display_memo(cio_parsed,report.cio_memo,scenario_check)
-    if persist_to_memory:
-        _persist(report, cio_parsed, debate_meta=debate_meta, input_health=final_health)
-
-    return {
-        "asset": sym,
-        "verdict": cio_parsed,
-        "report": report,
-        "debate": debate_meta,
-    }
+    return finish(cio_parsed, debate_meta)
 
 
 __all__ = [

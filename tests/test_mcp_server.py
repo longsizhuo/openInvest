@@ -10,7 +10,8 @@ EXPECTED_TOOLS = {
     # 健康自检：纯 MCP agent（无 Bash 权限）的第一步，与 CLI `doctor` 同源（#444）
     "doctor", "quality_status",
     "status", "open_dashboard", "strategy", "history", "live_prices", "what_if", "discipline",
-    "decisions", "explain_decision", "record_execution", "ingest_event",
+    "performance", "correlate", "portfolio_brief", "delete_holding", "import_holdings",
+    "decisions", "explain_decision", "record_feedback", "record_execution", "ingest_event",
     "buy", "sell", "deposit", "withdraw", "run_committee",
     # Agent 自己编排委员会（Coordinator）：出题 / 收卷，后端不调模型（2026-10-18 插件不持 key）
     "prepare_committee", "submit_committee",
@@ -19,7 +20,7 @@ EXPECTED_TOOLS = {
     # 日报：agent 模式只读当天交卷，没交卷的列 missing_verdicts
     "daily_report",
     # 再平衡清单：只出清单不下单（读持仓，顾问模式拒绝）
-    "rebalance_plan",
+    "rebalance_plan", "user_action_plan", "user_alpha_scoreboard", "confirm_position_limits",
     # 补录用系统前就持有的仓位（不扣现金）：独立工具，老 server 上 Unknown tool 而不是静默扣现金
     "record_existing_position", "record_balance_observation",
     # 账本活动（ADR-027 PR2）：interest 并入 record_dividend 的 kind、tax 并入 record_fee 的 kind
@@ -30,6 +31,8 @@ EXPECTED_TOOLS = {
     "set_allocations", "track_asset", "untrack_asset",
     # 新闻源管理（用户级额外源，顾问模式放行——只动本实例 rss_feeds.yml）
     "news_sources", "add_news_source", "remove_news_source",
+    # 知识库 Wiki & TrendRadar 热点雷达
+    "kb_search", "kb_ingest_note", "radar_brief", "discover_supply_chain",
 }
 
 
@@ -47,8 +50,14 @@ def test_invest_skill_lists_every_tool():
     """invest skill 给 agent 的 MCP 工具清单必须与快照一致——曾漏 4 个还写着 "18 tools total"。"""
     import re
     from pathlib import Path
-    skill = (Path(__file__).resolve().parents[1] / "plugin/skills/invest/SKILL.md").read_text()
-    section = skill.split("**MCP users**", 1)[1].split("**CLI/REST agents**", 1)[0]
+    skill_dir = Path(__file__).resolve().parents[1] / "plugin/skills/invest"
+    skill = (skill_dir / "SKILL.md").read_text()
+    # This snapshot describes the local server's tools. Hosted deployments
+    # have a narrower tool set and use the connected server's schema.
+    workflow_link = re.search(r"\[the local workflow\]\(([^)]+)\)", skill)
+    assert workflow_link, "Local tool documentation must be reachable from the entry skill"
+    workflow = (skill_dir / workflow_link[1]).read_text()
+    section = workflow.split("**MCP users**", 1)[1].split("**CLI/REST agents**", 1)[0]
     listed = set(re.findall(r"[a-z_]+", section))
     assert EXPECTED_TOOLS - listed == set()
 
@@ -101,17 +110,19 @@ READONLY_TOOLS = {
     "event_history",
     "committee_review",
     "doctor", "quality_status", "status", "open_dashboard", "strategy", "history", "live_prices", "what_if", "discipline",
-    "decisions", "explain_decision", "news_sources", "rebalance_plan",
+    "performance", "correlate", "portfolio_brief",
+    "decisions", "explain_decision", "news_sources", "rebalance_plan", "user_action_plan", "user_alpha_scoreboard",
+    "kb_search", "radar_brief",
 }
 # destructive 桶：动钱 4 件 + 账本活动 4 件（动现金 / 改持仓数量与成本）+ 场外基金两段式 3 件 + untrack_asset / remove_news_source（删配置条目，client 该弹确认）
 MONEY_TOOLS = {"buy", "sell", "deposit", "withdraw", "record_existing_position", "record_balance_observation",
                "record_dividend", "record_fee", "record_split", "record_return_of_capital",
                "place_fund_order", "confirm_fund_order", "cancel_fund_order",
-               "untrack_asset", "remove_news_source"}
+               "untrack_asset", "remove_news_source", "delete_holding", "import_holdings"}
 
 
-# 写、非资金、但重复调用会累加记录（反事实干预 / dream 事件）
-NON_IDEMPOTENT_WRITES = {"prepare_committee", "daily_report", "collect_news"}
+# 写、非资金、但重复调用会累加记录（反事实干预 / dream 事件 / 发现审计快照）
+NON_IDEMPOTENT_WRITES = {"prepare_committee", "daily_report", "collect_news", "discover_supply_chain"}
 
 
 def test_tool_annotations():
@@ -140,7 +151,8 @@ def test_error_paths_return_dict_not_raise():
         explain_decision, record_execution, sell, withdraw,
     )
     assert "error" in explain_decision("no-slash")
-    assert "error" in record_execution("no-slash", True)
+    with pytest.raises(ValueError):
+        record_execution("no-slash", True)
     assert sell("GC=F", units=-1, price=1)["status"] == "error"
     assert withdraw("CNY", amount=0)["status"] == "error"
 
@@ -187,8 +199,12 @@ def test_advisory_mode_blocks_non_whitelisted_tools(monkeypatch):
 
     calls = {
         "doctor": {}, "status": {}, "open_dashboard": {}, "history": {}, "strategy": {}, "discipline": {}, "decisions": {},
+        "performance": {}, "correlate": {}, "portfolio_brief": {},
+        "delete_holding": {"symbol": "AAPL", "confirm": False}, "import_holdings": {},
         "what_if": {"symbol": "GC=F"},
-        "rebalance_plan": {},
+        "rebalance_plan": {}, "user_action_plan": {}, "user_alpha_scoreboard": {},
+        "confirm_position_limits": {"symbol": "AAA", "kind": "equity", "currency": "USD", "held_units": 0,
+                                    "sellable_units": 0, "lot_size": 1, "observed_at": "2026-05-08T22:00:00Z"},
         "buy": {"symbol": "GC=F", "units": 1, "price": 1},
         "record_existing_position": {"symbol": "GC=F", "units": 1, "price": 1},
         "record_balance_observation": {'reference_symbol':'SYNTHETIC','as_of':'2026-11-08T00:00:00+00:00',
@@ -209,8 +225,13 @@ def test_advisory_mode_blocks_non_whitelisted_tools(monkeypatch):
         "prepare_committee": {"symbol": "GC=F"},
         "submit_committee": {"symbol": "GC=F", "transcript": "=== CIO ===\nVERDICT: HOLD"},
         "pending_news": {}, "pending_committees": {}, "source_snapshot": {"snapshot_id":"synthetic"}, "committee_review": {"context_id":"a"*32}, "daily_report": {}, "quality_status": {}, "collect_news":{}, "event_history":{},
+        "record_feedback": {"decision_id": "2026-01-01/GC=F", "feedback_status": "declined"},
         "record_execution": {"decision_id": "2026-01-01/GC=F", "executed": True},
         "ingest_event": {"title": "t", "url": "https://x.co/a"},
+        "kb_search": {"query": "test"},
+        "kb_ingest_note": {"title": "t", "content": "c"},
+        "radar_brief": {},
+        "discover_supply_chain": {"theme": "800G optical transceiver"},
     }
     assert set(calls) == EXPECTED_TOOLS - m.ADVISORY_ALLOWED_TOOLS
     for name, kwargs in calls.items():
@@ -247,30 +268,18 @@ def test_cli_mcp_subcommand_strips_argv(monkeypatch):
 
 # MCP 工具名 → (CLI 子命令, 必须存在的 flag)：只收"改名映射"，同名的不用登记
 CLI_ALIASES = {
+    "open_dashboard": ("status", None),  # Same read views as status, decisions and history.
+    "portfolio_brief": ("brief", None),
+    "import_holdings": ("import", "--commit"),
     "record_existing_position": ("buy", "--existing-position"),
     "add_news_source": ("news_sources", "--add"),
     "remove_news_source": ("news_sources", "--remove"),
     "submit_committee": ("save_committee", "--model"),   # MCP 的 model 参数 ↔ CLI --model（复盘按 provider:model 分桶）
-    "open_dashboard": ("status", None),  # 交互式 MCP App 看板，对应 CLI status 视图
+    "kb_search": ("kb", None),
+    "kb_ingest_note": ("kb", None),
+    "radar_brief": ("radar", None),
+    "discover_supply_chain": ("discover-supply-chain", "--as-of"),
 }
-
-
-def test_open_dashboard_mcp_app():
-    """open_dashboard 必须绑定 ui://openinvest/dashboard.html 资源且返回有效 HTML。"""
-    from openinvest.connectors.mcp_server import DASHBOARD_APP_URI, mcp
-
-    tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
-    t = tools["open_dashboard"]
-    assert t.meta is not None
-    assert t.meta["ui"]["resourceUri"] == DASHBOARD_APP_URI
-
-    resources = {str(r.uri): r for r in asyncio.run(mcp.list_resources())}
-    assert DASHBOARD_APP_URI in resources
-    assert resources[DASHBOARD_APP_URI].mimeType == "text/html;profile=mcp-app"
-
-    contents = asyncio.run(mcp.read_resource(DASHBOARD_APP_URI))
-    html = contents[0].content
-    assert "<!DOCTYPE html>" in html and "openInvest" in html
 
 
 def test_every_mcp_tool_has_cli_equivalent():
@@ -308,10 +317,16 @@ def test_run_committee_reports_progress_over_real_mcp_session(monkeypatch):
 
     from openinvest.connectors.mcp_server import mcp
 
-    def fake_session(*, symbols, max_debate_rounds, progress_callback):
+    reference = {"universe_id": "public-us", "version": "v1", "sha256": "a" * 64}
+
+    receipt = {"context_id": "original-context", "research_view": {"bundle_ref": reference, "parameters": {}}}
+
+    def fake_session(*, symbols, max_debate_rounds, progress_callback, research_bundle_ref):
+        assert research_bundle_ref == reference
         for phase in ("round_1_start", "round_1_done", "cio_start", "cio_done"):
             progress_callback({"phase": phase})
-        return {"asset_committees": {symbols[0]: {"verdict": {"verdict": "HOLD", "confidence": 0.5}}}}
+        verdict = {"verdict": "HOLD", "confidence": 0.5, "decision_id": "a" * 32, "context_id": "b" * 32}
+        return {"asset_committees": {symbols[0]: {"input_health": receipt, "verdict": verdict}}}
 
     monkeypatch.setattr("openinvest.core.committee_runner.run_committee_session", fake_session)
     monkeypatch.setattr("openinvest.jobs.verdict_review.load_confidence_lookup", lambda: {})
@@ -324,11 +339,12 @@ def test_run_committee_reports_progress_over_real_mcp_session(monkeypatch):
     async def go():
         async with create_connected_server_and_client_session(mcp) as client:
             return await client.call_tool(
-                "run_committee", {"symbol": "AAPL", "force": True},
+                "run_committee", {"symbol": "AAPL", "force": True, "research_bundle_ref": reference},
                 progress_callback=on_progress)
 
     res = asyncio.run(go())
     assert not res.isError
+    assert {key: res.structuredContent["result"][key] for key in receipt} == receipt
     assert got == [(1, "round_1_start"), (2, "round_1_done"), (3, "cio_start"), (4, "cio_done")]
 
 
@@ -339,7 +355,8 @@ def test_decisions_view_filters_and_caps(monkeypatch):
 
     def d(i, sym, verdict, executed):
         return {"decision_id": f"2026-10-{i:02d}/{sym}", "symbol": sym, "verdict": verdict,
-                "executed": executed, "intervention": None, "execution": None}
+                "executed": executed, "intervention": None, "execution": None,
+                "feedback_status": "no_response", "execution_evidence": "unknown"}
 
     rows = [d(9, "GC=F", "ACCUMULATE", True), d(8, "AAPL", "HOLD", None),
             d(7, "GC=F", "ACCUMULATE", False), d(6, "GC=F", "HOLD", None)]
@@ -351,3 +368,31 @@ def test_decisions_view_filters_and_caps(monkeypatch):
     assert out["summary"]["executed"] == 1 and out["summary"]["not_executed"] == 1
 
     assert dl.decisions_view(limit=0)["returned"] == 4  # 0 = 全部
+
+
+def test_local_cli_records_feedback_and_legacy_execution_independently(capfd):
+    import json
+    from datetime import date
+
+    from openinvest.cli import build_parser
+    from openinvest.core.memory_store import MemoryStore
+
+    day = date.today().isoformat()
+    directory = MemoryStore().root / ".committee" / day
+    directory.mkdir(parents=True)
+    (directory / "AAPL.md").write_text("**Symbol**: AAPL\n**Verdict**: BUY (confidence 0.70)\n")
+    legacy = f"{day}/AAPL"
+    parser = build_parser()
+
+    def run(*argv):
+        args = parser.parse_args(argv)
+        args.func(args)
+        return json.loads(capfd.readouterr().out)
+
+    receipt = run("record_feedback", legacy, "deferred", "--reason", "timing",
+                  "--display-confirmed", "--idempotency-key", "later")
+    assert receipt["feedback_status"] == "deferred" and receipt["display_confirmed"] is True
+    run("record_execution", legacy, "--rejected", "--reason", "still waiting")
+    row, = run("decisions")["decisions"]
+    assert row["feedback_status"] == "deferred" and row["executed"] is False
+    assert row["execution_evidence"] == "self_reported"

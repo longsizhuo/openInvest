@@ -8,20 +8,20 @@ openInvest 有三个调用层，每层服务不同对象：
 
 | 层 | 服务对象 | 目的 |
 |----|---------|------|
-| ~~GUI~~（已退役 2026-07-05，等重做） | ~~小白用户~~ | 前端不再由后端 serve；重做时走独立前端直连 MCP |
-| **CLI / Skill**（`src/openinvest/cli.py`〔console script `openinvest`；`scripts/skill.py` 只是兼容 shim〕+ `skills/invest/scripts/run.sh`）| **AI agent**（Claude / Codex / Hermes / OpenClaw / Gemini / Cursor / Cline / 任意脚本）| Agent 跑全链路：查询 + 记账 + 改持仓 + 触发委员会 |
-| **Web API**（deprecated）| remote hub 模式 | 存量端点服务 INVEST_API_BASE 转发与内部触发；不再新增端点，待 MCP 覆盖 remote 后退役 |
+| **MCP**（`src/openinvest/connectors/mcp_server.py`〔console script `openinvest-mcp`；默认 stdio，支持 `--http` streamable-HTTP〕）| **AI agent**（Claude Code / Codex / Hermes / OpenClaw 等）与独立外部前端（如 `openinvest-site`）| 统一能力接入层：高频持仓读写、行情查询、账本记录与委员会流程 |
+| **CLI / Skill**（`src/openinvest/cli.py`〔console script `openinvest`；`scripts/skill.py` 只是兼容 shim〕+ `plugin/skills/invest/scripts/run.sh`）| **AI agent / 脚本 / cron**（本地调试、定时任务 `daily_report`、非 MCP 环境）| 跑全链路：查询 + 记账 + 改持仓 + 触发委员会 + 运维 |
+| **Web API**（deprecated，`src/openinvest/connectors/web_api/`）| remote hub 模式 | 存量端点服务 INVEST_API_BASE 转发与内部触发；不再新增端点，待 MCP 覆盖 remote 后退役 |
 
 ### 关键原则
 
-1. **Agent 必须拥有全部功能**——CLI 不能"只能读不能写"。任何用户能用 GUI 做的事，agent 都能用 CLI 做。
-2. **GUI 只是面对用户的展示层**——不是必需。fork 用户可以完全不部署 GUI，只用 CLI 走 agent 路径。
-3. **CLI / GUI 都共用 Web API 底层**——所有写操作走 `with_portfolio_tx`（fcntl 锁 + atomic write）保证一致性。
+1. **Agent 必须拥有全部功能**——CLI 不能"只能读不能写"，所有核心能力都要能通过 CLI（以及高频场景通过 MCP）由 agent 完整调用。
+2. **本仓库不含前端展示层**——只做核心运行时与协议接口，外部面板（如 `openinvest-site`）通过独立前端直连 MCP。
+3. **所有调用层共用底层 service / core**——MCP、CLI 与存量 Web API 同源复用 `PortfolioManager` / `decision_ledger` / `committee_runner`，写操作统一走 `with_portfolio_tx`（fcntl 锁 + atomic write）保证一致性。
 
 ### 写代码时
 
-- 加新功能，问自己：**agent 怎么调？** 如果只是给 GUI 加按钮，没补 CLI 子命令 / Web API 端点，**你做错了**——agent 用不上
-- CLI 子命令缺写操作时，**优先补 CLI 子命令**而不是只让 agent 调 web API curl
+- 加新功能，问自己：**agent 怎么调？** 应补齐 CLI 子命令（`cli.py` / `skill_cmds/`）及对应的高频 MCP 工具（`mcp_server.py`），不要往已废弃的 Web API 加新端点
+- CLI 子命令缺写操作时，**优先补 CLI 子命令 / MCP 工具**而不是让 agent 调 web API curl
 - 不要在 SKILL.md 写"CLI 只读 / 写操作走 web API"——这是反产品哲学的措辞
 
 ## 测试纪律
@@ -69,7 +69,7 @@ openInvest 有三个调用层，每层服务不同对象：
 
 ### Shared Input Loaders（单一可信源）
 
-加新的 cross-entry 参数（如 `event_brief`, `sentiment_brief`, `prior_insights`）时**只改 Orchestrator**：
+加新的 cross-entry 参数（如 `event_brief`, `sentiment_brief`, `prior_insights`, `intel_bundle`）时**只改 Orchestrator**：
 
 1. `core/runner/session.py:run_committee_session()` 加内部步骤读 loader（或加 `<name>_override` kwarg）
 2. `core/runner/loaders.py:load_<name>()` 实现 IO 读取 + graceful 退化空字符串
@@ -77,6 +77,12 @@ openInvest 有三个调用层，每层服务不同对象：
 4. `tests/test_committee_contract.py:test_run_committee_session_*` 加 SENTINEL 测试守
 
 **三个 entry 不需要改任何代码** — session 改完三路径自动同步。
+
+### 情报与知识库会话层（`intel.mode`，默认 `kb_and_radar`）
+
+- **单源加载**：Direct（`core/runner/session.py:run_committee_session` / `run_committee_for_symbol`）与 Coordinator（`core/runner/coordinator.py:prepare_committee_brief`）均通过 `core/runner/loaders.py:load_intel_bundle` 获取四角色隔离上下文；默认 `intel.mode = "kb_and_radar"`（支持 `kb_only` / `radar_only` / `none` / `legacy` 消融切换，可经 `openinvest config --set intel.mode ...` 或 `INVEST_INTEL_MODE` 调整）。
+- **四角色信息隔离**：`calc/intel_radar.py:filter_for_role` 强制 Macro 仅见 `public_macro` KB 与宏观公开雷达（剥离私库字段）、Quant 仅见当前标的 `public_asset` KB（排除 `kb-lesson`/`kb-accuracy`）与硬事件 `calendar`、Risk 见教训/实证准确率/标的页与风险/异动/日历雷达、CIO 综合全部合资格切片与带 `assessed_relevance_not_a_trade_instruction` 标记的私库交叉打分。
+- **合规与前视红线**：KB 导出/检索严格受 `Eligibility` 与顾问模式（`INVEST_ADVISORY_MODE=1` 屏蔽 `private_portfolio`）门控；回测通过 `scripts/backtest_committee.py` 强制 `as_of <= decision_date`、`backtest_cutoff <= 2024-06-30` 及 `use_qmd=False`。
 
 ### 机器强制（不靠记忆）
 
@@ -153,11 +159,14 @@ openInvest 有三个调用层，每层服务不同对象：
 ```
 skills/invest/SKILL.md             agent 触发指引（写"agent 怎么用"，不是"用户怎么用"）
 src/openinvest/cli.py              CLI 入口（console script `openinvest`；旧 scripts/skill.py 是兼容 shim）
-src/openinvest/skill_cmds/         skill 各 cmd 实现子包（_helpers/analysis/committee/portfolio/lifecycle/config）
+src/openinvest/skill_cmds/         skill 各 cmd 实现子包（_helpers/analysis/committee/portfolio/lifecycle/config/intel_cmds）
 src/openinvest/connectors/web_api/ FastAPI 端点包（**deprecated**，只服务 remote hub 模式）；不再新增端点
 src/openinvest/connectors/mcp_server.py  MCP adapter（工具集以 `tests/test_mcp_server.py` 快照为准；stdio 默认 / `--http` remote streamable-HTTP，console script `openinvest-mcp`）
 src/openinvest/core/portfolio_manager.py 持仓 façade，with_portfolio_tx fcntl 锁
-src/openinvest/calc/               计算层 T0（纯计算，域中立；禁 IO，机器强制见 ADR-026；旧路径留 façade）
+src/openinvest/calc/               计算层 T0（纯计算，域中立；禁 IO，机器强制见 ADR-026；含 `intel_radar.py` 四角色隔离与交叉打分；旧路径留 façade）
+src/openinvest/services/kb_export.py     OKF 知识库 Wiki（`memory/kb/`）编译器 + `@tobilu/qmd` 混合检索与确定性回测 fallback
+src/openinvest/services/radar_adapter.py TrendRadar 只读 SQLite + `memory/kb/calendar.yml` 适配与私库交叉打分
+src/openinvest/jobs/kb_sync.py     每日定时编译 `memory/kb/` + 校验 + `qmd` 索引同步（替代默认停用的 `event_watch`）
 src/openinvest/core/committee/     委员会编排（包：agent_io/cio_parse/views/loaders/debate/persist + __init__ façade）
 src/openinvest/core/decision_ledger.py   决策账本读时 join（issue #133 Decision 9）
 src/openinvest/db/trades_db.py     内部账本 SQLite WAL（不连真实支付；数据文件在仓库根 db/）

@@ -16,7 +16,7 @@ Call `prepare_committee <SYMBOL>` with the actual provider/model or composition.
 | --- | --- |
 | `macro_data`, `event_brief` | Macro; CIO also receives the original source context |
 | `market_data`, `regime_brief`, `sentiment_brief`, `valuation_brief` | Quant in every round, Risk in every round, CIO as supplied |
-| `portfolio_summary` | Risk in every round and CIO |
+| `portfolio_summary`, sealed `position_facts` | Risk in every round and CIO. Their prepared prompts already include the typed fields and source references. |
 | `prior_insights` | Risk, only the qualified text returned by the backend |
 | `prompts.cio`, `cio_source_context` | CIO verbatim, including raw evidence and analysis time |
 
@@ -28,7 +28,7 @@ Run Macro, Quant R1 and Risk R1 in isolated tasks, using their supplied prompt v
 
 ## Stage 3: Cross-challenge
 
-Run Quant R2 and Risk R2 with their supplied rebuttal prompts, both R1 reports, and the same original inputs they had in R1. Keep evidence, not just compressed opinions. A change must explain new evidence, a corrected reading or a changed horizon. Both adjusted signal and adjusted strength are required. Missing fields are unknown and cannot prove convergence.
+Run Quant R2 and Risk R2 with their rebuttal prompts and their original market inputs. Give Quant its prior analysis and Risk's market-only handoff as specified in the prepared instructions. Risk receives both prior reports and its original account inputs. A change must explain new evidence, a corrected reading or a changed horizon. Both adjusted signal and adjusted strength are required. Missing fields are unknown and cannot prove convergence.
 
 ## Stage 4: Optional further rounds
 
@@ -38,7 +38,7 @@ Use the backend's configured round limit. Agreement does not create independent 
 
 Use `prompts.cio` verbatim with the complete worker history, `portfolio_summary`, original source context, sentiment, valuation and reentry reference. The host may perform this role or use a declared model according to its supported execution path; it must not invent missing worker outputs.
 
-Separate market direction, current market risk, liquidity and user-authorized constraints. Model-proposed limits are proposals. Self-reported confidence is not calibrated probability. Preserve raw intent and let the backend apply protection once; never manipulate confidence or verdicts to avoid a guard.
+Separate market direction, current market risk, liquidity and user-authorized constraints. Use each account field's source reference and scope. A recorded zero and an explicit declaration of absence carry distinct meanings. Missing future withdrawals and loss budgets stay unknown. Market liquidity and stress scenarios can support a market analysis without supplying either user constraint. Model-proposed limits are proposals. Self-reported confidence is not calibrated probability. Preserve raw intent and let the backend apply protection once; never manipulate confidence or verdicts to avoid a guard.
 
 Follow the current CIO output schema, including `exit_intent`, `hold_reason`, alternatives, `review_plan` / `REVIEW_PLAN_JSON` and `risk_review_plan` / `RISK_REVIEW_PLAN_JSON`. Risk/needs exits do not require a lower buyback price. A tactical reentry proposal uses its own applicable constraints. Unknown exit purpose is review-required, not evidence that holding is economically best.
 

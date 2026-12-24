@@ -6,7 +6,7 @@ from datetime import datetime
 
 import pytest
 
-from openinvest.core.decision_calc import _match_trades, history_as_trades, summarize_decisions
+from openinvest.core.decision_calc import decision_trade_evidence, history_as_trades, summarize_decisions
 from openinvest.core.decision_ledger import list_decisions, record_execution
 
 
@@ -20,35 +20,34 @@ def _trade(**overrides):
 
 @pytest.mark.parametrize("status", ["planned", "cancelled", None])
 def test_explicit_verdict_link_does_not_make_a_plan_executed(status):
-    assert _match_trades(
+    assert decision_trade_evidence(
         [_trade(status=status, verdict_id="2026-07-03/AAPL")],
         "2026-07-03/AAPL", "2026-07-03", "AAPL", "BUY",
-    ) == []
+    )["matched_trades"] == []
 
 
 @pytest.mark.parametrize("domain", ["broker_paper", "broker_unknown", "projection", "unknown"])
 def test_non_live_domains_never_match_as_real_adoption(domain):
-    assert _match_trades(
+    assert decision_trade_evidence(
         [_trade(execution_domain=domain, verdict_id="2026-07-03/AAPL")],
         "2026-07-03/AAPL", "2026-07-03", "AAPL", "BUY",
-    ) == []
+    )["matched_trades"] == []
 
 
-def test_paper_explicit_link_does_not_hide_real_window_match():
+def test_paper_explicit_link_does_not_attribute_an_unlinked_real_trade():
     paper = _trade(id=2, source="paper_autopilot", execution_domain="client_reported",
                    verdict_id="2026-07-03/AAPL", evidence_basis="paper_simulated_fill")
     real = _trade(execution_domain="client_reported")
     args = ("2026-07-03/AAPL", "2026-07-03", "AAPL", "BUY")
-    assert _match_trades([paper, real], *args) == [real]
-    assert _match_trades([paper, real], *args, execution_domain="paper_simulation") == [paper]
+    assert decision_trade_evidence([paper, real], *args)["matched_trades"] == []
+    assert decision_trade_evidence([paper, real], *args)["simulated_matched_trades"] == [paper]
 
 
 def test_projection_does_not_become_a_fill_inside_paper_domain():
     projected = _trade(execution_domain="paper_simulation", evidence_basis="unobserved_dca_projection")
-    assert _match_trades(
+    assert decision_trade_evidence(
         [projected], "2026-07-03/AAPL", "2026-07-03", "AAPL", "BUY",
-        execution_domain="paper_simulation",
-    ) == []
+    )["simulated_matched_trades"] == []
 
 
 @pytest.mark.parametrize("row", [
@@ -58,10 +57,10 @@ def test_projection_does_not_become_a_fill_inside_paper_domain():
      "evidence_basis": "client_reported_not_independently_verified"},
 ])
 def test_unobserved_basis_cannot_match_even_with_explicit_verdict(row):
-    assert _match_trades(
+    assert decision_trade_evidence(
         [_trade(**row, verdict_id="2026-07-03/AAPL")],
         "2026-07-03/AAPL", "2026-07-03", "AAPL", "BUY",
-    ) == []
+    )["matched_trades"] == []
 
 
 def test_history_preserves_source_and_simulation_evidence():
@@ -92,7 +91,7 @@ def test_fund_order_is_an_intent_until_observed_confirmation():
     ]
     got = history_as_trades(rows)
     assert [t["status"] for t in got] == ["planned", "unobserved"]
-    assert _match_trades(got, "2026-07-03/FUND:000001", "2026-07-03", "FUND:000001", "BUY") == []
+    assert decision_trade_evidence(got, "2026-07-03/FUND:000001", "2026-07-03", "FUND:000001", "BUY")["matched_trades"] == []
 
 
 def test_history_does_not_upgrade_explicit_planned_status():
@@ -101,7 +100,7 @@ def test_history_does_not_upgrade_explicit_planned_status():
         "units": 2, "price": 200, "source": "mcp", "status": "planned",
     }])
     assert got[0]["status"] == "planned"
-    assert _match_trades(got, "2026-07-03/AAPL", "2026-07-03", "AAPL", "BUY") == []
+    assert decision_trade_evidence(got, "2026-07-03/AAPL", "2026-07-03", "AAPL", "BUY")["matched_trades"] == []
 
 
 def test_malformed_paper_history_cannot_claim_even_simulated_execution():
@@ -111,13 +110,12 @@ def test_malformed_paper_history_cannot_claim_even_simulated_execution():
         "verdict_id": "2026-07-03/AAPL",
     }])
     assert got[0]["status"] == "unobserved"
-    assert _match_trades(got, "2026-07-03/AAPL", "2026-07-03", "AAPL", "BUY",
-                         execution_domain="paper_simulation") == []
+    assert decision_trade_evidence(got, "2026-07-03/AAPL", "2026-07-03", "AAPL", "BUY")["simulated_matched_trades"] == []
 
 
-def test_record_execution_is_idempotent_within_each_domain(tmp_path):
+def test_record_execution_is_idempotent_within_each_domain(monkeypatch, tmp_path):
     path = tmp_path / "executions.jsonl"
-    did = "2026-07-03/AAPL"
+    did = _seed_decision(monkeypatch, tmp_path)
     real = record_execution(did, True, reason="用户明确确认", path=path)
     paper = record_execution(did, True, reason="paper_autopilot", path=path,
                              execution_domain="paper_simulation")
@@ -126,7 +124,7 @@ def test_record_execution_is_idempotent_within_each_domain(tmp_path):
                             execution_domain="paper_simulation") == paper
     assert len(path.read_text().splitlines()) == 2
     assert real["executed"] is True and real["execution_domain"] == "client_reported"
-    assert paper["executed"] is False and paper["simulated_execution"] is True
+    assert paper["executed"] is None and paper["simulated_execution"] is True
     assert paper["domain_execution_state"] == "executed"
 
 
@@ -134,12 +132,8 @@ def _seed_decision(monkeypatch, tmp_path):
     from openinvest.core import memory_store
     from openinvest.db import trades_db
 
-    class EmptyTrades:
-        def list_trades(self, limit=10000):
-            return []
-
     monkeypatch.setattr(memory_store, "MEMORY_ROOT", tmp_path)
-    monkeypatch.setattr(trades_db, "TradesDB", EmptyTrades)
+    monkeypatch.setattr(trades_db, "DB_PATH", str(tmp_path / "trades.db"))
     day = datetime.now().strftime("%Y-%m-%d")
     target = tmp_path / ".committee" / day
     target.mkdir(parents=True)
@@ -157,7 +151,7 @@ def test_newer_paper_feedback_does_not_overwrite_explicit_user_feedback(monkeypa
     decision, = list_decisions()
     assert decision["executed"] is real_executed
     assert decision["execution"]["reason"] == "用户明确反馈"
-    assert decision["simulated_execution"]["executed"] is False
+    assert decision["simulated_execution"]["executed"] is None
     assert decision["simulated_executed"] is True
     assert summarize_decisions([decision])["executed"] == int(real_executed)
 
@@ -171,7 +165,7 @@ def test_legacy_paper_feedback_stays_visible_without_real_adoption(monkeypatch, 
     assert decision["execution"] is None and decision["executed"] is None
     assert decision["simulated_executed"] is True
     assert decision["simulated_execution"]["execution_domain"] == "paper_simulation"
-    assert decision["simulated_execution"]["executed"] is False
+    assert decision["simulated_execution"]["executed"] is None
     assert summarize_decisions([decision])["executed"] == 0
 
 
@@ -193,3 +187,26 @@ def test_explicit_planned_link_keeps_domain_without_claiming_execution(monkeypat
     assert decision["executed"] is None and decision["matched_trades"] == []
     assert decision["linked_trades"][0]["status"] == "planned"
     assert decision["linked_trades"][0]["execution_domain"] == "broker_paper"
+
+
+def test_adoption_denominator_uses_only_explicit_directional_responses():
+    def decision(verdict, status, evidence, executed):
+        return {"verdict": verdict, "feedback_status": status, "execution_evidence": evidence,
+                "executed": executed, "intervention": None}
+
+    decisions = [
+        decision("BUY", "accepted", "unknown", None),
+        decision("TRIM", "partially_accepted", "self_reported", True),
+        decision("SELL", "declined", "unknown", None),
+        decision("BUY", "deferred", "paper", None),
+        decision("BUY", "no_response", "broker_confirmed", True),
+        decision("HOLD", "accepted", "unknown", None),
+    ]
+    summary = summarize_decisions(decisions)
+    assert summary["adoption_rate"] == 0.667 and summary["adoption_denominator"] == 3
+    assert summary["feedback_counts"] == {
+        "accepted": 2, "partially_accepted": 1, "declined": 1, "deferred": 1, "no_response": 1,
+    }
+    assert summary["execution_evidence_counts"]["broker_confirmed"] == 1
+    assert summary["executed"] == 2 and summary["not_executed"] == 0
+    assert summarize_decisions(decisions[3:])["adoption_rate"] is None

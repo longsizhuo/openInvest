@@ -94,15 +94,15 @@ def write_committee_status(task_id: str, payload: Dict[str, Any]) -> None:
 
 
 def read_committee_status(task_id: str) -> Optional[Dict[str, Any]]:
-    """读 status.json；文件不存在返回 None，JSON 损坏记 error 日志后返回 None"""
-    path = _status_path(task_id)
-    if not path.exists():
-        return None
+    """Return an existing task record, or None when it has not been written."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
-        log.error("committee status %s 损坏: %s", task_id, e)
+        raw = _status_path(task_id).read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
+    status = json.loads(raw)
+    if not isinstance(status, dict):
+        raise ValueError(f"Invalid committee status record for {task_id}")
+    return status
 
 
 # ──────────────────────────────────────────────────────────────

@@ -182,30 +182,32 @@ def total_portfolio_value(
             status_dict: {key: "ok" | "cost_fallback" | "missing_price" | "missing_fx" |
                               "tracking_only" | "zero_units" | "excluded"}
                 cost_fallback = 拉不到现价、按成本价计入（计入了，但不是现价）
-                key 是 holding symbol 或 cash currency；在途场外基金申购（面值计入，ADR-027）的 key 是
-                ``pending_fund:<币种>``（只在有在途单时出现）；调用方可以 grep
-                "missing_*" 给 LLM 兜底告警
+                key 是 holding symbol 或 cash currency。同名时，现金用 ``cash:<币种>``。
+                在途场外基金申购（面值计入，ADR-027）的 key 是 ``pending_fund:<币种>``。
+                调用方可以用 "missing_*" 给 LLM 兜底告警。
     """
     status: dict = {}
 
     # 1) cash 部分：多币种循环
     cash_dict = dict(pm.cash) if hasattr(pm, "cash") else {}
+    holdings = list(getattr(pm, "holdings", []))
+    holding_symbols = {str(h.get("symbol", "")) for h in holdings if isinstance(h, dict)}
     total = 0.0
     for ccy, amt in cash_dict.items():
+        cash_key = f"cash:{ccy}" if ccy in holding_symbols else ccy
         if not amt:
-            status[ccy] = "ok"   # 0 余额视为 ok（不算 fx 漂移）
+            status[cash_key] = "ok"   # 0 余额视为 ok（不算 fx 漂移）
             continue
         converted = _conv(ccy, float(amt), base, as_of_date, rate_override)
         # NaN 等同 None：绝不 total += NaN（NaN 会污染整个总资产 → round(NaN)=NaN）
         if converted is None or not math.isfinite(converted):
-            status[ccy] = "missing_fx"
+            status[cash_key] = "missing_fx"
         else:
             total += converted
-            status[ccy] = "ok"
+            status[cash_key] = "ok"
 
     # 2) holdings 部分：units × current_prices[sym] × FX
-    holdings_iter = pm.holdings if hasattr(pm, "holdings") else []
-    for h in holdings_iter:
+    for h in holdings:
         sym = str(h.get("symbol", "")) if isinstance(h, dict) else ""
         if not sym:
             continue

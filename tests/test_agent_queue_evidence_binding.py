@@ -60,6 +60,59 @@ def test_bound_completed_decision_acknowledges_exact_request(tmp_path,monkeypatc
     assert q.pending_committee_items()==[]
 
 
+def _enqueue_plan_review(root, monkeypatch):
+    symbol = "BOT-CNY-GOLD"
+    binding = {"plan_id": "a" * 32, "state": "triggered", "purpose": "review",
+               "parent_decision_id": "b" * 32, "artifact_sha256": "c" * 64,
+               "trigger_observation_sha256": "d" * 64}
+    source = {"plan_scope": "account-scope", "plan_symbol": symbol,
+              "plan_causes": [[binding["plan_id"], binding["state"]]], "plan_bindings": [binding]}
+    monkeypatch.setattr("openinvest.services.review_plans.plan_notice_current", lambda *a, **k: True)
+    q.enqueue_committee([symbol], [], "plan review", plan_source=source, memory_root=root)
+    return symbol, binding, source
+
+
+def test_plan_request_only_binds_the_trigger_shown_to_cio(tmp_path, monkeypatch):
+    root = tmp_path / "memory"
+    symbol, binding, source = _enqueue_plan_review(root, monkeypatch)
+    brief = EventBrief("", {})
+    prepared = datetime.now(timezone.utc).isoformat()
+
+    assert q.bind_context_requests(root, symbol, brief, prepared) == []
+    stale = {**binding, "state": "active"}
+    changed_quote = {**binding, "trigger_observation_sha256": "e" * 64}
+    assert q.bind_context_requests(root, symbol, brief, prepared, source_plan_bindings=[stale]) == []
+    assert q.bind_context_requests(root, symbol, brief, prepared, source_plan_bindings=[changed_quote]) == []
+    [covered] = q.bind_context_requests(root, symbol, brief, prepared, source_plan_bindings=[binding])
+    assert covered["plan_source"] == source
+
+
+def test_plan_request_ack_requires_original_cause_and_sealed_state(tmp_path, monkeypatch):
+    from openinvest.core.decision_evidence import _write_once
+
+    root = tmp_path / "memory"
+    symbol, binding, source = _enqueue_plan_review(root, monkeypatch)
+    [covered] = q.bind_context_requests(root, symbol, EventBrief("", {}), datetime.now(timezone.utc).isoformat(),
+                                         source_plan_bindings=[binding])
+    monkeypatch.setattr("openinvest.core.decision_evidence.current_decision", lambda *a, **k: True)
+    without_source = {key: value for key, value in covered.items() if key != "plan_source"}
+    different_source = {**covered, "plan_source": {**source, "plan_scope": "other-account"}}
+    state = {binding["plan_id"]: "e" * 64}
+    cases = [("a", without_source, state, 0), ("b", different_source, state, 0),
+             ("c", covered, {}, 0), ("d", covered, state, 1)]
+
+    for ident, request, source_plan_states, expected in cases:
+        cid = ident * 32
+        _write_once(root / ".evidence" / "contexts" / f"{cid}.json", {
+            "symbol": symbol, "source_plan_states": source_plan_states,
+            "inputs": {"trigger_requests": [request], "source_plan_bindings": [binding]},
+        })
+        assert q.acknowledge_context_decision(root, cid, "f" * 32) == expected
+
+    assert q.acknowledge_context_decision(root, "d" * 32, "f" * 32) == 0
+    assert q.pending_committee_items(memory_root=root) == []
+
+
 def test_expired_requests_remain_visible_even_after_polling(tmp_path,monkeypatch):
     from openinvest.jobs.job_watchdog import find_agent_backlog
     root=tmp_path/"memory";root.mkdir()

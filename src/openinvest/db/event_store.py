@@ -42,6 +42,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from openinvest.paths import INVEST_ROOT
+from openinvest.utils.read_only import connect_sqlite_reader, storage_is_read_only
 
 log = logging.getLogger(__name__)
 
@@ -124,11 +125,13 @@ class EventStore:
             parent=location.parent
             self.data_root=parent.parent if parent.name=="db" else parent
             self.embedding_dim=embedding_dim
-            self.conn=sqlite3.connect(location.as_uri()+"?mode=ro",uri=True,check_same_thread=False,timeout=5)
+            self.conn=connect_sqlite_reader(location,check_same_thread=False,timeout=5)
             self.conn.row_factory=sqlite3.Row
             self._vec_loaded=False
             self._lock=threading.RLock()
             return
+        if storage_is_read_only():
+            raise PermissionError("A read-only analysis cannot open a writable event database")
         parent = Path(path).parent
         self.data_root = parent.parent if parent.name == "db" else parent
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -208,6 +211,8 @@ class EventStore:
                     cur.execute(f"ALTER TABLE sources ADD COLUMN {column} TEXT")
             if "ingested_by" not in existing_cols:
                 cur.execute("ALTER TABLE events ADD COLUMN ingested_by TEXT")
+            if "release_comparison_json" not in existing_cols:
+                cur.execute("ALTER TABLE events ADD COLUMN release_comparison_json TEXT")
             if "updated_at" not in existing_cols:
                 cur.execute("ALTER TABLE events ADD COLUMN updated_at TEXT")
                 cur.execute("UPDATE events SET updated_at=created_at WHERE updated_at IS NULL")
@@ -370,6 +375,10 @@ class EventStore:
                     json.dumps(merged_entities, ensure_ascii=False),
                     eid,
                 ))
+            release = event.get("release_comparison")
+            if was_new or revision or release is not None:
+                cur.execute("UPDATE events SET release_comparison_json=? WHERE event_id=?",
+                            (json.dumps(release, ensure_ascii=False) if release is not None else None, eid))
             cur.execute("UPDATE events SET updated_at=? WHERE event_id=?",(created_at,eid))
             if not was_new:
                 cur.execute("UPDATE events SET last_revision_at=? WHERE event_id=?",(created_at,eid))
@@ -487,8 +496,8 @@ class EventStore:
                 bound=bind_news_source({"url":str(raw_item.url).strip(),"source_snapshot_id":
                     (getattr(raw_item,"raw_meta",{}) or {}).get("source_snapshot_id")},memory_root=self.data_root/"memory")
                 if bound is None:raise ValueError("backend_source_locator_requires_a_bound_snapshot")
-            from openinvest.core.evidence_eligibility import Eligibility,source_artifact_ids
-            if source_artifact_ids(getattr(raw_item,"raw_meta",{}) or {}) & Eligibility(self.data_root).excluded_ids():
+            from openinvest.core.evidence_eligibility import source_artifact_ids
+            if source_artifact_ids(getattr(raw_item,"raw_meta",{}) or {}) & self._policy().excluded_ids():
                 raise ValueError("source_snapshot_revoked")
         with self._lock,self.conn:
             if not self.conn.in_transaction:
@@ -519,6 +528,13 @@ class EventStore:
                     return parsed
                 if acquired(raw_item.fetched_at) < acquired(previous_source["fetched_at"]):
                     return qualify({"event":previous,"inserted":False,"changed":False,"previous":previous,"ignored":"older_source_observation"})
+            if value.get("release_comparison") is not None:
+                from openinvest.calc.news_reaction import ReleaseComparison
+                if raw_item is None:
+                    raise ValueError("release comparison requires a bound source")
+                value["release_comparison"] = ReleaseComparison.from_source(
+                    value["release_comparison"], value["affected_symbols"], raw_item.title, raw_item.snippet,
+                ).model_dump(exclude_none=True)
             if raw_item:
                 value["published_at"]=getattr(raw_item,"published_at",None)
             # A changed article stays attached to its story when its subjects overlap.
@@ -562,7 +578,7 @@ class EventStore:
                         "blocked_event_id":eid,"source_conflict":True,"previous":old}
             def signature(v):
                 return (v.get("one_line_claim"),v.get("stance"),_SEVERITY_INT.get(v.get("severity"),v.get("severity")),v.get("event_type"),
-                        sorted(set(v.get("affected_symbols") or [])),sorted(set(v.get("entities") or [])))
+                        sorted(set(v.get("affected_symbols") or [])),sorted(set(v.get("entities") or [])), v.get("release_comparison"))
             older_different_observation=False
             if old and raw_item and not related and signature(old)!=signature(value):
                 def observed_time(value):
@@ -658,11 +674,11 @@ class EventStore:
         self.conn.execute("INSERT OR REPLACE INTO event_reporting_support VALUES(?,?)",(event_id,json.dumps(payload,ensure_ascii=False)))
 
     def _policy(self):
-        from openinvest.services.source_reporting import ReportingPolicy
+        from openinvest.services.source_reporting import reporting_policy
         if getattr(self,"_reporting_read_depth",0):
-            if self._reporting_policy is None:self._reporting_policy=ReportingPolicy(self.data_root)
+            if self._reporting_policy is None:self._reporting_policy = reporting_policy(self.data_root)
             return self._reporting_policy
-        return ReportingPolicy(self.data_root)
+        return reporting_policy(self.data_root)
 
     def _reporting_allowed(self,event,*,sources=None,support=_CURRENT_SUPPORT,as_of=None):
         from openinvest.services.source_reporting import event_reporting_use
@@ -756,7 +772,6 @@ class EventStore:
             """,
             (cutoff, min_sev_int),
         )
-        from openinvest.core.evidence_eligibility import Eligibility
         rows=cur.fetchall()
         if purpose=="audit":return [_row_to_event(r) for r in rows][:limit]
         excluded = self._policy().excluded_ids()
@@ -972,14 +987,15 @@ class EventStore:
         cutoff = anchor - timedelta(days=days)
         symbols = {str(s).lower() for s in [symbol, *aliases]}
         wanted_tags = {str(t).lower() for t in tags}
-        rows = self.conn.execute("""SELECT payload_json FROM (
-            SELECT payload_json, ROW_NUMBER() OVER
+        rows = self.conn.execute("""SELECT payload_json, id FROM (
+            SELECT payload_json, id, ROW_NUMBER() OVER
               (PARTITION BY event_id ORDER BY observed_at DESC,id DESC) AS rn
             FROM event_versions WHERE observed_at<=?
         ) WHERE rn=1""", (anchor.astimezone(timezone.utc).isoformat(timespec="microseconds"),)).fetchall()
         out = []
         for row in rows:
             event = json.loads(row[0])
+            event["_version_id"] = row["id"]
             if self._source_excluded(event["event_id"],exclusions,sources=event.get("sources",[])):
                 continue
             if not self._reporting_allowed(event,sources=event.get("sources",[]),support=event.get("reporting_support"),as_of=anchor):continue
@@ -1015,6 +1031,8 @@ def _row_to_event(row: sqlite3.Row) -> Dict[str, Any]:
         "_id": row["id"],
         "event_id": row["event_id"],
         "one_line_claim": row["one_line_claim"],
+        **({"release_comparison": json.loads(row["release_comparison_json"])}
+           if "release_comparison_json" in row.keys() and row["release_comparison_json"] else {}),
         "event_type": row["event_type"],
         "stance": row["stance"],
         "severity": _SEVERITY_STR.get(row["severity"], "low"),

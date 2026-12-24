@@ -10,7 +10,7 @@
 
 写安全与 CLI / web API 并存同一模型（with_portfolio_tx fcntl 锁）。
 
-工具刻意克制在高频能力（现 36 个）（80+ REST 端点全暴露会撑爆 agent context），
+工具刻意克制在高频能力（80+ REST 端点全暴露会撑爆 agent context），
 全部复用 service 层 / PortfolioManager / decision_ledger——与 CLI、REST 同源，
 防三 adapter 漂移。委员会 Coordinator 的出题/收卷（prepare_committee /
 submit_committee）2026-10-18 起也在此暴露：方向改为"插件不持模型 key、推理由宿主
@@ -27,16 +27,29 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+from datetime import datetime
 from functools import partial, wraps
 from inspect import iscoroutinefunction
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 import anyio
-from pydantic import Field
+from pandas.errors import DatabaseError
+from pydantic import Field, StrictBool, StrictInt, StrictStr
+from yaml import YAMLError
 
 from mcp.server.fastmcp import Context, FastMCP
-from mcp.types import ToolAnnotations
-from openinvest.utils.advisory import is_advisory_mode
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import Icon, Tool, ToolAnnotations
+from openinvest.calc.news_reaction import ReleaseComparison
+from openinvest.core.decision_calc import FeedbackReason, FeedbackStatus, FillStatus
+from openinvest.core.schemas import ActionPlanPolicy, ReportedFill
+from openinvest.services.asset_correlation import (
+    DEFAULT_CORRELATION_DAYS, MAX_CORRELATION_DAYS, MAX_CORRELATION_SYMBOLS, MIN_CORRELATION_DAYS,
+)
+from openinvest.services.holdings_import import MAX_IMPORT_BYTES, MAX_IMPORT_ROWS
+from openinvest.utils.advisory import is_advisory_mode, require_research_account
+from openinvest.utils.read_only import read_only_storage
 from openinvest.utils.symbols import safe_symbol
 
 # client（Claude Code 等）靠这些 hint 决定要不要弹确认：
@@ -51,9 +64,41 @@ _IDEM_FIELD = Field(description=(
     "calls return {\"status\": \"duplicate\"} without touching cash or holdings. Only the key "
     "is compared, not the arguments — a different order (other symbol/units/price/amount) "
     "needs a new key, or it is silently treated as the retry."))
+_ResearchRef = Annotated[dict[str, str] | None, Field(
+    description="Optional cached reference from research_bundle get with universe_id, version and sha256."
+)]
+_CLOSED_ARGUMENT_TOOLS = frozenset({"performance", "correlate", "portfolio_brief", "delete_holding", "import_holdings"})
 
-mcp = FastMCP(
+
+class OpenInvestMCP(FastMCP):
+    """Reject undeclared arguments for ledger tools whose schemas must be closed."""
+
+    async def list_tools(self) -> list[Tool]:
+        tools = await super().list_tools()
+        for tool in tools:
+            if tool.icons is None:
+                tool.icons = self.icons
+            if tool.name in _CLOSED_ARGUMENT_TOOLS:
+                tool.inputSchema = {**tool.inputSchema, "additionalProperties": False}
+        return tools
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]):
+        if name in _CLOSED_ARGUMENT_TOOLS:
+            tool = self._tool_manager.get_tool(name)
+            if tool is not None and arguments.keys() - tool.parameters.get("properties", {}).keys():
+                raise ToolError("Unexpected tool arguments. Use only the fields in the tool schema.")
+        return await super().call_tool(name, arguments)
+
+
+_WEBSITE = "https://openinvest.involutionhell.com"
+
+mcp = OpenInvestMCP(
     "openinvest",
+    website_url=_WEBSITE,
+    icons=[
+        Icon(src=f"{_WEBSITE}/mcp-icon.png", mimeType="image/png", sizes=["512x512"], theme="light"),
+        Icon(src=f"{_WEBSITE}/mcp-icon-dark.png", mimeType="image/png", sizes=["512x512"], theme="dark"),
+    ],
     instructions=(
         "openInvest — an investment decision runtime built for AI agents. "
         "Read/write portfolio, live prices, and the decision ledger; run a 4-role LLM "
@@ -61,8 +106,7 @@ mcp = FastMCP(
         "This is the user's own ledger: for any question about stocks, funds, ETFs, gold, crypto, "
         "markets, macro, buying or selling, or the user's money, call status / live_prices here first "
         "(the symbol may already be a holding) and only then add web search. "
-        "When the user declines a committee recommendation, ask why in one sentence, "
-        "then call record_execution — reason capture is the host agent's job. "
+        "Use record_feedback for the user's stated decision and record_execution for reported fills. "
         "Never place real orders: this runtime is decision support only; the human executes."
     ),
 )
@@ -130,6 +174,19 @@ def _check_advisory():
         )
 
 
+def _ledger_errors(fn):
+    """Preserve the error cause without sending filesystem or provider details to MCP clients."""
+    @wraps(fn)
+    def run(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (sqlite3.Error, DatabaseError) as exc:
+            raise ToolError("Could not access the ledger or market database.") from exc
+        except (OSError, YAMLError, ValueError) as exc:
+            raise ToolError("Could not complete the ledger operation.") from exc
+    return run
+
+
 # ---------- 只读 ----------
 
 @_tool(annotations=_RO)
@@ -149,7 +206,14 @@ def status() -> Dict[str, Any]:
         each carries `alerts`, the user's per-asset alert lines with the
         distance still to go, e.g. "距 price_below 还有 3.2%" — a tracked asset
         with alert lines but no holding row appears as an is_tracking_only row),
-        `total_assets_cny`, `fx` (rate to CNY per non-CNY currency in use), an
+        `total_assets_cny`, `total_assets_valuation_status` (per holding / cash
+        currency / pending_fund:<currency>: ok, cost_fallback, missing_price,
+        missing_fx, excluded, tracking_only or zero_units), and optional
+        `total_assets_excludes` / `total_assets_warning` for omitted assets or
+        unavailable quotes valued at cost. Check these before treating the total
+        as a complete market valuation; ok describes inclusion, not quote freshness
+        (see each holding's is_stale / source_observation).
+        `fx` (rate to CNY per non-CNY currency in use), an
         optional `gold` summary when a gold-per-gram holding exists, and
         `performance` (real-account TWR 30d / YTD / since inception, XIRR, max
         drawdown with peak/trough dates, annualised volatility, return vs the
@@ -164,6 +228,63 @@ def status() -> Dict[str, Any]:
     _check_advisory()
     from openinvest.services.skill_views import build_status_view
     return build_status_view()
+
+
+@_tool(annotations=_RO)
+@_ledger_errors
+def performance() -> dict[str, Any]:
+    """Read account returns, drawdown, volatility, XIRR, benchmark and valuation dates.
+
+    This uses the same ledger replay as `openinvest performance` and reads the
+    existing market cache. Inspect `status`,
+    `data_quality` and `price_basis` before quoting results. An empty or short history
+    returns `insufficient_history`. An uninitialized ledger returns `needs_setup`.
+    """
+    _check_advisory()
+    from openinvest.db.market_store import market_price_snapshot
+    from openinvest.services.account_performance import build_account_performance
+    with read_only_storage(), market_price_snapshot() as prices:
+        return build_account_performance(cached_prices=prices)
+
+
+@_tool(annotations=_RO)
+@_ledger_errors
+def correlate(
+    symbols: Annotated[Optional[list[StrictStr]], Field(
+        max_length=MAX_CORRELATION_SYMBOLS, description="Tickers. Omit to use this ledger's holdings and watchlist.",
+    )] = None,
+    days: Annotated[StrictInt, Field(
+        ge=MIN_CORRELATION_DAYS, le=MAX_CORRELATION_DAYS, description="Calendar days ending today.",
+    )] = DEFAULT_CORRELATION_DAYS,
+) -> dict[str, Any]:
+    """Compare daily returns with a Pearson matrix and an alert for each |r| >= 0.7 pair.
+
+    Includes per-symbol and pairwise sample counts and reasons for missing results.
+    Reads the existing market cache. Each pair needs at least 20 shared
+    return dates. Undefined coefficients are null.
+    """
+    _check_advisory()
+    from openinvest.services.asset_correlation import build_portfolio_correlation
+    with read_only_storage():
+        return build_portfolio_correlation(symbols, days)
+
+
+@_tool(annotations=_RO)
+@_ledger_errors
+def portfolio_brief() -> dict[str, Any]:
+    """Get a compact, offline ledger summary for this account.
+
+    Includes holdings, watchlist, cash and invested allocation drift from strategy
+    targets, discipline counts, recent verdicts and pending work. Valuation uses
+    cached closes and FX with recorded cost as a fallback for missing prices.
+    If the current SQLite WAL is inaccessible, affected pending counts are null
+    and `pending_stale` is true.
+    """
+    _check_advisory()
+    from openinvest.paths import INVEST_ROOT
+    from openinvest.services.agent_brief import build_brief
+    with read_only_storage():
+        return build_brief(INVEST_ROOT, account_view=True)
 
 
 @_tool(annotations=_RO)
@@ -299,6 +420,10 @@ def what_if(
 def rebalance_plan(
     mode: Annotated[Literal["cash_only", "sell_to_rebalance", "hybrid"], Field(description="cash_only: buy underweights with cash above the target cash ratio, never sell. hybrid (default): use that cash first, sell overweights only to cover the shortfall. sell_to_rebalance: sell every overweight back to target and buy underweights with the proceeds plus spare cash.")] = "hybrid",
     band_pct: Annotated[float, Field(description="Drift band in percentage points (default 5): holdings within ±band of target are left alone.", ge=0, le=100)] = 5,
+    target_vol: Annotated[Optional[float], Field(description="Target annual volatility as a fraction (0.10 = 10%). Scales the current portfolio and requires fee_bps.", ge=0)] = None,
+    fee_bps: Annotated[Optional[float], Field(description="Estimated transaction cost per side in basis points, e.g. 10 = 0.1%.", ge=0, lt=10000)] = None,
+    frequency: Literal["daily", "weekly"] = "daily",
+    shrinkage: Annotated[float, Field(description="Fraction of sample covariance shrunk toward its diagonal.", ge=0, le=1)] = 0.0,
 ) -> Dict[str, Any]:
     """Compute a rebalance list against the target allocation in strategy.md:
     what to BUY / SELL, how much, in whole lots, and why. Only produces the
@@ -321,10 +446,41 @@ def rebalance_plan(
         action BUY|SELL|NONE / amount in base currency / units / reason),
         `totals` (cash_after, turnover, n_trades), `unmanaged` holdings,
         `warnings`; or {"status": "error", "error": ...}.
+        With target_vol, the target scales current exposures. Compare risk.theoretical
+        and risk.achievable for the annual volatility before and after projecting the
+        permitted trades, lot sizes, settlement currencies and fees. A configured
+        sell_fee_pct overrides fee_bps for that sale. The result includes the market
+        and account snapshot. Insufficient common observations return coverage details.
     """
     _check_advisory()
     from openinvest.services.rebalance_plan import build_rebalance_plan
-    return build_rebalance_plan(mode=mode, band_pct=band_pct)
+    return build_rebalance_plan(mode=mode, band_pct=band_pct, target_vol=target_vol, fee_bps=fee_bps,
+                                frequency=frequency, shrinkage=shrinkage)
+
+
+@_tool(annotations=_RO)
+def user_action_plan(research_bundle_ref: _ResearchRef = None) -> Dict[str, Any]:
+    """Show the account's current action plan with whole-lot quantities, costs, risk
+    before and after the proposed trades, and plain-language reasons or blockers.
+    This is a preview and places no orders.
+    """
+    _check_advisory()
+    from openinvest.services.action_plan import build_action_plan
+    return build_action_plan(research_bundle_ref=research_bundle_ref)
+
+
+@_tool(annotations=_RO)
+def user_alpha_scoreboard(
+    days: Annotated[int, Field(ge=1, le=3650, description="Decision lookback in calendar days.")] = 90,
+    window_days: Literal[1, 7, 30] = 30,
+) -> Dict[str, Any]:
+    """Compare the net result of following each recommendation, the user's reported
+    or confirmed action, and passive holding over the same window. Read results by
+    evidence level. Missing observations and immature windows carry no implied return.
+    """
+    _check_advisory()
+    from openinvest.services.user_alpha import user_alpha_scorecard
+    return user_alpha_scorecard(days=days, window_days=window_days)
 
 
 @_tool(annotations=_RO)
@@ -354,27 +510,12 @@ def decisions(
     verdict: Annotated[Optional[str], Field(description="Only this verdict, e.g. 'ACCUMULATE', 'HOLD', 'TRIM'.")] = None,
     limit: Annotated[int, Field(description="Max decisions listed, newest first; 0 = all.", ge=0)] = 20,
 ) -> Dict[str, Any]:
-    """Get the unified decision ledger: every committee verdict joined with
-    rule interventions, the user's actual executions or refusals (with
-    reasons), and post-hoc outcome data — plus an adoption-rate summary.
+    """List recommendations with their explicit user feedback, execution evidence and outcomes.
 
-    Answers "how often did I follow the advice", "which recommendations did
-    I skip", and "what did the safety rules rewrite". Read-only. Filter by
-    `symbol` / `verdict` to answer questions about one asset or one kind of
-    call; the list is capped at `limit` (newest first) so a year of history
-    doesn't flood the context — `count` and `summary` still cover every match.
-
-    Args:
-        days: Look-back window in days (default 90).
-        symbol: Only decisions on this ticker (case-insensitive).
-        verdict: Only decisions with this verdict.
-        limit: Max decisions listed (default 20; 0 = all).
-
-    Returns:
-        Object with `count` (all matches), `returned` (listed), `summary`
-        (adoption rate and aggregates over all matches), and `decisions`
-        (newest first; each entry has decision_id, verdict, confidence,
-        intervention, executed flag, matched trades, and outcome).
+    Filters apply to the full summary. The list returns the newest `limit` records
+    (0 for all). Adoption is the share of accepted or partially accepted responses
+    among directional recommendations explicitly accepted, partially accepted or
+    declined. See feedback_counts and execution_evidence_counts for every category.
     """
     _check_advisory()
     from openinvest.core.decision_ledger import decisions_view
@@ -383,7 +524,7 @@ def decisions(
 
 @_tool(annotations=_RO)
 def explain_decision(
-    decision_id: Annotated[str, Field(description="\"<date>/<symbol>\", e.g. \"2026-07-03/GC=F\" — exactly as returned by the decisions tool.")],
+    decision_id: Annotated[str, Field(description="Decision UUID from decisions, or an unambiguous legacy <date>/<symbol>.")],
 ) -> Dict[str, Any]:
     """Get the full reasoning behind one committee verdict: the complete
     4-role debate transcript with the CIO memo, plus the path-probability
@@ -393,8 +534,7 @@ def explain_decision(
     a past decision. Read-only.
 
     Args:
-        decision_id: "<date>/<symbol>", e.g. "2026-07-03/GC=F" — exactly as
-            returned in the `decisions` tool output.
+        decision_id: The identifier returned by `decisions`.
 
     Returns:
         Object with verdict, confidence (the CIO's self-reported number, kept
@@ -458,36 +598,122 @@ def event_history(hours: Annotated[int,Field(ge=1,description="Current qualified
     from openinvest.services.skill_views import build_event_history_view
     return build_event_history_view(hours=hours,limit=limit)
 
+
+@_tool(annotations=_RO)
+def kb_search(
+    query: Annotated[str, Field(description="Search query over the openInvest OKF Knowledge Base Wiki.")],
+    symbols: Annotated[Optional[List[str]], Field(description="Optional asset symbols to boost and filter by.")] = None,
+    role: Annotated[Optional[Literal["macro", "quant", "risk", "cio"]], Field(description="Optional 4-role isolation filter.")] = None,
+    top_k: Annotated[int, Field(ge=1, le=50, description="Maximum number of KB hits to return.")] = 8,
+) -> Dict[str, Any]:
+    """Search the compiled openInvest OKF Knowledge Base Wiki (`memory/kb/`) with optional role isolation."""
+    _check_advisory()
+    from openinvest.services.kb_export import search_kb
+    hits = search_kb(query, symbols=tuple(symbols or ()), role=role, top_k=top_k)
+    return {"status": "ok", "count": len(hits), "hits": hits}
+
+
+@_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
+def kb_ingest_note(
+    title: Annotated[str, Field(description="Page title for the ingested knowledge note.")],
+    content: Annotated[str, Field(description="Markdown body content of the knowledge note.")],
+    doc_type: Annotated[Literal["kb-ticker", "kb-accuracy", "kb-lesson", "kb-report", "kb-theme"], Field(description="OKF document type.")] = "kb-report",
+    symbols: Annotated[Optional[List[str]], Field(description="Optional related asset symbols.")] = None,
+    tags: Annotated[Optional[List[str]], Field(description="Optional tags.")] = None,
+    visibility: Annotated[Literal["public_macro", "public_asset", "private_portfolio"], Field(description="4-role isolation visibility scope.")] = "public_asset",
+    published_at: Optional[str] = None,
+    source_url: str = "",
+) -> Dict[str, Any]:
+    """Ingest a research note, theme brief, or post-mortem lesson into the openInvest OKF Wiki (`memory/kb/`)."""
+    _check_advisory()
+    from openinvest.services.kb_export import ingest_note
+    return ingest_note(
+        title,
+        content,
+        doc_type=doc_type,
+        symbols=tuple(symbols or ()),
+        tags=tuple(tags or ()),
+        visibility=visibility,
+        published_at=published_at,
+        source_url=source_url,
+    )
+
+
+@_tool(annotations=_RO)
+def radar_brief(
+    symbols: Annotated[Optional[List[str]], Field(description="Optional asset symbols to focus and cross-score.")] = None,
+    role: Annotated[Optional[Literal["macro", "quant", "risk", "cio"]], Field(description="Optional 4-role isolation filter.")] = None,
+    window_hours: Annotated[Optional[int], Field(ge=1, le=720, description="Lookback window in hours.")] = None,
+    top_k: Annotated[Optional[int], Field(ge=1, le=50, description="Maximum topics to return.")] = None,
+) -> Dict[str, Any]:
+    """Read deduplicated TrendRadar + calendar.yml hot-topic brief with optional private cross-scoring."""
+    _check_advisory()
+    from openinvest.services.radar_adapter import build_radar_brief
+    return build_radar_brief(
+        symbols=symbols,
+        role=role,
+        window_hours=window_hours,
+        top_k=top_k,
+    )
+
+
+@_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False))
+@_ledger_errors
+def discover_supply_chain(
+    theme: Annotated[str, Field(min_length=1, max_length=200, description="Supply-chain theme to search in SEC filings.")],
+    exclude_watchlist: Annotated[bool, Field(strict=True)] = True,
+    max_candidates: Annotated[int, Field(strict=True, ge=1, le=25)] = 10,
+    as_of: Annotated[Optional[str], Field(
+        description="Eastern filing date (inclusive) or ISO timestamp with a time zone (completed Eastern filing days)."
+    )] = None,
+) -> Dict[str, Any]:
+    """Find US-listed candidates with SEC filing evidence and a handoff to the four-role committee.
+
+    When candidates are found, attempts to append a local audit snapshot to db/supply-chain-discovery.sqlite3.
+    Requires OPENINVEST_SEC_USER_AGENT with an application identifier and a monitored contact email address.
+    """
+    _check_advisory()
+    from openinvest.services.supply_chain_discovery import discover_supply_chain as discover
+
+    return discover(theme, exclude_watchlist=exclude_watchlist, max_candidates=max_candidates, as_of=as_of)
+
+
 @_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
 def record_execution(
-    decision_id: Annotated[str, Field(description="\"<date>/<symbol>\" from the decisions tool output.")],
-    executed: Annotated[bool, Field(description="True if the user acted on the verdict, False if they declined.")],
-    reason: Annotated[Optional[str], Field(description="The user's stated reason (especially when declined).")] = None,
-    trade_ids: Annotated[Optional[List[int]], Field(description="Optional trade record IDs to link explicitly.")] = None,
+    decision_id: Annotated[str, Field(description="Decision UUID, or an unambiguous legacy <date>/<symbol>.")],
+    executed: Annotated[bool, Field(strict=True, description="True for a reported trade. False when the user confirms retaining the position without trading on this decision. For intent alone use record_feedback.")],
+    reason: Optional[str] = None,
+    trade_ids: Annotated[Optional[List[StrictInt | StrictStr]], Field(description="Explicit trades.db IDs or history:<index> references.")] = None,
+    context_id: Optional[str] = None,
+    idempotency_key: Annotated[Optional[str], Field(description="Reuse for retries of this same report.")] = None,
+    fill_status: Optional[FillStatus] = None,
+    plan_ref: Annotated[Optional[str], Field(description="Exact plan_ref from the proposed row shown to the user.")] = None,
+    reported_fills: Annotated[list[ReportedFill] | None, Field(description="User-reported fills in this instrument, as an alternative to linked ledger trade IDs. These record evidence for scoring only.")] = None,
 ) -> Dict[str, Any]:
-    """Record whether the user executed or declined a committee verdict, with
-    their reason. Appends to the execution ledger; idempotent — replaying the
-    same record is a no-op, so retries are safe.
-
-    Call when the user says "I bought it / I didn't buy / I disagree". When
-    they decline, ask one short question for the reason first — this closes
-    the adoption-rate loop that `decisions` reports on.
-
-    Args:
-        decision_id: "<date>/<symbol>" from the `decisions` output.
-        executed: True if the user acted on the verdict, False if declined.
-        reason: The user's stated reason (especially when declined).
-        trade_ids: Optional trade record IDs to link explicitly.
-
-    Returns:
-        The stored execution record, or {"status": "error", "error": ...}.
+    """Record an execution report. Omit fill_status when the extent of the fill is unknown.
+    The ledger derives evidence strength from linked trades. Use record_feedback for intent.
     """
     _check_advisory()
     from openinvest.core.decision_ledger import record_execution as _rec
-    try:
-        return _rec(decision_id, executed, reason=reason, trade_ids=trade_ids)
-    except ValueError as e:
-        return {"status": "error", "error": str(e)}
+    return _rec(decision_id, executed, reason=reason, trade_ids=trade_ids, context_id=context_id,
+                idempotency_key=idempotency_key, fill_status=fill_status, plan_ref=plan_ref, reported_fills=reported_fills)
+
+
+@_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
+def record_feedback(
+    decision_id: Annotated[str, Field(description="Decision UUID, or an unambiguous legacy <date>/<symbol>.")],
+    feedback_status: FeedbackStatus,
+    reason: Optional[FeedbackReason] = None,
+    context_id: Optional[str] = None,
+    display_confirmed: Annotated[Optional[StrictBool], Field(description="Whether display to the user was verified. Omit if unknown.")] = None,
+    idempotency_key: Annotated[Optional[str], Field(description="Reuse for retries. Use a new key for a correction.")] = None,
+    plan_ref: Annotated[Optional[str], Field(description="Exact plan_ref from the proposed row shown to the user.")] = None,
+) -> Dict[str, Any]:
+    """Record the user's response to a recommendation independently of any execution."""
+    _check_advisory()
+    from openinvest.core.decision_ledger import record_feedback as _rec
+    return _rec(decision_id, feedback_status, reason=reason, context_id=context_id,
+                display_confirmed=display_confirmed, idempotency_key=idempotency_key, plan_ref=plan_ref)
 
 
 @_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
@@ -505,6 +731,11 @@ def ingest_event(
     affected_symbols: Annotated[Optional[List[str]], Field(description="yfinance tickers the event materially affects, e.g. ['GC=F'].")] = None,
     entities: Annotated[Optional[List[str]], Field(description="Key entities (countries, companies, central banks), lowercase.")] = None,
     source_snapshot_id: Annotated[Optional[str], Field(description="Exact pending_news source snapshot to bind. Original source fields remain immutable; labels are your interpretation.")] = None,
+    release_comparison: Annotated[ReleaseComparison | None, Field(
+        description="With a normalized claim, copy the reported actual and prior consensus for the same metric, "
+        "period and unit from the source. Include guidance only when the issuer also compares its new and "
+        "previous guidance for the same period. Each quote must contain both original values."
+    )] = None,
 ) -> Dict[str, Any]:
     """Feed a finance news item you (the host agent) found into the event
     ledger, graded and mapped to affected symbols, stored for committee RAG
@@ -545,7 +776,9 @@ def ingest_event(
                            "source": source, "published_at": published_at,
                            "one_line_claim": one_line_claim, "stance": stance, "severity": severity,
                            "event_type": event_type, "affected_symbols": affected_symbols,
-                           "entities": entities,"source_snapshot_id":source_snapshot_id}],
+                           "entities": entities,"source_snapshot_id":source_snapshot_id,
+                           "release_comparison": release_comparison.model_dump(exclude_none=True)
+                           if release_comparison is not None else None}],
                          ingested_by=ingested_by)
 
 
@@ -779,6 +1012,84 @@ def record_existing_position(
                          idempotency_key=idempotency_key)
     except ValueError as e:
         return {"status": "error", "error": str(e)}
+
+
+@_tool(annotations=_MONEY)
+@_ledger_errors
+def delete_holding(
+    symbol: Annotated[StrictStr, Field(min_length=1, max_length=64, description="Exact ticker or its ledger alias.")],
+    confirm: Annotated[StrictBool, Field(description="False previews the row. True authorizes deletion.")],
+    reason: Annotated[Optional[StrictStr], Field(max_length=512, description="Optional private audit note.")] = None,
+    idempotency_key: Annotated[Optional[StrictStr], _IDEM_FIELD] = None,
+) -> dict[str, Any]:
+    """Delete a mis-entered holding row, including one with a positive balance.
+
+    This is a ledger correction. Cash and past trade records are retained. Pending
+    fund orders must be confirmed or cancelled before deletion can succeed.
+    """
+    _check_advisory()
+    from openinvest.core.portfolio_manager import HoldingDeletionError, MemoryNotInitialized
+
+    if type(confirm) is not bool:
+        return {"status": "error", "reason": "confirm_must_be_boolean"}
+    if reason is not None and (not isinstance(reason, str) or len(reason) > 512):
+        return {"status": "error", "reason": "invalid_reason"}
+    try:
+        pm = _pm()
+        if confirm is False:
+            return pm.preview_delete_holding(symbol)
+        return pm.delete_holding(symbol, force=True, source="mcp", reason=reason.strip() if reason else None,
+                                 idempotency_key=idempotency_key)
+    except MemoryNotInitialized:
+        return {"status": "needs_setup", "reason": "ledger_not_initialized"}
+    except HoldingDeletionError as exc:
+        return {"status": "error", "reason": exc.reason}
+
+
+@_tool(annotations=_MONEY)
+@_ledger_errors
+def import_holdings(
+    rows: Annotated[Optional[list[dict[str, Any]]], Field(
+        max_length=MAX_IMPORT_ROWS,
+        description="Holding records with symbol, units and optional avg_cost, cost_currency, kind, unit_label, channel, display_name.",
+    )] = None,
+    csv_text: Annotated[Optional[StrictStr], Field(
+        max_length=MAX_IMPORT_BYTES, description="Pasted comma-separated text with the same column names and a header row.",
+    )] = None,
+    dry_run: Annotated[StrictBool, Field(description="True previews the import. Explicit false commits the import.")] = True,
+    idempotency_key: Annotated[Optional[StrictStr], _IDEM_FIELD] = None,
+) -> dict[str, Any]:
+    """Preview or add existing positions using exactly one of rows or literal CSV text.
+
+    Input is limited to 500 rows and 256 KiB of UTF-8. The preview shows proposed
+    additions, conflicts with existing or repeated symbols and row validation errors.
+    A valid confirmed import adds only missing symbols and preserves cash. Validation
+    errors reject the entire write. File and URL arguments are unsupported.
+    """
+    _check_advisory()
+    from openinvest.core.portfolio_manager import MemoryNotInitialized
+    from openinvest.services.holdings_import import HoldingsInputError, commit_parsed, parse_import_rows
+
+    if type(dry_run) is not bool:
+        return {"status": "error", "reason": "dry_run_must_be_boolean", "committed": False}
+    try:
+        parsed, errors = parse_import_rows(rows, csv_text)
+    except HoldingsInputError as exc:
+        return {"status": "error", "reason": str(exc), "committed": False}
+    try:
+        pm = _pm()
+    except MemoryNotInitialized:
+        return {"status": "needs_setup", "reason": "ledger_not_initialized", "committed": False, "errors": errors}
+
+    preview = dry_run or bool(errors)
+    summary = commit_parsed(pm, parsed, dry_run=preview, idempotency_key=idempotency_key)
+    if summary.get("status") == "duplicate":
+        return {**summary, "committed": False, "dry_run": dry_run}
+    return {
+        "status": "validation_failed" if errors else ("preview" if dry_run else "ok"),
+        "dry_run": dry_run, "committed": not preview, "errors": errors,
+        **{key: summary[key] for key in ("added_rows", "added_holdings", "skipped_holdings")},
+    }
 
 
 @_tool(annotations=_MONEY)
@@ -1153,11 +1464,26 @@ _STRAT_W = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotent
 
 
 @_tool(annotations=_STRAT_W)
+def confirm_position_limits(
+    symbol: str, held_units: float, sellable_units: float, lot_size: int, currency: str,
+    kind: Literal["equity", "etf"], observed_at: datetime,
+) -> Dict[str, Any]:
+    """Confirm the held and sellable shares, shares per lot, currency and timestamp
+    actually shown by the broker. The quantity must match this ledger. Explicit zero
+    can confirm a tracked stock or ETF has no position. Cash and fills are untouched.
+    """
+    _check_advisory()
+    return _pm().confirm_position_limits(symbol, held_units=held_units, sellable_units=sellable_units,
+                                         lot_size=lot_size, currency=currency, kind=kind, observed_at=observed_at)
+
+
+@_tool(annotations=_STRAT_W)
 def set_allocations(
     target_allocation_stock: Annotated[Optional[float], Field(description="Stock weight in [0, 1], e.g. 0.7. Pass together with target_allocation_cash (they must sum to ~1.0); omit both to leave the stock/cash split unchanged.", ge=0, le=1)] = None,
     target_allocation_cash: Annotated[Optional[float], Field(description="Cash weight in [0, 1], e.g. 0.3. Pass together with target_allocation_stock; omit both to leave the split unchanged.", ge=0, le=1)] = None,
     target_pcts: Annotated[Optional[Dict[str, Optional[float]]], Field(description="Per-asset target weights as {symbol: fraction of total assets in [0, 1]}, e.g. {'510300.SS': 0.3, 'GC=F': 0.2}. Symbols must already be tracked (see track_asset). A null value clears that asset's target (back to an equal split). The weights must sum to <= target_allocation_stock (the new one if you pass it in the same call).")] = None,
     alerts: Annotated[Optional[Dict[str, Optional[Dict[str, Optional[float]]]]], Field(description="Per-asset alert lines as {symbol: {rule: value}}, rule in price_above / price_below / day_drop_pct / day_rise_pct / drawdown_from_cost_pct, e.g. {'GC=F': {'price_below': 900, 'day_drop_pct': 2}}. Rules you name overwrite, a null rule value clears just that rule, rules you don't mention stay; a null for the whole symbol clears all its alerts. Symbols must already be tracked. *_pct values are percentage points (3 = 3%), unlike target_pct. Alerts are only delivered when INVEST_EVENT_ALERT=1 is set on the server.")] = None,
+    action_plan_policy: Annotated[Optional[ActionPlanPolicy], Field(description="Replace the action plan limits and confirmed all-in proportional fee schedule. Use the user's stated constraints and exact tickers.")] = None,
 ) -> Dict[str, Any]:
     """Update the strategy's target allocation: the stock/cash ratio and/or
     the per-asset target weights that `rebalance_plan` reads, and/or the
@@ -1185,7 +1511,7 @@ def set_allocations(
     from openinvest.services import strategy_write as svc
     try:
         return svc.set_allocations(target_allocation_stock, target_allocation_cash,
-                                   target_pcts=target_pcts, alerts=alerts)
+                                   target_pcts=target_pcts, alerts=alerts, action_plan_policy=action_plan_policy)
     except ValueError as e:
         return {"status": "error", "error": str(e)}
 
@@ -1266,9 +1592,11 @@ def track_asset(
 def untrack_asset(
     symbol: Annotated[str, Field(description="yfinance ticker currently in the tracked list.")],
 ) -> Dict[str, Any]:
-    """Remove a symbol from the tracked-asset list — the committee and DCA
-    jobs stop covering it. Holdings and trade history are untouched; schema
-    validation guarantees at least one tracked asset remains.
+    """Remove a symbol from committee coverage. The tracked-asset list can be empty.
+
+    DCA uses ``auto_dca_symbols``. To stop DCA for the symbol, also remove it
+    from that list if configured there. This tool preserves holdings and trade
+    history.
 
     Args:
         symbol: yfinance ticker currently in the tracked list.
@@ -1306,6 +1634,7 @@ def prepare_committee(
     symbol: Annotated[str, Field(description="A symbol already in strategy target_assets, e.g. 'GC=F', 'NDQ.AX'.")],
     provider: Annotated[str, Field(description="Actual reasoning host, needed to scope learned evidence.")] = "agent",
     model: Annotated[str, Field(description="Actual model or fixed role-model composition; unknown disables model-specific prior insights.")] = "",
+    research_bundle_ref: _ResearchRef = None,
 ) -> Dict[str, Any]:
     """Step 1 of the agent-run committee (Coordinator path): get everything YOU
     need to play the 4 roles yourself — no backend LLM key involved.
@@ -1324,7 +1653,8 @@ def prepare_committee(
     _check_advisory()
     from mcp.server.fastmcp.exceptions import ToolError
     from openinvest.core.committee_runner import prepare_committee_brief
-    out = prepare_committee_brief(symbol, provider=provider, model=model) if model else prepare_committee_brief(symbol)
+    out = prepare_committee_brief(symbol, provider=provider if model else "agent", model=model,
+                                  research_bundle_ref=research_bundle_ref)
     if out.get("status") == "error":
         raise ToolError(f"{out.get('error')} {out.get('hint', '')}".strip())
     return json.loads(json.dumps(out, ensure_ascii=False, default=str))
@@ -1354,8 +1684,6 @@ def submit_committee(
         "transcript" = no recent prepare found, facts were read from your text).
     """
     _check_advisory()
-    from datetime import datetime
-
     from mcp.server.fastmcp.exceptions import ToolError
     from openinvest.core.committee_runner import save_committee_transcript
     from openinvest.core.decision_ledger import llm_failure_reason, parse_committee_file
@@ -1369,12 +1697,13 @@ def submit_committee(
     from pathlib import Path
     parsed = parse_committee_file(Path(res["saved"])) or {}
     reason = llm_failure_reason(parsed)
+    from openinvest.core.holder_direction import public_verdict
     return {
-        "decision_id": f"{res.get('decision_date') or datetime.now().strftime('%Y-%m-%d')}/{symbol}",
-        "verdict": json.loads(json.dumps(res["verdict"], default=str)),
+        "decision_id": res["decision_id"],
+        "verdict": json.loads(json.dumps(public_verdict(res["verdict"],current=res.get('current_direction_valid',True)), default=str)),
         "saved": res["saved"],
-        "evidence_id": res.get("decision_id"),
-        "context_id": res.get("context_id"),
+        "evidence_id": res["decision_id"],
+        "context_id": res["context_id"],
         "replayed": res.get("replayed", False),
         "response_type": res.get("response_type", "new_decision"),
         "current_advice_valid": res.get("current_advice_valid", False),
@@ -1395,6 +1724,7 @@ async def run_committee(
     force: Annotated[bool, Field(description="Re-run even if a verdict already exists for today.")] = False,
     max_rounds: Annotated[int, Field(description="Cross-challenge debate rounds.", ge=1)] = 1,
     ctx: Optional[Context] = None,
+    research_bundle_ref: _ResearchRef = None,
 ) -> Dict[str, Any]:
     """Run the 4-role LLM investment committee on a symbol (Direct path):
     Macro Strategist, Quant Analyst, and Risk Officer debate from isolated
@@ -1431,29 +1761,42 @@ async def run_committee(
     """
     import json
     from mcp.server.fastmcp.exceptions import ToolError
-    from openinvest.core.decision_ledger import is_unclear, llm_failure_reason, parse_committee_file
+    from openinvest.core.decision_ledger import (
+        is_unclear, llm_failure_reason, parse_committee_file, parse_committee_text, research_receipt,
+    )
     from openinvest.core.memory_store import MemoryStore
     from openinvest.jobs.review_calc import confidence_display
     from openinvest.jobs.verdict_review import load_confidence_lookup
     from datetime import datetime
 
-    if not force:
+    advisory = is_advisory_mode()
+    try:
+        require_research_account(research_bundle_ref)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    if not force and not advisory:
         today = datetime.now().strftime("%Y-%m-%d")
         safe = safe_symbol(symbol)
         cached = MemoryStore().root / ".committee" / today / f"{safe}.md"
-        parsed = parse_committee_file(cached)
+        cached_text = cached.read_text(encoding="utf-8") if cached.exists() else None
+        parsed = parse_committee_text(cached_text) if cached_text is not None else None
         # CIO 没出裁决（UNCLEAR）的记录不当缓存，直接重跑；部分角色失败的照常命中但带 degraded
         # （单个角色持续失败时不至于每次调用都重跑整轮委员会）
         from openinvest.core.decision_evidence import current_decision
         from openinvest.utils.llm import get_llm_config_safe
-        if parsed and not is_unclear(parsed) and current_decision(MemoryStore().root, parsed.get("input_health", {}), symbol,
-                                                                  verdict=parsed, expected_model=get_llm_config_safe()[2], transcript=cached.read_text(encoding="utf-8")):
-            return {"cached": True, "decision_id": f"{today}/{symbol}",
+        if parsed and not is_unclear(parsed) and current_decision(
+            MemoryStore().root, parsed.get("input_health", {}), symbol, verdict=parsed,
+            expected_model=get_llm_config_safe()[2], transcript=cached_text,
+            expected_research_bundle_ref=research_bundle_ref,
+        ):
+            return {"cached": True, "decision_id": parsed["input_health"]["decision_id"],
+                    "context_id": parsed["input_health"]["context_id"],
                     **{k: parsed[k] for k in ("verdict", "confidence", "alloc_cny", "alloc_currency")},
                     "confidence_lookup": confidence_display(parsed, load_confidence_lookup(),
                                                             with_raw=False),
                     # 与 CLI 同款：缓存命中也带 memo 与 Input Health，agent 不必再 explain_decision
                     "cio_memo": parsed["cio_memo"], "input_health": parsed["input_health"],
+                    **research_receipt(parsed["input_health"]),
                     **({"degraded": llm_failure_reason(parsed)} if llm_failure_reason(parsed) else {})}
 
     from openinvest.core.committee_runner import run_committee_session
@@ -1491,21 +1834,26 @@ async def run_committee(
     # 隐式串行，去掉它会暴露并发写，同 #233-3）；要并行再换成按 symbol 分锁
     async with _COMMITTEE_LOCK:
         out = await anyio.to_thread.run_sync(lambda: run_committee_session(
-            symbols=[symbol], max_debate_rounds=max_rounds, progress_callback=_on_phase))
+            symbols=[symbol], max_debate_rounds=max_rounds, progress_callback=_on_phase,
+            research_bundle_ref=research_bundle_ref))
     res = (out.get("asset_committees") or {}).get(symbol) or {}
+    from openinvest.core.holder_direction import current_public_verdict
     v = res.get("verdict") if isinstance(res, dict) else None
-    today = datetime.now().strftime("%Y-%m-%d")
-    failure = llm_failure_reason(
-        parse_committee_file(MemoryStore().root / ".committee" / today / f"{safe_symbol(symbol)}.md")
-        or ({"verdict": str(v.get("verdict") or "").upper()} if isinstance(v, dict) else None))
-    if failure and isinstance(v, dict) and str(v.get("verdict") or "").upper() == "UNCLEAR":
+    if not isinstance(v, dict):
+        raise ToolError(res.get("error") or "Committee returned no verdict")
+    failure = llm_failure_reason({"verdict": v["verdict"], "input_health": res.get("input_health")})
+    if failure and v["verdict"] == "UNCLEAR":
         # 没有裁决可给：报错而不是返回一个 UNCLEAR"结果"（2026-10-09 Codex 实测 402 时 isError=false）
         raise ToolError(f"委员会没跑成：{failure}。多半是后端 LLM 调用失败（key / 额度 / 参数），"
                         f"先跑 doctor；失败记录已存档但不会当缓存，修好后直接重跑。")
+    if not advisory and not (v.get("decision_id") and v.get("context_id")):
+        raise ToolError("Committee verdict lacks its persisted decision_id or context_id")
     return {
         "cached": False,
-        "decision_id": f"{today}/{symbol}",
-        "verdict": json.loads(json.dumps(v if v is not None else res, default=str)),
+        "decision_id": v.get("decision_id"),
+        "context_id": v.get("context_id"),
+        **research_receipt(res.get("input_health", {})),
+        "verdict": json.loads(json.dumps(current_public_verdict(MemoryStore().root, symbol, v) if isinstance(v,dict) else res, default=str)),
         "confidence_lookup": (confidence_display(v, load_confidence_lookup(), with_raw=False)
                               if isinstance(v, dict) else None),
         # 有角色没产出但 CIO 仍给了（被强制的）HOLD：照给，但必须让 agent 看见并转告用户
@@ -1721,16 +2069,42 @@ def _apply_scope(scope: str) -> None:
             mcp.remove_tool(t.name)
 
 
+def _claim_stdout_for_jsonrpc():
+    """stdio 模式下 fd 1 只许走 JSON-RPC：复制一份真 stdout 留给 transport，再把 fd 1 指到 stderr。
+
+    业务代码里散着 print（exchange_fee 的 "🔄 [yfinance] Refreshing ..." 等），C 扩展和继承 stdout 的
+    子进程也会写 fd 1——这些字节进了 JSON-RPC 通道，宿主逐行解析：单独成行时报错丢弃，偶尔粘在真回包
+    前面，整行连同回包一起被丢，调用干等到宿主超时（2026-10-27 Hermes 上 submit_committee /
+    prepare_committee 各卡满 1200s）。在 fd 层改道一次兜住所有来源，不去逐个改 print。
+
+    stdout 没有真 fd（被测试框架替换等）时返回 None，调用方退回 FastMCP 默认 transport。
+    """
+    import os
+    import sys
+
+    try:
+        out_fd, err_fd = sys.stdout.fileno(), sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+    sys.stdout.flush()
+    proto = os.fdopen(os.dup(out_fd), "wb")
+    os.dup2(err_fd, out_fd)
+    return proto
+
+
+async def _run_stdio(proto) -> None:
+    """同 FastMCP.run_stdio_async，只是 transport 写 `_claim_stdout_for_jsonrpc` 留下的那份真 stdout。"""
+    from io import TextIOWrapper
+
+    import anyio
+    from mcp.server.stdio import stdio_server
+
+    out = anyio.wrap_file(TextIOWrapper(proto, encoding="utf-8"))
+    async with stdio_server(stdout=out) as (read_stream, write_stream):
+        await mcp._mcp_server.run(read_stream, write_stream, mcp._mcp_server.create_initialization_options())
+
+
 DASHBOARD_APP_URI = "ui://openinvest/dashboard.html"
-DASHBOARD_PANE_META = {
-    "ui": {"resourceUri": DASHBOARD_APP_URI},
-    "com.google.antigravity/ui": {
-        "entrypoints": [
-            {"type": "aux_pane", "title": "openInvest"},
-            {"type": "global", "title": "openInvest"},
-        ]
-    },
-}
 
 
 @mcp.resource(
@@ -1740,41 +2114,36 @@ DASHBOARD_PANE_META = {
     meta={"ui": {"prefersBorder": False}},
 )
 def dashboard_html() -> str:
-    """Self-contained interactive MCP App dashboard for portfolio, decisions, and ledger."""
+    """Return the static app shell without any account data."""
     from pathlib import Path
+
     return Path(__file__).with_name("dashboard_app.html").read_text(encoding="utf-8")
 
 
-@_tool(name="open_dashboard", title="openInvest Dashboard", annotations=_RO, meta=DASHBOARD_PANE_META)
-def open_dashboard(days: int = 30) -> Any:
-    """Open the interactive openInvest dashboard (portfolio, recent decisions, and ledger).
-
-    Args:
-        days: Lookback window in days for recent decisions and ledger entries (default 30).
-    """
+@_tool(
+    annotations=_RO,
+    title="openInvest Dashboard",
+    meta={
+        "ui": {"resourceUri": DASHBOARD_APP_URI},
+        "com.google.antigravity/ui": {"entrypoints": [{"type": "aux_pane", "title": "openInvest"},
+                                                    {"type": "global", "title": "openInvest"}]},
+    },
+)
+def open_dashboard(
+    days: Annotated[int, Field(ge=1, le=3650, description="History lookback in calendar days.")] = 30,
+) -> Any:
+    """Show current positions, cash and up to 30 recent historical decisions and ledger entries."""
     _check_advisory()
-    import json
     from mcp.types import CallToolResult, TextContent
-    from openinvest.services.skill_views import build_status_view
+    from openinvest.services.skill_views import build_dashboard_view
 
-    status_data = build_status_view()
-    pm = _pm()
-    recent_decisions = pm.store.list_decisions(days=days, limit=30)
-    recent_history = pm.store.read_history(limit=30)
-
-    payload: Dict[str, Any] = {
-        "total_assets_cny": status_data.get("total_assets_cny"),
-        "cash": status_data.get("cash", {}),
-        "all_holdings": status_data.get("all_holdings", []),
-        "performance": status_data.get("performance", {}),
-        "decisions": recent_decisions,
-        "history": recent_history,
-    }
+    payload = build_dashboard_view(days)
     summary = {
         "total_assets_cny": payload["total_assets_cny"],
-        "holdings_count": len([h for h in payload["all_holdings"] if not h.get("is_tracking_only")]),
-        "decisions_count": len(recent_decisions),
-        "history_count": len(recent_history),
+        "holdings_count": len(payload["all_holdings"]),
+        "decisions_count": len(payload["decisions"]),
+        "history_count": len(payload["history"]),
+        "notices": payload["notices"],
     }
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(summary, ensure_ascii=False))],
@@ -1797,9 +2166,15 @@ def main() -> None:
     if args.http:
         _serve_http()  # hub 上常驻的服务：调度器由 hub 自己的 daemon 管，不内嵌
     else:
+        proto = _claim_stdout_for_jsonrpc()
         if scope not in ("ledger","automation"):
             _start_embedded_scheduler()
-        mcp.run()  # stdio transport
+        if proto is None:
+            mcp.run()  # stdio transport
+        else:
+            import anyio
+
+            anyio.run(_run_stdio, proto)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 ---
 name: invest-backup
-version: 0.3.2 # x-release-please-version
+version: 0.3.3 # x-release-please-version
 description: Back up / restore openInvest's local state — memory/ (holdings, strategy, user profile, committee records, dream logs) + db/ (trade ledger, job run history, market-data cache) + .env (SMTP/API credentials) + user_profile.json. All of this data is .gitignore'd with no historical versions in git, so a single accidental overwrite (e.g. slipping and running some one-off migration/init script) means real data loss — no git revert available. **Proactive trigger scenarios** — "backup invest data / 备份一下 openInvest 的数据", "my holdings/strategy look wiped / 我的持仓/策略好像被清空了", "invest data is lost / invest 数据丢了", "restore invest backup / 恢复一下 invest 的备份", before any reinstall/migration of the openInvest deployment on this machine, or right before running an unfamiliar migration/init script (back up first, then act).
 platforms: [linux, macos]
 metadata:
@@ -35,6 +35,17 @@ openInvest's real data (holdings/strategy/user profile/committee records under `
 - **restore**: unpacks a zip back into the data directory. **By default it refuses to overwrite a `portfolio.md` that already contains real holdings/cash** (same criterion as the 2026-05-10 incident defense in `lifecycle_cmds.py:_write_v2_portfolio`: cash > 0 in any currency, or non-empty holdings, counts as real data) — to confirm the overwrite you must explicitly pass `--force`. With or without `--force`, the current state is automatically backed up before restoring, so the operation itself is reversible. **Stop the scheduler and any web / MCP process first**: running processes hold open SQLite connections and the old `-shm` for the live databases, and restore overwrites `trades.db` (and possibly its `-wal`) underneath them — restoring over a live database is not safe.
 - **`backup` is safe to run while the scheduler is running** (`restore` is not — see above). It first flushes (checkpoints) the WAL of the SQLite databases into their main files, and any `*.db-wal` that could not be flushed is packed too — trades that exist only in the write-ahead log are not lost. (Backends older than this behaviour skip the flush with a warning on stderr; the `*.db-wal` files are still packed.)
 - **list**: lists existing backups, newest first, with sizes — both manual `openinvest-backup-*.zip` and the backend's daily automatic `auto_*.zip` (scheduler job `backup`, 03:30 Asia/Shanghai, keeps the latest 14; no `.backtest*` on weekdays, Sunday's `auto_*_full.zip` includes it; `restore` accepts either).
+
+## Backup privacy
+
+Treat ZIP files as private. They contain holdings and may include API or SMTP
+credentials from `.env`. Anyone able to read an archive can open it without a password.
+On POSIX filesystems, new archives and backup directories default to owner-only access,
+including on the legacy path. Existing directory permissions remain unchanged.
+
+Keep backups on a private disk. Ask before sharing an archive and explain which
+financial data and credentials it contains and who will receive it. Restore only
+a trusted archive after confirming the source and any data that would be overwritten.
 
 ## What is not included
 

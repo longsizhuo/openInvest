@@ -181,7 +181,7 @@ container holding the app. Specify either width or maxWidth, and either height o
               <th>Name</th>
               <th>Units</th>
               <th>Avg Cost</th>
-              <th>Live</th>
+              <th>Price</th>
               <th>PnL</th>
             </tr>
           </thead>
@@ -191,8 +191,8 @@ container holding the app. Specify either width or maxWidth, and either height o
                   <td>${mt(m.display_name||m.symbol)}</td>
                   <td class="num">${Fr(m.units,4)} ${mt(m.unit_label||"")}</td>
                   <td class="num">${Fr(m.avg_cost,4)} ${mt(m.cost_currency||"")}</td>
-                  <td class="num">${Fr(m.live_price,4)}</td>
-                  <td class="num ${f}">${z_(m.pnl_pct)}</td>
+                  <td class="num">${Fr(m.current_price,4)} ${mt(m.currency||m.cost_currency||"")}${m.is_stale?" (stale)":""}${m.is_reference?" (reference)":""}</td>
+                  <td class="num ${f}">${z_(m.pnl_pct==null?null:m.pnl_pct/100)}</td>
                 </tr>`}).join("")||'<tr><td colspan="6" class="empty">No holdings</td></tr>'}
           </tbody>
         </table>
@@ -203,7 +203,7 @@ container holding the app. Specify either width or maxWidth, and either height o
             <tr>
               <th>Date</th>
               <th>Symbol</th>
-              <th>Verdict</th>
+              <th>Historical verdict</th>
               <th>Confidence</th>
             </tr>
           </thead>
@@ -250,9 +250,11 @@ container holding the app. Specify either width or maxWidth, and either height o
         </div>
       </div>
 
+      ${(e.notices||[]).map(message=>`<div class="sub" role="status">${mt(message)}</div>`).join("")}
+
       <div class="kpis">
         <div class="card">
-          <div class="label">Total Assets (CNY)</div>
+          <div class="label">Total assets (CNY)</div>
           <div class="val">\xA5${Fr(e.total_assets_cny,2)}</div>
         </div>
         <div class="card">
@@ -273,7 +275,7 @@ container holding the app. Specify either width or maxWidth, and either height o
 
       ${l}
     </div>
-  `,document.querySelectorAll(".tab").forEach(m=>{m.addEventListener("click",()=>{ho=m.dataset.tab,im(w_)})});let d=document.getElementById("refreshBtn");d&&d.addEventListener("click",async()=>{d.textContent="Refreshing...";try{let m=await go.callServerTool({name:"open_dashboard",arguments:{}});m?.structuredContent&&im(m.structuredContent)}finally{d.textContent="Refresh"}})}go.ontoolinput=()=>im(w_);go.ontoolresult=e=>{im(e?.structuredContent||null)};go.onhostcontextchanged=e=>{e.theme&&y_(e.theme),e.styles?.variables&&$_(e.styles.variables)};async function NC(){await go.connect();let e=go.getHostContext();e?.theme&&y_(e.theme),e?.styles?.variables&&$_(e.styles.variables)}NC()});export default jC();
+  `,document.querySelectorAll(".tab").forEach(m=>{m.addEventListener("click",()=>{ho=m.dataset.tab,im(w_)})});let d=document.getElementById("refreshBtn");d&&d.addEventListener("click",async()=>{d.textContent="Refreshing...";try{let m=await go.callServerTool({name:"open_dashboard",arguments:{days:e.days??30}});m?.structuredContent&&im(m.structuredContent)}finally{d.textContent="Refresh"}})}go.ontoolinput=()=>im(w_);go.ontoolresult=e=>{im(e?.structuredContent||null)};go.onhostcontextchanged=e=>{e.theme&&y_(e.theme),e.styles?.variables&&$_(e.styles.variables)};async function NC(){await go.connect();let e=go.getHostContext();e?.theme&&y_(e.theme),e?.styles?.variables&&$_(e.styles.variables)}NC()});export default jC();
 /*! Bundled license information:
 
 @modelcontextprotocol/client/dist/src-CeKsbNLO.mjs:

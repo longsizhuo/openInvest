@@ -1,72 +1,73 @@
 # openInvest — agent install guide (llms-install.md)
 
-Everything ships on PyPI; no cloning, no venv setup. Only prerequisite: [`uv`](https://docs.astral.sh/uv/)
-(`curl -LsSf https://astral.sh/uv/install.sh | sh`).
+## Recommended: Hosted MCP (Zero Local Setup)
 
-**Do not clone the repository to use openInvest.** If you clone it for development, do not put the clone
-in `~/openInvest`: that is the default data directory, and `init` refuses to write a new ledger into a git
-checkout. Keep the clone elsewhere, or point `INVEST_HOME` at a separate data directory.
+Use the official Hosted MCP over **Streamable HTTP** — no local Python, `uv`, or LLM API keys required:
 
-## Install as MCP server (recommended)
-
-Register the stdio MCP server with the user's data directory:
-
-```bash
-claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest mcp
+```text
+https://openinvest.involutionhell.com/mcp
 ```
 
-For other MCP clients, the server command is: `uvx openinvest mcp`
-with env `INVEST_HOME=<data dir>` (defaults to `~/openInvest`).
-
-## First-time setup
-
-Run the interactive onboarding (creates portfolio/config under `INVEST_HOME`):
+1. Open [Connect MCP](https://openinvest.involutionhell.com/connect/) and sign in with Google or GitHub.
+2. Add the Streamable HTTP endpoint to the user's client and complete OAuth authorization:
 
 ```bash
-INVEST_HOME=~/openInvest uvx openinvest init
+# Claude Code (then run /mcp to sign in)
+claude mcp add --transport http openinvest https://openinvest.involutionhell.com/mcp
+
+# Codex (complete browser OAuth when prompted)
+codex mcp add openinvest --url https://openinvest.involutionhell.com/mcp
 ```
 
-Agents can pipe answers instead: `uvx openinvest init --from-stdin` with a JSON object
-nested under `profile` (and optional `env`), e.g.
+Only if Codex authorization has not completed automatically, run:
+
+```bash
+codex mcp login openinvest --scopes invest:read,invest:write,invest:analyze,offline_access
+```
+
+For Cursor or any generic Streamable HTTP MCP client:
 
 ```json
-{"profile": {"name": "...", "risk_tolerance": "Balanced",
-             "holdings_description": "<user's own words>",
-             "current_assets": {"cash_cny": 0, "aud_cash": 0}},
- "env": {"LLM_API_KEY": ""}}
+{
+  "mcpServers": {
+    "openinvest": {
+      "url": "https://openinvest.involutionhell.com/mcp"
+    }
+  }
+}
 ```
 
-Without an LLM key only `current_assets` cash is recorded. A payload without the top-level
-`"profile"` object is rejected with `status: "error"` and the expected shape.
+For Hermes (`config.yaml`):
 
-Positions the user already held before onboarding, and that `uvx openinvest status` does not
-list yet, are recorded with
-`uvx openinvest buy --symbol S --units N --price P [-c CCY] --existing-position`
-(MCP: the `record_existing_position` tool). This does not deduct cash; a plain `buy`
-is a new purchase paid from the recorded cash. Never re-add a symbol `status` already lists
-(it would be counted twice). An MCP server older than that tool answers
-`Unknown tool: record_existing_position` — use the CLI form or upgrade; do not fall back to `buy`.
+```yaml
+mcp_servers:
+  openinvest:
+    url: https://openinvest.involutionhell.com/mcp
+    auth: oauth
+```
 
-Verify health:
+For clients without OAuth support, create a personal access token at `https://openinvest.involutionhell.com/account/?view=settings` and pass `Authorization: Bearer <token>`. Full client instructions (including ChatGPT): https://openinvest.involutionhell.com/docs/hosted-mcp (ZH: https://openinvest.involutionhell.com/docs/zh/hosted-mcp).
+
+### First-Time Setup After Connecting
+
+1. Call `doctor` (and `ledger_settings` if needed). A `needs_setup` result is normal for a new account.
+2. Confirm the user's base currency before initializing the ledger. Risk tolerance, tracked assets, and holdings can be added later.
+3. Record positions the user already held before onboarding with `record_existing_position` (does not deduct cash; `buy` is for a new purchase paid from cash). Never re-add a symbol already listed in `status`.
+4. If the client already has a working `openinvest` connection, reuse it — do not register a duplicate connection or overwrite a local/private server.
+
+---
+
+## Optional: Local Self-Hosted Deployment
+
+Only use local deployment if the user explicitly wants an offline, self-managed ledger on their own machine. Prerequisite: [`uv`](https://docs.astral.sh/uv/). Do not clone the repository into `~/openInvest` (that is the default data directory).
 
 ```bash
+# Register local stdio MCP server
+claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest mcp
+
+# Initialize local ledger and verify
+INVEST_HOME=~/openInvest uvx openinvest init
 INVEST_HOME=~/openInvest uvx openinvest doctor
 ```
 
-`status: "ready"` means done. Any failing check comes with a `hint` field explaining the fix.
-
-## Optional
-
-- `DEEPSEEK_API_KEY` in `$INVEST_HOME/.env` — only needed for the *Direct* committee path
-  (`run_committee` tool). Read tools and portfolio tools work without any API key.
-- Update later: `uvx --refresh openinvest doctor`
-
-No daemon, no ports: the MCP client spawns the process per session over stdio.
-
-**Remote (hub-and-spoke, BETA)**: if the user has a central hub running `openinvest-mcp --http`
-(streamable-HTTP on the hub, see `docs/wiki/08-deployment.md` §9), register over HTTP instead:
-
-```bash
-claude mcp add --transport http openinvest https://<hub-domain>/mcp \
-    --header "Authorization: Bearer $INVEST_API_TOKEN"
-```
+Agents can initialize non-interactively via `uvx openinvest init --from-stdin` with a JSON object nested under `"profile"` (and optional `"env"`). Full self-hosting docs: `docs/QUICK_START.md`.

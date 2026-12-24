@@ -196,13 +196,27 @@ def test_news_mail_does_not_publish_unverified_units_or_cost(tmp_path, monkeypat
     assert '900' not in text and 'pnl=' not in text and '尚待核对' in text
 
 
-def test_old_queued_news_loses_account_numbers_but_retains_market_alert(tmp_path,monkeypatch):
+def _store_reviewed_risk(box, event):
+    from openinvest.db.event_store import EventStore
+    from openinvest.services.source_reporting import event_review_id, event_review_payload
+    from tests.test_evidence_eligibility import approve
+
+    database = EventStore(str(box.store.data_root / "db/events.db"))
+    try:
+        database.upsert_event({**event, "ts": NOW.isoformat()})
+        stored = database.get_event(event["event_id"], purpose="audit")
+        assert stored["_version_id"] == event["_version_id"]
+        approve(box.store.data_root, event_review_id(stored, []), event_review_payload(stored, []))
+    finally:
+        database.conn.close()
+
+
+def test_old_queued_news_loses_account_numbers_but_retains_market_alert(tmp_path):
     from openinvest.services.notification_outbox import NotificationOutbox
     box=NotificationOutbox(MemoryStore(tmp_path/'memory'))
     event={'event_id':'synthetic','_version_id':1,'stance':'risk','severity':'high',
            'affected_symbols':['SYNTHETIC'],'one_line_claim':'Observed market risk','sources':[]}
-    monkeypatch.setattr('openinvest.db.event_store.EventStore',lambda *args:SimpleNamespace(
-        get_event=lambda eid:{'_version_id':1},conn=SimpleNamespace(close=lambda:None)))
+    _store_reviewed_risk(box, event)
     original=box.enqueue('old-news',{'subject':'old','plain':'units=900 pnl=+25.00%',
         'html':'units=900 pnl=+25.00%','discord':'risk','events':[event]},category='market_risk',policy='decision',now=NOW)
     sent=[]
@@ -216,13 +230,12 @@ def test_old_queued_news_loses_account_numbers_but_retains_market_alert(tmp_path
 
 
 @pytest.mark.parametrize('email_phase',['accepted','unknown'])
-def test_sanitizing_old_news_does_not_resend_confirmed_or_unknown_email(tmp_path,monkeypatch,email_phase):
+def test_sanitizing_old_news_does_not_resend_confirmed_or_unknown_email(tmp_path,email_phase):
     from openinvest.services.notification_outbox import NotificationOutbox
     box=NotificationOutbox(MemoryStore(tmp_path/'memory'))
     event={'event_id':'synthetic','_version_id':1,'stance':'risk','severity':'high',
            'affected_symbols':['SYNTHETIC'],'one_line_claim':'market risk','sources':[]}
-    monkeypatch.setattr('openinvest.db.event_store.EventStore',lambda *args:SimpleNamespace(
-        get_event=lambda eid:{'_version_id':1},conn=SimpleNamespace(close=lambda:None)))
+    _store_reviewed_risk(box, event)
     parent=box.enqueue('legacy',{'subject':'old','plain':'units=900','html':'units=900',
         'discord':'risk','events':[event]},category='market_risk',policy='decision',now=NOW)
     with box.connection() as db:
@@ -231,3 +244,60 @@ def test_sanitizing_old_news_does_not_resend_confirmed_or_unknown_email(tmp_path
     box.flush(now=NOW,sender=lambda channel,payload:sent.append(channel) or True)
     box.flush(now=NOW,sender=lambda channel,payload:sent.append(channel) or True)
     assert sent==['discord']
+
+
+def test_opportunity_subscription_shares_budget_and_keeps_legacy_risk_only(tmp_path):
+    store = MemoryStore(tmp_path/'memory')
+    payload = {'opportunity_review': True, 'cooldown': {'domain': 'weekly-rise'},
+               'events': [{'stance':'opportunity', 'event_type':'price_action',
+                           'entities':['proactive_opportunity_review'], '_backend_observation_id':'owned-source'}]}
+    identity = email_budget.urgent_identity(payload)
+    assert identity and identity.startswith('opportunity:')
+    set_config_override({'event':{'email_mode':'daily_and_risk','email_daily_cap':2}})
+    with pytest.raises(email_budget.EmailDeferred):
+        reserve(store, 'old-mode', category='market_opportunity', urgency_key=identity)
+    set_config_override({'event':{'email_mode':'daily_and_signals','email_daily_cap':2}})
+    _, notice = reserve(store, 'price-alert', category='market_opportunity', urgency_key=identity)
+    email_budget.finish(store, notice, 'accepted')
+    with pytest.raises(email_budget.EmailDeferred):
+        reserve(store, 'duplicate', category='market_opportunity', urgency_key=identity)
+    with pytest.raises(email_budget.EmailDeferred):
+        reserve(store, 'ordinary', category='event')
+    reserve(store,'summary',category='daily_digest',report_date=NOW.astimezone().date().isoformat())
+
+
+def test_only_qualified_decision_can_take_opportunity_email_slot():
+    decision = {'decision_direction':'ACCUMULATE', 'decision_id':'a'*32, '_notification_category':'committee_result'}
+    assert email_budget.urgent_identity(decision) == 'decision:' + 'a'*32
+    assert email_budget.urgent_identity({**decision,'decision_quality':True}) is None
+    assert email_budget.urgent_identity({**decision,'decision_direction':'HOLD'}) is None
+    assert email_budget.urgent_identity({**decision,'decision_direction':'HOLD','reviewed_signal_hold':True}) == 'decision:'+'a'*32
+    assert email_budget.urgent_identity({'events':[{'stance':'opportunity','severity':'high'}]}) is None
+
+
+@pytest.mark.parametrize('risk_severity', [None, 'mid', 'high'])
+def test_mixed_risk_and_opportunity_uses_one_notice_and_keeps_both_sides(tmp_path, risk_severity):
+    import json
+    from openinvest.services.event_notifier import send_event_alert_receipt
+    from openinvest.services.notification_outbox import NotificationOutbox
+    set_config_override({'event': {'email_mode':'daily_and_signals', 'risk_alerts_enabled':True}})
+    box = NotificationOutbox(MemoryStore(tmp_path/'memory'))
+    item = {'event_id':'favorable', 'stance':'opportunity', 'severity':'high',
+            '_version_id':1, 'affected_symbols':['X'], 'one_line_claim':'conditional support',
+            'sources':[{'url':'https://example.org/one', 'fetched_at':NOW.isoformat()}]}
+    events = [item] if risk_severity is None else [item, {**item, 'event_id':'risk', 'stance':'risk', 'severity':risk_severity,
+                                              'one_line_claim':'conflicting risk'}]
+    send_event_alert_receipt(events, risk_alert=bool(risk_severity), opportunity_review=True, dispatch=False, store=box.store)
+    with box.connection() as db:
+        (category, policy, encoded), = db.execute('SELECT category,policy,payload FROM notifications').fetchall()
+    payload = json.loads(encoded)
+    if risk_severity == 'high':
+        assert (category, policy) == ('market_risk', 'risk')
+        assert 'conditional support' in payload['discord'] and 'conflicting risk' in payload['discord']
+        assert 'opportunity_review' not in payload and '复核加仓机会' not in payload['plain']
+        assert email_budget.urgent_identity(payload).startswith('news:')
+    else:
+        assert (category, policy) == ('market_opportunity', 'opportunity')
+        assert ('本批亦有反向风险' if risk_severity else '复核分批加仓') in payload['discord']
+        assert '系统采集时间' in payload['plain']
+        assert email_budget.urgent_identity(payload).startswith('opportunity:news:')

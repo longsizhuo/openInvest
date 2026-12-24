@@ -199,6 +199,35 @@ def test_mcp_ingest_event_forwards_provenance(monkeypatch):
     assert captured["items"][0]["source"] == "caixin"
 
 
+def test_cli_and_mcp_forward_the_same_release_comparison(monkeypatch):
+    import asyncio
+    import json
+    from openinvest.cli import build_parser
+    from openinvest.connectors.mcp_server import mcp
+
+    calls = []
+
+    def ingest(items, *, ingested_by):
+        calls.append(items[0])
+        return {"status": "ok"}
+
+    monkeypatch.setattr("openinvest.services.event_ingest.ingest_events", ingest)
+    quote = "EPS was $1.10 against consensus of $1.05."
+    release = {"symbol": "ZTEST", "headline": {
+        "metric": "eps", "actual": "$1.10", "reference": "$1.05", "quote": quote,
+    }}
+    packet = {"title": quote, "url": "https://example.test/earnings", "one_line_claim": quote,
+              "stance": "neutral", "severity": "low", "affected_symbols": ["ZTEST"]}
+    asyncio.run(mcp.call_tool("ingest_event", {**packet, "release_comparison": release}))
+    args = build_parser().parse_args([
+        "ingest_event", "--url", packet["url"], "--title", quote, "--claim", quote,
+        "--stance", "neutral", "--severity", "low", "--symbols", "ZTEST",
+        "--release-comparison", json.dumps(release),
+    ])
+    args.func(args)
+    assert [item["release_comparison"] for item in calls] == [release, release]
+
+
 def test_ingest_sanitizes_hostile_ingested_by(monkeypatch):
     """ingested_by 在入库边界清洗：方括号/换行/超长都进不了 events.ingested_by（brief 头行伪造口）"""
     import openinvest.services.event_ingest as mod

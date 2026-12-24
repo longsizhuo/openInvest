@@ -186,6 +186,8 @@ def test_fleet_rows_join_lookup_offline(monkeypatch, tmp_path):
     monkeypatch.setattr(vr, "ROOT", tmp_path)
     monkeypatch.setattr(mstore, "DB_PATH", str(tmp_path / "market_data.db"))
     monkeypatch.setattr(vr, "_STORE", None)
+    monkeypatch.setattr(vr, "_CLOSES_CACHE", {})
+    monkeypatch.setattr(vr, "_ATR_CACHE", {})
     _write_md(mem, ".committee", "2026-08-03", "AAPL", "HOLD")                     # live
     _write_md(mem, ".backtest", "2026-08-03", "AAPL", "HOLD")                      # 舰队 ✓
     _write_md(mem, ".backtest", "2026-08-04", "MSFT", "ACCUMULATE",
@@ -256,3 +258,32 @@ def test_local_cli_cached_run_committee_carries_lookup(monkeypatch, capfd, tmp_p
     assert out["status"] == "cached"
     assert out["confidence_lookup"] == confidence_display(
         {"verdict": "HOLD", "confidence": 0.62}, LK, with_raw=False)
+
+
+def test_verdict_batch_checks_each_hash_and_exclusions_before_release(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from openinvest.core.evidence_eligibility import Eligibility, digest
+    from openinvest.jobs.verdict_review import qualified_reviews
+    from openinvest.services.source_reporting import GovernanceViewChanged
+
+    monkeypatch.setattr("openinvest.core.memory_store.MEMORY_ROOT", tmp_path / "memory")
+    directory = tmp_path / "integrity"
+    directory.mkdir()
+    (directory / "exclusions.jsonl").touch()
+    row = _rv("HOLD", False)
+    sha = digest(asdict(row))
+    key = "review:" + sha
+    (directory / "eligibility.json").write_text(json.dumps({"schema": 1, "artifacts": {
+        key: {"sha256": sha, "parents": [], "origin": "prospective", "source_validity": "valid",
+              "allowed_uses": ["publish"], "review_id": "fixture", "reviewed_at": "2026-09-01T00:00:00Z"},
+    }}))
+    assert qualified_reviews([row, _rv("HOLD", True)], "publish") == [row]
+    assert qualified_reviews([row], "learn") == []
+
+    def interrupted():
+        yield row
+        Eligibility(tmp_path).revoke(key, "test")
+
+    with pytest.raises(GovernanceViewChanged):
+        qualified_reviews(interrupted(), "publish")
+    assert qualified_reviews([row], "publish") == []

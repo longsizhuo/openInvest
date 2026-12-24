@@ -74,6 +74,24 @@ def test_shared_gate_controls_qualification_cache_and_plans(environment,monkeypa
                 assert originals and fields['memo'] in originals[0].read_text()
 
 
+
+def test_coordinator_preserves_current_direction_across_submission_and_replay(environment):
+    from openinvest.core.runner.coordinator import save_committee_transcript, load_submitted_committee
+    position, fields = inputs('correct')
+    previous = 'Previous VERDICT: HOLD. This is historical context.'
+    raw = ('=== MACRO ===\nSynthetic\n=== QUANT_R1 ===\nSIGNAL: neutral\n=== RISK_R1 ===\n' + RISK
+           + '\n=== CIO ===\n' + previous
+           + '\n**VERDICT**: **BUY**\nCONFIDENCE: 0.6\nSUGGESTED_ALLOC_CNY: 1000'
+           + '\nSCENARIO_ANALYSIS_JSON: ' + json.dumps(fields['scenario_analysis'])
+           + '\nREVIEW_PLAN_JSON: ' + json.dumps(fields['review_plan']) + '\n' + fields['memo'])
+    ctx = context_id(SYM, position_facts=position, current_price=99.7565)
+    saved = save_committee_transcript(SYM, raw, context_id=ctx)
+    assert saved['verdict']['_raw_proposal']['verdict'] == saved['verdict']['verdict'] == 'BUY'
+    assert saved['verdict']['alloc_cny'] == 1000
+    assert previous in saved['verdict']['raw']
+    replay = load_submitted_committee(SYM, saved["decision_date"])
+    assert replay['verdict']['verdict'] == 'BUY'
+
 @pytest.mark.parametrize('entry',['direct_advisory','coordinator'])
 @pytest.mark.parametrize('variant',['correct','wrong_price','wrong_unit','wrong_source','account_outside_quote'])
 def test_market_citation_source_binding_is_shared_and_cannot_wash_account_figures(environment,monkeypatch,entry,variant):
@@ -175,3 +193,16 @@ def test_protocol_case_does_not_create_a_second_unvalidated_single_value(environ
     result=save_committee_transcript(SYM,raw,context_id=context_id(SYM,position_facts=p))
     assert not advice_qualified(result['verdict']) and result['verdict']['alloc_cny']==0
     assert any(e['code']=='duplicate_protocol_fields' for e in result['verdict']['scenario_validation']['errors'])
+
+
+@pytest.mark.parametrize("header", ["- SCENARIO_ANALYSIS_JSON:", "+ **SCENARIO_ANALYSIS_JSON:**", "* **SCENARIO_ANALYSIS_JSON**:"])
+def test_bad_list_protocol_json_is_detected_by_parser_and_scenario_validator(environment, header):
+    from openinvest.core.committee.cio_parse import parse_cio_memo
+    from openinvest.core.committee.scenarios import validate_scenarios
+    memo = "VERDICT: BUY\n" + header + " {bad"
+    parsed = parse_cio_memo(memo)
+    assert parsed["_scenario_analysis_error"] == "invalid_json"
+    result = validate_scenarios({}, [], memo=memo)
+    assert {"code": "invalid_protocol_json", "path": "scenario_analysis"} in result["errors"]
+    duplicated = parse_cio_memo(memo + "\n- SCENARIO_ANALYSIS_JSON: []")
+    assert duplicated["_duplicate_protocol_fields"] == ["SCENARIO_ANALYSIS_JSON"]

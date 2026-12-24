@@ -85,3 +85,20 @@ def test_revoked_api_observation_cannot_be_repacked_with_old_decoder_or_missing_
     q.enqueue_news([forged]);candidate=q.pending_news_items()[0]
     assert not reporting_use(source_context,row(candidate))["allowed"]
     assert ingest_events([packet(candidate)])["ingested"]==0
+
+
+def test_source_capture_failure_rolls_back_the_provider_batch(source_context):
+    import sqlite3
+    import pytest
+    from openinvest.services.news_sources import RawNewsItem
+    from openinvest.services.news_sources.rss_feed import fetch_rss
+    from openinvest.services.source_reporting import capture_adapter_items
+
+    items = [RawNewsItem(src_name="rss", title="one", url="https://example.invalid/one", snippet="first"),
+             RawNewsItem(src_name="rss", title="two", url="https://example.invalid/two", snippet="second",
+                         fetched_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat())]
+    with pytest.raises(ValueError, match="future adapter acquisition"):
+        capture_adapter_items(items, fetch_rss, {}, data_root=source_context)
+    assert all("collector_capture_id" not in it.raw_meta for it in items)
+    with sqlite3.connect(source_context / "db/source_snapshots.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM adapter_captures").fetchone()[0] == 0

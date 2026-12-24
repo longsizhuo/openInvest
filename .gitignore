@@ -26,6 +26,10 @@ db/*.db
 db/*.sqlite-journal
 db/*.db-shm
 db/*.db-wal
+db/*.sqlite3
+db/*.sqlite3-journal
+db/*.sqlite3-shm
+db/*.sqlite3-wal
 
 # fcntl 文件锁
 *.lock
@@ -51,7 +55,11 @@ docs/path_calibration_live.md
 
 # okf-frontmatter skill 的可选索引缓存（run.sh index --cache 生成，可重建）
 docs/.okf-index.json
-experiments/reference/
+experiments/reference/*
+!experiments/reference/oss-models-benchmark/
+experiments/reference/oss-models-benchmark/*
+!experiments/reference/oss-models-benchmark/PRICE_MODELS_REPORT.md
+!experiments/reference/oss-models-benchmark/FINBERT_NEWS_REPORT.md
 .grimp_cache/
 dist/
 docs/outperform_events.jsonl
@@ -62,3 +70,4 @@ experiments/dspy_trainset_v5.jsonl
 
 # Private provenance approvals, exclusions, recovery evidence and quarantine
 /integrity/
+/research_bundles/

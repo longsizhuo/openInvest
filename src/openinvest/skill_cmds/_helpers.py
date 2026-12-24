@@ -11,11 +11,19 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 from openinvest.services.skill_views import _safe_close  # noqa: F401  单一实现，见模块 docstring
 
 __all__ = ["_safe_close", "_print_json"]
+
+
+def _read_json_object(path: Path) -> dict:
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    return value
 
 
 def _print_json(obj: Any) -> None:

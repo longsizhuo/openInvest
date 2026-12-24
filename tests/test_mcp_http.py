@@ -10,6 +10,7 @@ streamable_http_app 的 lifespan 挂着 session_manager.run()，裸 ASGITranspor
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
@@ -110,12 +111,20 @@ def test_tools_list_matches_stdio_snapshot(make_app):
     with _client(make_app(token="tok")) as c:
         r = _post_mcp(c, _INIT, headers=auth)
         assert r.status_code == 200, r.text
+        init = next(json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: {"))
+        info = init["result"]["serverInfo"]
+        registry = json.loads((Path(__file__).parents[1] / "server.json").read_text())
+        assert info["websiteUrl"] == registry["websiteUrl"]
+        assert info["icons"] == registry["icons"]
+
         r = _post_mcp(c, _LIST, headers=auth)
         assert r.status_code == 200, r.text
         messages = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: {")]
         result = next(message["result"] for message in messages if message.get("id") == _LIST["id"])
         tools = {t["name"] for t in result["tools"]}
         assert tools == EXPECTED_TOOLS
+        for tool in result["tools"]:
+            assert tool["icons"] == info["icons"], tool["name"]
 
 
 def test_refuses_nonloopback_without_token(monkeypatch):

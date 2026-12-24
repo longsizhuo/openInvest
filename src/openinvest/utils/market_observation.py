@@ -1,12 +1,13 @@
 """Describe provider time evidence without inventing a completed session or a live quote."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from collections.abc import Mapping
 from zoneinfo import ZoneInfo
 import math
 
 DEFAULT_QUOTE_MAX_AGE = timedelta(minutes=25)
+_TAIPEI = timezone(timedelta(hours=8))
 
 
 def observation_now():
@@ -26,18 +27,36 @@ def utc_time(value):
         return None
 
 
+def native_bank_posting_deadline(observed):
+    """Exclusive live-use deadline for the Bank of Taiwan CNY gold after-hours posting."""
+    stamp = utc_time(observed)
+    if stamp is None:
+        raise ValueError("native_bank_quote_clock_unverified")
+    local = stamp.astimezone(_TAIPEI)
+    if not time(16) <= local.time() < time(20):
+        raise ValueError("native_bank_quote_outside_live_session")
+    close = datetime.combine(local.date(), time(20), _TAIPEI)
+    return min(stamp + DEFAULT_QUOTE_MAX_AGE, close.astimezone(timezone.utc))
+
+
 def _metadata_fields(value):
     if not isinstance(value,Mapping):
         return {}
-    keys = ('currency','symbol','instrumentType','quoteType','regularMarketTime',
+    if not isinstance(value, dict):
+        from yfinance.scrapers import history
+        # The native wrapper advertises tradingPeriods even when reading it
+        # would issue a second request. Snapshot its already loaded dictionary.
+        if type(value) is getattr(history, "HistoryMetadata", None):
+            backing = getattr(getattr(value, "_price_history", None), "_history_metadata", None)
+            if type(backing) is dict:
+                value = backing
+    keys = ('currency','symbol','instrumentType','quoteType','regularMarketTime','regularMarketPrice',
             'exchangeTimezoneName','timezone','marketState','currentTradingPeriod')
     result = {}
     for key in keys:
         item = value.get(key)
         if item is not None:
             result[key] = item
-    # yfinance HistoryMetadata advertises a lazy tradingPeriods key even when
-    # it was never fetched. Iterating/copying that mapping performs new IO.
     if isinstance(value,dict) and 'tradingPeriods' in value:
         result['tradingPeriods'] = value['tradingPeriods']
     return result
@@ -45,24 +64,30 @@ def _metadata_fields(value):
 
 def provider_metadata(ticker):
     """history() populates this provider metadata; failure never manufactures it."""
+    from inspect import getattr_static
+
     try:
         value = ticker.history_metadata
-        return _metadata_fields(value)
-    except Exception:
+    except AttributeError:
+        # Adapters may omit optional provider metadata. A property implemented
+        # by the provider must not hide its own attribute/contract failure.
+        if getattr_static(ticker, "history_metadata", None) is not None:
+            raise
         return {}
+    return _metadata_fields(value)
 
 
 def _periods(metadata):
     values = []
     current = metadata.get("currentTradingPeriod") or {}
-    if isinstance(current, dict) and isinstance(current.get("regular"), dict):
+    if isinstance(current, dict) and "regular" in current:
         values.append(current["regular"])
     def collect(value):
         if isinstance(value, dict):
-            if "start" in value and "end" in value:
-                values.append(value)
-            elif "regular" in value:
+            if "regular" in value:
                 collect(value["regular"])
+            elif value.keys() - {"pre", "post"} or not value:
+                values.append(value)
         elif isinstance(value, (list, tuple)):
             for item in value:
                 collect(item)
@@ -70,7 +95,9 @@ def _periods(metadata):
             try:
                 collect(value.to_dict('records'))
             except (TypeError, ValueError):
-                pass
+                values.append(None)
+        else:
+            values.append(value)
     collect(metadata.get("tradingPeriods", []))
     return values
 
@@ -117,13 +144,22 @@ def history_observation(frame, *, provider="yfinance", metadata=None, interval="
     result["exchange_timezone"] = zone_name
     futures = str(metadata.get("instrumentType") or metadata.get("quoteType") or "").upper() == "FUTURE"
     periods = []
+    session_ends = {}
+    incomplete_days = set()
+    unlabelled_period = False
     for raw in _periods(metadata):
-        start, end = utc_time(raw.get("start")), utc_time(raw.get("end"))
+        start = utc_time(raw.get("start")) if isinstance(raw, dict) else None
+        end = utc_time(raw.get("end")) if isinstance(raw, dict) else None
         if start is None or end is None or end <= start:
+            if start is not None and not futures:
+                incomplete_days.add(start.astimezone(zone).date())
+            else:
+                unlabelled_period = True
             continue
         start_date, end_date = start.astimezone(zone).date(), end.astimezone(zone).date()
         label = end_date if futures and end_date != start_date else start_date
         periods.append((start, end, label))
+        session_ends[label] = max(end, session_ends.get(label, end))
     started = [value for value in periods if captured is not None and value[0] <= captured]
     if not started:
         return result
@@ -142,12 +178,17 @@ def history_observation(frame, *, provider="yfinance", metadata=None, interval="
         if matching:
             result['session_date'] = max(matching,key=lambda value:value[0])[2].isoformat()
             result['session_label_basis'] = 'provider_period'
-    if interval == "1d":
+    if interval == "1d" and not unlabelled_period:
         for label in labels:
-            matching = [value for value in started if value[2] == label and value[1] <= captured]
-            if matching:
-                result["completed_session_dates"].append(label.isoformat())
-                result["completion_ends"][label.isoformat()] = max(value[1] for value in matching).isoformat()
+            if label in incomplete_days:
+                continue
+            # A break between regular periods does not complete a split session.
+            # Include later periods in the provider schedule even before they start.
+            end = session_ends.get(label)
+            if end is not None:
+                if end <= captured:
+                    result["completed_session_dates"].append(label.isoformat())
+                    result["completion_ends"][label.isoformat()] = end.isoformat()
             elif label < latest[2] and label < latest[0].astimezone(zone).date():
                 result["completed_session_dates"].append(label.isoformat())
         result["latest_bar_completed"] = labels[-1].isoformat() in result["completed_session_dates"]

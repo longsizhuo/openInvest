@@ -81,7 +81,7 @@ def collapse_corroboration(
         claim = _norm_claim(e.get("one_line_claim"))
         if not claim:
             continue
-        bucket = (_bucket(e), _numbers(e.get("one_line_claim")))
+        bucket = (_bucket(e), _numbers(e.get("one_line_claim")), json.dumps(e.get("release_comparison"), sort_keys=True))
         for ci, (b, rep, members) in enumerate(clusters):
             # ponytail: 只和簇首比（不传递链式合并）；事件数 <= 几十条，O(n²) 无所谓
             if b == bucket and (claim == rep or SequenceMatcher(None, claim, rep, autojunk=False).ratio() >= _THESIS_SIM_MIN):
@@ -101,15 +101,66 @@ def collapse_corroboration(
 
 class EventBrief(str):
     """Text plus server-produced revision identities; never inferred from news prose."""
-    def __new__(cls, text, event_versions=None,source_quality=None):
+    def __new__(cls, text, event_versions=None,source_quality=None, release_reports=(), finbert_reports=()):
         value = str.__new__(cls,text)
         value.event_versions = dict(event_versions or {})
         value.source_quality=dict(source_quality or {})
+        value.release_reports = tuple(release_reports)
+        value.finbert_reports = tuple(finbert_reports)
         return value
+
+
+FINBERT_REPORT_PREFIX = "金融新闻文本情绪（FinBERT，面向报道对象）: "
+
+
+def _source_clock(raw):
+    """Render the archived timestamp only when its time zone is known."""
+    try:
+        value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        pass
+    return "unknown"
+
+
+def _release_reports(event):
+    """Bind extracted amounts (or an unquantified material risk) to eligible source reports."""
+    from openinvest.calc.news_reaction import ReleaseComparison
+
+    fields = event.get("release_comparison")
+    if not fields and (event.get("stance") != "risk" or event.get("severity") not in ("mid", "high")
+                       or event.get("event_type") in ("price_action", "price_alert")):
+        return []
+    comparison = ReleaseComparison.model_validate(fields) if fields else None
+    symbols = event.get("affected_symbols") or []
+    if comparison:
+        symbols = [comparison.symbol] if comparison.symbol in symbols else []
+    observed = _source_clock(event.get("revision_observed_at"))
+    if (not event.get("event_id") or type(event.get("_version_id")) is not int or event["_version_id"] <= 0
+            or not symbols or observed == "unknown"):
+        return []
+    sources = []
+    for source in event.get("sources", ()):
+        evidence = source.get("reporting_evidence") or {}
+        published = _source_clock(source.get("published_at"))
+        acquired = _source_clock(evidence.get("acquired_at") or source.get("fetched_at"))
+        if (evidence.get("allowed") is True and evidence.get("source_id")
+                and source["src_name"].split(":")[0] not in ("ddgs", "searxng")
+                and "unknown" not in (published, acquired)
+                and (not comparison or comparison.quotes_in(source.get("title") or "", source.get("snippet") or ""))):
+            sources.append((published, acquired, evidence["source_id"]))
+    if not sources:
+        return []
+    published, acquired, source_id = min(sources)
+    return [{"symbol": symbol, "event_id": event["event_id"], "event_type": event.get("event_type"),
+             "event_version": event["_version_id"], "version_observed_at": observed, "published_at": published, "acquired_at": acquired,
+             "source_id": source_id, "comparison": fields} for symbol in symbols]
 
 
 def format_event_brief(
     events: List[Dict[str, Any]], *, max_corroboration: Optional[int] = None,
+    finbert_by_event: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> str:
     """事件列表 → Macro prompt 注入用的结构化文本（人类可读 + 时效冲突显式）
 
@@ -140,6 +191,8 @@ def format_event_brief(
         max_corroboration = load_config().event.max_corroboration
     lines: List[str] = []
     versions = {}
+    release_reports = []
+    finbert_reports = []
     required=[e for e in events if e.get("_trigger_required")]
     required_ids={e["event_id"] for e in required}
     rendered=[(e,0) for e in required]+collapse_corroboration([e for e in events if e.get("event_id") not in required_ids],int(max_corroboration))
@@ -148,6 +201,8 @@ def format_event_brief(
             versions[e["event_id"]] = e["_version_id"]
         ts = e.get("ts", "")
         stance = e.get("stance", "neutral")
+        if stance == 'opportunity' and e.get('event_type') == 'price_action' and 'bank_pullback_recovery' in (e.get('entities') or []):
+            stance = 'neutral'  # This observation repeats the same native market price evidence.
         severity = e.get("severity", "low")
         affected = ", ".join(e.get("affected_symbols") or [])
         # PR #5 Copilot CR: set comprehension 的迭代顺序非确定 → LLM 看到的
@@ -173,13 +228,24 @@ def format_event_brief(
                 kind=evidence.get("kind","acquisition_unverified")
                 label=("采集器输出摘录，非已核验发布者文章全文" if kind=="controlled_adapter_report" else
                        "已采集来源报道摘录，内容真伪未核验" if evidence.get("allowed") else "待核验输入摘录，不是已核验来源")
-                lines.append(f"{label}（{kind}，{source.get('url','')}；截取前500字符）: "+json.dumps(original[:500],ensure_ascii=False))
+                clocks = (f"published_as_reported={_source_clock(source.get('published_at'))}, "
+                          f"acquired_at={_source_clock(source.get('fetched_at'))}")
+                lines.append(f"{label}（{kind}，{source.get('url','')}；{clocks}；截取前500字符）: "+json.dumps(original[:500],ensure_ascii=False))
+        reports = _release_reports(e)
+        release_reports.extend(reports)
+        for report in reports:
+            if report["comparison"] is not None:
+                lines.append("来源报道的实际值与预期对照（归一化提取）: " + json.dumps(report, ensure_ascii=False))
+        sentiment = finbert_by_event.get(e.get("event_id")) if finbert_by_event else None
+        if sentiment:
+            finbert_reports.append(sentiment)
+            lines.append(FINBERT_REPORT_PREFIX + json.dumps(sentiment, ensure_ascii=False, allow_nan=False))
         if e.get("supersedes"):
             lines.append(f" ↳ supersedes event {e['supersedes']}")
         if e.get("revision_observed_at"):
             lines.append(f"观察/修订获取时间: {e['revision_observed_at']}；上方为来源报告时间，实际发生时点需另行核对")
         lines.append("")
-    return EventBrief("\n".join(lines).strip(),versions)
+    return EventBrief("\n".join(lines).strip(), versions, release_reports=release_reports, finbert_reports=finbert_reports)
 
 
 

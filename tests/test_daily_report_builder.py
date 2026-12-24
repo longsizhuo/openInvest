@@ -162,18 +162,43 @@ class TestFormatStalenessWarning:
 
 class TestPortfolioSummaryText:
     def test_cash_only_no_holdings(self, tmp_path):
-        """纯现金，无持仓时显示'无实仓持仓'"""
+        """An empty recorded list describes the ledger's coverage."""
         pm = _make_pm(tmp_path, cash={"CNY": 20000.0}, holdings=[])
         text = portfolio_summary_text(pm, total_assets=20000.0, current_prices={})
         assert "20,000" in text
-        assert "当前无实仓持仓" in text
+        assert "本次账本未列出正数实仓" in text
+
+    @pytest.mark.parametrize("cash", [{}, {"CNY": None}])
+    def test_missing_cash_does_not_become_a_zero_balance_or_order_budget(self, tmp_path, cash):
+        pm = _make_pm(tmp_path, cash=cash, holdings=[])
+        text = portfolio_summary_text(pm, total_assets=0, current_prices={})
+        assert "CNY 现金: 未知" in text and "可投子弹 (dry_powder): 未知" in text
+        assert "其他持仓未知" in text
+
+    def test_incomplete_pending_order_and_missing_valuation_currency_stay_unknown(self, tmp_path, monkeypatch):
+        pm = _make_pm(tmp_path, cash={"CNY": 200}, holdings=[
+            {"symbol": "TEST", "units": 5, "avg_cost": 20, "unit_label": "股"}])
+        monkeypatch.setattr(pm, "pending_fund_orders", lambda: [{"symbol": "FUND01", "currency": "USD"}])
+        text = portfolio_summary_text(pm, total_assets=400, current_prices={"TEST": 40})
+        assert "在途申购 FUND01: 金额或币种未知" in text
+        assert "总资产估算: 未知" in text and "浮盈 +" not in text
+        assert "CNY 现金: ¥200" in text
+
+    def test_public_bank_quote_as_price_does_not_supply_an_account_mark(self, tmp_path):
+        symbol = "BOT-CNY-GOLD"
+        pm = _make_pm(tmp_path, cash={"CNY": 200}, holdings=[{
+            "symbol": symbol, "kind": "metal", "unit_label": "克", "units": 1,
+            "cost_currency": "CNY", "avg_cost": 700, "proxy_kind": "direct"}])
+        text = portfolio_summary_text(pm, total_assets=950, current_prices={symbol: 750})
+        assert "浮盈 +" not in text and "现价 ¥750" not in text
+        assert "非已确认账户余额" in text
 
     def test_total_names_entries_left_out(self, tmp_path):
         """拉不到汇率/价格的条目没进总资产时，总资产旁明说，不悄悄偏小"""
         pm = _make_pm(tmp_path, cash={"CNY": 20000.0}, holdings=[])
         text = portfolio_summary_text(pm, total_assets=20000.0, current_prices={},
                                       excluded=["AAPL"])
-        assert "总资产估算: ¥20,000（未计入 AAPL：拉不到汇率或价格，实际总资产更高）" in text
+        assert "总资产估算: ¥20,000（未计入 AAPL：拉不到汇率或价格，仅含已计入部分）" in text
         plain = portfolio_summary_text(pm, total_assets=20000.0, current_prices={})
         assert "总资产估算: ¥20,000\n" in plain   # 都算进去时文本不变
 
@@ -270,10 +295,8 @@ class TestPortfolioSummaryText:
         # 必须有可见降级标记
         assert ("总资产不可用" in text) or ("暂不可计算" in text)
 
-    def test_concentration_correct_when_one_holding_priced_other_missing(self, tmp_path):
-        """传入已修正的合法 total（只含可解析腿），缺价 holding 只显示均价不被归零，
-        有价 holding 显示正确非零集中度。
-        """
+    def test_concentration_needs_a_complete_valued_denominator(self, tmp_path):
+        """A known holding value can be reported when another mark is missing."""
         from openinvest.core.config import set_config_override
         set_config_override({"verdict": {"concentration_lens_enabled": True}})  # 测集中度计算→显式开 lens
         holdings = [
@@ -285,13 +308,12 @@ class TestPortfolioSummaryText:
              "avg_cost": 4.0, "cost_currency": "CNY", "display_name": "沪深300"},
         ]
         pm = _make_pm(tmp_path, cash={"CNY": 100.0}, holdings=holdings)
-        # 合法 total（已剔除缺价腿）：cash 100 + 黄金 134 = 234；黄金占比 134/234 ≈ 57.3%
+        # The subtotal excludes the unpriced holding.
         text = portfolio_summary_text(
             pm, total_assets=234.0,
             current_prices={"GOLD": 134.0},  # 510300.SS 缺价
         )
-        # 有价持仓显示正确非零集中度（不再被 NaN 静默归零）
-        assert "集中度 57.3%" in text
+        assert "集中度 57.3%" not in text and "集中度 暂不可计算" in text
         # 缺价持仓只显示均价行（无浮盈、无集中度数字）
         assert "510300.SS" in text
         # 缺价腿那一行不应出现伪造 0.0% 集中度

@@ -332,6 +332,33 @@ def _patch_tools_to_date(decision_date: str):
     stack.enter_context(patch.dict(tools.TOOL_IMPL,
                                     {"get_recent_committee_verdicts": patched_recent}))
 
+    # === 6. Intel KB + TrendRadar: enforce as_of <= decision_date and <= backtest_max_cutoff ===
+    from openinvest.core.config import load_config as _load_intel_cfg
+    from openinvest.services import kb_export as _kb_export, radar_adapter as _radar_adapter
+
+    anchor_dt = datetime.fromisoformat(f"{decision_date}T23:59:59+00:00")
+    cutoff_cap = _load_intel_cfg().intel.backtest_max_cutoff
+
+    real_search_kb = _kb_export.search_kb
+    real_build_radar = _radar_adapter.build_radar_brief
+
+    def _cap_as_of(as_of_arg):
+        return anchor_dt if as_of_arg is None or as_of_arg > anchor_dt else as_of_arg
+
+    def patched_search_kb(*args, **kwargs):
+        kwargs["as_of"] = _cap_as_of(kwargs.get("as_of"))
+        kwargs["backtest_cutoff"] = kwargs.get("backtest_cutoff") or cutoff_cap
+        kwargs["use_qmd"] = False
+        return real_search_kb(*args, **kwargs)
+
+    def patched_build_radar(*args, **kwargs):
+        kwargs["as_of"] = _cap_as_of(kwargs.get("as_of"))
+        kwargs["backtest_cutoff"] = kwargs.get("backtest_cutoff") or cutoff_cap
+        return real_build_radar(*args, **kwargs)
+
+    stack.enter_context(patch.object(_kb_export, "search_kb", patched_search_kb))
+    stack.enter_context(patch.object(_radar_adapter, "build_radar_brief", patched_build_radar))
+
     return stack
 
 

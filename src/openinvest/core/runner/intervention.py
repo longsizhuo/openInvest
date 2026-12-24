@@ -70,8 +70,10 @@ def _intervention_record(
     from datetime import datetime
     return {
         "schema": 1,
-        "date": datetime.now().strftime("%Y-%m-%d"),
+        "date": v.get("decision_date") or datetime.now().strftime("%Y-%m-%d"),
         "asset": symbol,
+        "decision_id": v.get("decision_id"),
+        "context_id": v.get("context_id"),
         "regime": regime_label,
         "price": current_price,
         "rule": rule,
@@ -91,33 +93,21 @@ def _intervention_record(
 
 
 def _log_intervention(record: Dict[str, Any], path: Optional[Path] = None) -> None:
-    """append 进 memory/.dreams/interventions.jsonl（与 verdict_review 同目录）。
-
-    幂等（ADR-016）：同一 (date, asset, rule) 当天已记则跳过。daily_report 无同日
-    cache，每次调用都重跑委员会 → 手动重跑 / GH Actions 重触发 / 重试会对**同一**
-    干预重复 append，而 intervention_review.summarize 无去重直接求和 → 反事实 PnL 翻倍。
-    """
+    """每条决策的同一规则记一次。旧记录沿用原有日键。"""
     import json
 
-    if path is None:
-        from openinvest.core.memory_store import MemoryStore
-        path = MemoryStore().root / ".dreams" / "interventions.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    from openinvest.core.memory_store import MemoryStore, _file_lock
 
-    key = (record.get("date"), record.get("asset"), record.get("rule"))
-    # ponytail: O(n) 全扫；interventions 稀疏(每资产每天≤几条)，到万行级再换索引
-    if path.exists():
-        with path.open(encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    r = json.loads(line)
-                except json.JSONDecodeError:
-                    continue  # 坏行不挡写入
-                if (r.get("date"), r.get("asset"), r.get("rule")) == key:
-                    return  # 同日同资产同规则已记，幂等跳过
-    with path.open("a", encoding="utf-8", newline="\n") as f:
+    if path is None:
+        path = MemoryStore().root / ".dreams" / "interventions.jsonl"
+    key_fields = ("decision_id", "rule") if record.get("decision_id") else ("decision_id", "date", "asset", "rule")
+    with _file_lock(path), path.open("a+", encoding="utf-8", newline="\n") as f:
+        f.seek(0)
+        for line in f:
+            if line.strip():
+                previous = json.loads(line)
+                if all(previous.get(k) == record.get(k) for k in key_fields):
+                    return
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
@@ -263,19 +253,14 @@ def record_intervention(
     verdict: Optional[Dict[str, Any]],
     atr_defense_on: bool,
 ) -> Optional[Dict[str, Any]]:
-    """确定性规则改写了 CIO 裁决 → 落 interventions.jsonl（"如果没拦会怎样"由
-    jobs/intervention_review.py 事后回填）。返回落账记录；无干预/失败 → None（graceful）。"""
-    try:
-        if verdict and (verdict.get("decision_status") in ("DATA_UNTRUSTED","REVIEW_REQUIRED")
-                        or ((verdict.get("reasoning_review") or {}).get("status") not in (None,"passed"))):
-            return None  # An analysis failure is not a successful money-saving intervention.
-        rec = _intervention_record(symbol, regime_label, current_price, verdict, atr_defense_on)
-        if rec is not None:
-            _log_intervention(rec)
-        return rec
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"干预记账失败 graceful 跳过: {e}")
+    """记录规则对合格裁决的实质改写，供反事实复盘。"""
+    if verdict and (verdict.get("decision_status") in ("DATA_UNTRUSTED", "REVIEW_REQUIRED")
+                    or (verdict.get("reasoning_review") or {}).get("status") not in (None, "passed")):
         return None
+    rec = _intervention_record(symbol, regime_label, current_price, verdict, atr_defense_on)
+    if rec is not None:
+        _log_intervention(rec)
+    return rec
 
 
 def _save_path_snapshot(

@@ -11,9 +11,11 @@ from openinvest.core.portfolio_manager import PortfolioManager, assert_no_in_tra
 from openinvest.connectors.web_api.models import (
     HoldingCreateRequest,
     HoldingPatchRequest,
+    HoldingsImportRecipient,
     HoldingsImportRequest,
     HoldingsImportResponse,
     HoldingV2,
+    PositionLimitsRequest,
 )
 from openinvest.connectors.web_api.deps import get_pm
 
@@ -23,21 +25,45 @@ from openinvest.connectors.web_api.routers.read import _build_holding_v2
 router = APIRouter()
 
 
+@router.put("/api/position_limits", tags=["holdings_write"])
+def put_position_limits(body: PositionLimitsRequest, pm: PortfolioManager = Depends(get_pm)) -> dict:
+    """记录券商观察到的可卖数量与每手数量。"""
+    try:
+        return pm.confirm_position_limits(**body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/api/holdings/import/recipient", response_model=HoldingsImportRecipient, tags=["holdings_write"])
+def holdings_import_recipient() -> HoldingsImportRecipient:
+    """Display the destination before the client sends any holdings."""
+    from openinvest.services.holdings_import import holdings_origin
+    from openinvest.utils.llm import get_llm_config_safe
+    _, base_url, _, _ = get_llm_config_safe()
+    try:
+        return HoldingsImportRecipient(origin=holdings_origin(base_url))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/api/holdings/import", response_model=HoldingsImportResponse, tags=["holdings_write"])
 def import_holdings(
     body: HoldingsImportRequest = Body(...), pm: PortfolioManager = Depends(get_pm)
 ) -> HoldingsImportResponse:
     """自由文本/CSV 持仓描述 → LLM 解析成结构化持仓。GUI 小白粘贴券商持仓、agent 批量录入都走这。
 
+    两种操作都需要 allow_llm_origin 与当前服务来源一致，否则返回 403。
     commit=false（默认）：只返回解析预览，**不落盘**（让用户/GUI 先确认）。
     commit=true：**非破坏**写入 —— 只加 portfolio 里还没有的 symbol、cash 只填当前为 0 的币种，
     已存在的 symbol / 已有余额的币种跳过并在 summary 里报告，绝不覆盖真实数据（重复导入幂等）。
     需要后端配 LLM key（无 key → 400）。等价 CLI `run.sh import`。
     """
-    from openinvest.services.holdings_import import commit_parsed, parse_holdings
+    from openinvest.services.holdings_import import HoldingsConsentRequired, commit_parsed, parse_holdings
 
     try:
-        parsed = parse_holdings(body.content)
+        parsed = parse_holdings(body.content, allow_llm_origin=body.allow_llm_origin)
+    except HoldingsConsentRequired as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as e:  # 无 LLM key
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:  # noqa: BLE001  LLM 调用/解析失败

@@ -23,6 +23,32 @@ if str(ROOT) not in sys.path:
 OUTBOUND_KEYS = ("CHATBOT_ALERT_URL", "CHATBOT_INTERNAL_KEY", "EMAIL_SENDER", "EMAIL_PASSWORD", "DIGEST_EMAIL_TO")
 
 
+@pytest.fixture
+def native_bank_session_clock(monkeypatch, request):
+    """Keep native live assertions inside an open Taipei session regardless of wall time."""
+    from datetime import datetime, timezone
+
+    from openinvest.services import review_plans
+
+    moment = [datetime(2026, 11, 30, 9, 30, tzinfo=timezone.utc)]
+    plan_time = review_plans._now
+
+    class SourceClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment[0].astimezone(tz) if tz else moment[0].replace(tzinfo=None)
+
+    monkeypatch.setattr("openinvest.core.decision_evidence.utc_now", lambda: moment[0])
+    monkeypatch.setattr("openinvest.core.memory_store._now_iso", lambda: moment[0].isoformat(timespec="seconds"))
+    monkeypatch.setattr("openinvest.utils.market_observation.observation_now", lambda: moment[0])
+    monkeypatch.setattr("openinvest.services.agent_queue._now", lambda: moment[0])
+    monkeypatch.setattr(review_plans, "_now", lambda explicit=None: plan_time(moment[0] if explicit is None else explicit))
+    monkeypatch.setattr("openinvest.services.source_reporting.datetime", SourceClock)
+    if getattr(request.module, "datetime", None) is datetime:
+        monkeypatch.setattr(request.module, "datetime", SourceClock)
+    return moment
+
+
 @pytest.fixture(autouse=True)
 def _isolate_invest_env(monkeypatch):
     """测试与开发者本地 .env 隔离（修"配置渗进测试"这一类 bug）。
@@ -41,8 +67,10 @@ def _isolate_invest_env(monkeypatch):
     成为真正的 per-test config 隔离闸（不再只隔离 env 一半）。
     """
     from openinvest.core.config import reset_config
-    for key in [k for k in os.environ if k.startswith("INVEST_")
-                and not (_ISOLATED_RUN and k in ("INVEST_HOME", "INVEST_TEST_ISOLATED"))] + list(OUTBOUND_KEYS):
+    keep = {"INVEST_HOME", "INVEST_TEST_ISOLATED"} if _ISOLATED_RUN else set()
+    prefixes = ("INVEST_", "OPENINVEST_CHRONOS_", "OPENINVEST_EQUIBLES_")
+    keys = {key for key in os.environ if key.startswith(prefixes)} - keep
+    for key in keys.union(OUTBOUND_KEYS, {"EQUIBLES_API_KEY"}):
         monkeypatch.delenv(key, raising=False)
     # 测试环境没有 LLM key，reasoning_by_agent() 自动判会落到 agent 模式；既有测试断言的是
     # backend 行为，默认钉 backend，测 agent 模式的测试在 body 里 setenv("…", "agent")
@@ -59,6 +87,13 @@ def _isolate_memory_root(tmp_path, monkeypatch):
     需要特定目录的测试照常在 test body 里 patch MEMORY_ROOT（晚于本 fixture，不冲突）。"""
     import openinvest.core.memory_store as ms
     monkeypatch.setattr(ms, "MEMORY_ROOT", tmp_path / "_memory_root")
+    monkeypatch.setenv("OPENINVEST_SHARED_CACHE_DIR", str(tmp_path / "_market_cache"))
+    # A price alert in another test may have written events into the default
+    # database. Recall and the account's evidence verifier must see the same owner.
+    from openinvest.core.runner import event_brief
+    from openinvest.db import event_store
+    monkeypatch.setattr(event_store, "DB_PATH", str(ms.MEMORY_ROOT / "db" / "events.db"))
+    monkeypatch.setattr(event_brief, "_EVENT_STORE_SINGLETON", None)
 
 
 @pytest.fixture(autouse=True)
@@ -141,3 +176,41 @@ def _no_digest_calendar_network(monkeypatch):
     测试默认当取不到（→ "无数据源"），任何经 daily_report.run 的测试都不会真发请求；
     要测日历的测试显式给 build_holdings_digest 传 calendar_fn。"""
     monkeypatch.setattr("openinvest.services.holdings_digest._yf_calendar", lambda symbol: {})
+
+
+@pytest.fixture
+def research_publication(tmp_path):
+    """Publish a signed synthetic universe to a static origin and download through the public API."""
+    import json
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from openinvest.core.evidence_eligibility import digest
+    from openinvest.services.research_bundle import get_research_bundle
+    from tests.integrity_helpers import review_synthetic_release
+
+    key = Ed25519PrivateKey.generate()
+    origin = tmp_path / 'public-origin'
+
+    def publish(root, *, version='v1', fields=None, approved=('annualized_volatility', 'target_weight'), **changes):
+        payload = {
+            'schema_version': 1, 'universe_id': 'public-us', 'version': version, 'author': 'research-publisher',
+            'feature_version': 'f1', 'universe_version': 'u1', 'currency': 'USD', 'price_basis': 'adjusted_close',
+            'training_cutoff': '2025-01-01T00:00:00Z', 'data_available_at': '2025-01-02T00:00:00Z',
+            'first_available_at': '2025-01-03T00:00:00Z', 'effective_at': '2025-01-04T00:00:00Z',
+            'expires_at': '2035-01-04T00:00:00Z', 'rollback_version': None,
+            'protocol_sha256': digest('test-protocol'), 'parent_hashes': {'test:dataset': digest('test-dataset')},
+            'fields': fields if fields is not None else {
+                'annualized_volatility': {'kind': 'descriptive_risk', 'unit': 'fraction_per_sqrt_year',
+                                          'values': {'AAA': 0.3, 'BBB': 0.2}},
+                'target_weight': {'kind': 'predictive', 'unit': 'fraction', 'values': {'AAA': 0.6, 'BBB': 0.3}},
+                'factor_score': {'kind': 'predictive', 'unit': 'normalized_score', 'values': {'AAA': 0.77}},
+            }, **changes,
+        }
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+        released = origin / payload['universe_id'] / f'{version}.json'
+        released.parent.mkdir(parents=True, exist_ok=True)
+        released.write_text(json.dumps({'payload': payload, 'signature': key.sign(raw).hex()}))
+        review_synthetic_release(root, origin, key.public_key().public_bytes_raw().hex(), payload,
+                                 approved, feature_version='f1')
+        return get_research_bundle(payload['universe_id'], payload['first_available_at'], version, root=root)
+
+    return publish

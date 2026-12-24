@@ -189,6 +189,18 @@ def test_invalid_inputs_raise():
         _plan(_scenario(), total=0)
 
 
+def test_amount_order_does_not_round_fractional_units_above_holding():
+    row = _by(_plan([_pos("BTC-USD", 6, 0, price=100_000, lot=None)], cash=0, total=6,
+                    target_cash_pct=1, mode="sell_to_rebalance"))["BTC-USD"]
+    assert (row["action"], row["amount"], row["units"]) == ("SELL", 6, 0.00006)
+
+
+def test_fees_exhausting_leveraged_nav_have_no_post_trade_weights():
+    position = {**_pos("A", 100, 0, price=1, lot=1), "sell_fee_rate": 0.10}
+    with pytest.raises(ValueError, match="净资产"):
+        _plan([position], cash=-90, total=10, target_cash_pct=1, mode="sell_to_rebalance")
+
+
 @pytest.mark.parametrize("symbol,kind,by_amount,lot,note", [
     ("510300.SS", "equity", False, 100, ""),
     ("000001.SZ", "equity", False, 100, ""),
@@ -206,3 +218,40 @@ def test_invalid_inputs_raise():
 def test_infer_lot_size(symbol, kind, by_amount, lot, note):
     got_lot, got_note = infer_lot_size(symbol, kind, by_amount)
     assert got_lot == lot and note in got_note
+
+
+def test_hybrid_uses_net_sale_proceeds_and_rounds_net_buy_budget_to_lots():
+    # Sell 6,000 with a 120 fee. The 5,880 proceeds fund five 1,000 lots plus a 50 fee.
+    positions = [
+        {**_pos("A", 8_000, .2, price=100, lot=10), "sell_fee_rate": .02},
+        {**_pos("B", 0, .6, price=10, lot=100), "buy_fee_rate": .01},
+    ]
+    plan = plan_rebalance(positions, cash=2_000, total=10_000, target_stock_pct=.8, target_cash_pct=.2,
+                          cash_floor=2_000, band_pct=0, mode="hybrid")
+    a, b = _by(plan).values()
+    assert (a["symbol"], a["action"], a["units"], a["amount"], a["fee"]) == ("A", "SELL", 60, 6_000, 120)
+    assert (b["symbol"], b["action"], b["units"], b["amount"], b["fee"]) == ("B", "BUY", 500, 5_000, 50)
+    totals = plan["totals"]
+    assert (totals["fees"], totals["cash_after"]) == (170, 2_830)
+    assert totals["cash_after_pct"] == round(2_830 / 9_830 * 100, 2)
+
+
+def test_hybrid_only_counts_settlement_cash_above_floor_when_funding_buys():
+    # 300 in cash is all reserved. C has no executable quote. Selling 200 of A funds 200 of B.
+    positions = [_pos("A", 400, .2, price=1, lot=1), _pos("B", 0, .2, price=1, lot=1),
+                 _pos("C", 300, .5, price=None)]
+    plan = plan_rebalance(positions, cash=300, total=1_000, target_stock_pct=.9, target_cash_pct=.1,
+                          cash_floor=300, band_pct=0, mode="hybrid")
+    rows = _by(plan)
+    assert (rows["A"]["action"], rows["A"]["amount"]) == ("SELL", 200)
+    assert (rows["B"]["action"], rows["B"]["amount"]) == ("BUY", 200)
+    assert rows["C"]["action"] == "NONE"
+    assert plan["totals"]["cash_after"] == 300
+
+
+def test_amount_order_rounds_in_settlement_currency():
+    position = {**_pos("ETF", 0, .019, price=2., fx=2.5, lot=None), "amount_step": 2.5}
+    # The desired 19 base units buy 7 whole units of native currency, at 2 per share.
+    row = _by(_plan([position], total=1000, cash=1000, target_cash_pct=.981,
+                    target_stock_pct=.019, band_pct=0))["ETF"]
+    assert (row["action"], row["amount"], row["units"]) == ("BUY", 17.50, 3.5)
