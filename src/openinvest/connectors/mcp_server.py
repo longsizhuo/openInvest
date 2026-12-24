@@ -2104,6 +2104,53 @@ async def _run_stdio(proto) -> None:
         await mcp._mcp_server.run(read_stream, write_stream, mcp._mcp_server.create_initialization_options())
 
 
+DASHBOARD_APP_URI = "ui://openinvest/dashboard.html"
+
+
+@mcp.resource(
+    DASHBOARD_APP_URI,
+    name="openInvest Dashboard",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": False}},
+)
+def dashboard_html() -> str:
+    """Return the static app shell without any account data."""
+    from pathlib import Path
+
+    return Path(__file__).with_name("dashboard_app.html").read_text(encoding="utf-8")
+
+
+@_tool(
+    annotations=_RO,
+    title="openInvest Dashboard",
+    meta={
+        "ui": {"resourceUri": DASHBOARD_APP_URI},
+        "com.google.antigravity/ui": {"entrypoints": [{"type": "aux_pane", "title": "openInvest"},
+                                                    {"type": "global", "title": "openInvest"}]},
+    },
+)
+def open_dashboard(
+    days: Annotated[int, Field(ge=1, le=3650, description="History lookback in calendar days.")] = 30,
+) -> Any:
+    """Show current positions, cash and up to 30 recent historical decisions and ledger entries."""
+    _check_advisory()
+    from mcp.types import CallToolResult, TextContent
+    from openinvest.services.skill_views import build_dashboard_view
+
+    payload = build_dashboard_view(days)
+    summary = {
+        "total_assets_cny": payload["total_assets_cny"],
+        "holdings_count": len(payload["all_holdings"]),
+        "decisions_count": len(payload["decisions"]),
+        "history_count": len(payload["history"]),
+        "notices": payload["notices"],
+    }
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(summary, ensure_ascii=False))],
+        structuredContent=payload,
+    )
+
+
 def main() -> None:
     import argparse
     import os
