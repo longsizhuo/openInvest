@@ -194,9 +194,19 @@ def sentinel(*,since=None,max_news=20):
                 if phase=='unresolved':unresolved+=1
         # The main scheduler owns RSS/search adapters and the independent price
         # sentinel. This task owns only the captured provider queue above.
-        status='ok' if coverage.get('status')=='ok' and outcome.get('status')=='ok' and not unresolved and not time_unknown else 'degraded'
+        # A live sentinel assesses this poll. Keep any older gap in the
+        # collection ledger, and never equate it to a certified quiet window.
+        from openinvest.services.news_collection import SOURCES
+        fresh = (coverage.get("status") == "ok" or (
+            coverage.get("status") == "coverage_incomplete"
+            and coverage.get("live_status") == "ok"
+            and coverage.get("historical_backfill_required") is True
+            and set(coverage.get("sources") or {}) == set(SOURCES)
+            and all(item.get("live_covered") is True for item in coverage["sources"].values())
+        ))
+        status='ok' if fresh and outcome.get('status')=='ok' and not unresolved and not time_unknown else 'degraded'
         reasons=[]
-        if coverage.get('status')!='ok':reasons.append('source_coverage_incomplete_or_uninitialized')
+        if not fresh:reasons.append('source_coverage_incomplete_or_uninitialized')
         if outcome.get('status')!='ok':reasons.append('source_normalization_failed')
         if unresolved:reasons.append('source_normalization_requires_reconciliation_no_automatic_regeneration')
         if time_unknown:reasons.append('source_publication_time_unknown_requires_review')

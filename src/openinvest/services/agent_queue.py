@@ -537,7 +537,7 @@ def record_legacy_committee_disposition(request_id, symbol, *, operator, reason,
 
 def enqueue_committee(symbols: List[str], event_ids: List[str], reason: str = "", *, request_key: str | None = None,
                       plan_source=None, valid_until=None, memory_root=None, event_versions=None,
-                      source_notification_id=None, bank_cost_review=False) -> str:
+                      source_notification_id=None, bank_cost_review=False, market_signal_review=False) -> str:
     """event_trigger 在 agent 模式下用它代替 POST /api/committee/run。返回 "queued:<id>"。"""
     import hashlib
     qid = hashlib.sha256(request_key.encode()).hexdigest()[:24] if request_key else uuid.uuid4().hex[:12]
@@ -565,6 +565,11 @@ def enqueue_committee(symbols: List[str], event_ids: List[str], reason: str = ""
         row["valid_until"] = valid_until
     if source_notification_id is not None:
         row['source_notification_id'] = source_notification_id
+    if market_signal_review:
+        if (market_signal_review is not True or not source_notification_id or not event_ids or not event_versions
+                or bank_cost_review or plan_source or type(valid_until) not in (int, float)):
+            raise ValueError("invalid bound market review")
+        row["market_signal_review"] = True
     if bank_cost_review:
         from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
         if (bank_cost_review is not True or list(symbols) != [_BANK_GOLD_SYMBOL] or event_ids
@@ -677,6 +682,10 @@ def bind_context_requests(memory_root,symbol,event_brief,prepared_at,*,source_pl
                         or any(ch not in "0123456789abcdef" for ch in source_id)):
                     continue
                 binding["source_notification_id"] = source_id
+                if request.get("market_signal_review") is True:
+                    if required != binding["event_versions"]:
+                        continue
+                    binding["market_signal_review"] = True
                 if request.get("bank_cost_review") is True:
                     binding["bank_cost_review"] = True
             if "plan_source" in request:
@@ -684,7 +693,7 @@ def bind_context_requests(memory_root,symbol,event_brief,prepared_at,*,source_pl
                 if not _covers_plan_source(source, symbol, source_plan_bindings):
                     continue
                 binding["plan_source"] = source
-            if (symbol == _BANK_GOLD_SYMBOL and "valid_until" in request
+            if ((symbol == _BANK_GOLD_SYMBOL or binding.get("market_signal_review")) and "valid_until" in request
                     and ("source_notification_id" in binding or "plan_source" in binding)):
                 deadline = request["valid_until"]
                 if type(deadline) not in (int, float) or not isfinite(deadline) or deadline <= prepared.timestamp():
@@ -732,6 +741,8 @@ def acknowledge_context_decision(memory_root,context_id,decision_id):
                     continue
                 if ("source_notification_id" in item
                         and item["source_notification_id"] != original.get("source_notification_id")):
+                    continue
+                if item.get("market_signal_review") != original.get("market_signal_review"):
                     continue
                 if "plan_source" in original or "plan_source" in item:
                     source = original.get("plan_source")

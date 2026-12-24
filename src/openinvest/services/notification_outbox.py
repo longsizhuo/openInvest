@@ -19,6 +19,43 @@ from openinvest.core.memory_store import MemoryStore
 log = logging.getLogger(__name__)
 
 
+_RAW_CATEGORIES = ("event", "market_risk", "market_opportunity", "plan_review")
+
+
+def decision_only(category, payload):
+    """Raw messages are optional. A user-defined alert is a separate, explicit request."""
+    if os.getenv("INVEST_DECISION_NOTICES_ONLY") != "1" or category not in _RAW_CATEGORIES:
+        return False
+    events = payload.get("events") or []
+    return category == "plan_review" or not events or not all(
+        event.get("event_type") == "price_alert" and "user_price_alert" in event.get("entities", ())
+        and (event.get("_market_witness") or {}).get("kind") in ("native_quote_alert", "native_bank_alert")
+        for event in events
+    )
+
+
+def _suppress_old_raw_deliveries(db, now, only_id):
+    """Apply the new policy to old queue entries before the delivery LIMIT."""
+    if os.getenv("INVEST_DECISION_NOTICES_ONLY") != "1":
+        return
+    marks = ",".join("?" for _ in _RAW_CATEGORIES)
+    rows = db.execute(
+        f"""SELECT n.id,n.category,n.payload FROM notifications n
+            WHERE n.category IN ({marks}) AND n.policy != 'analysis_only' AND n.expires>?
+              AND (? IS NULL OR n.id=?) AND EXISTS (
+                SELECT 1 FROM deliveries d WHERE d.notification_id=n.id
+                AND d.status NOT IN ('accepted','unknown','sending','suppressed','expired')
+                AND COALESCE(d.lease_until,0)<=?)""",
+        (*_RAW_CATEGORIES, now, only_id, only_id, now),
+    ).fetchall()
+    ids = [(row["id"], now) for row in rows if decision_only(row["category"], json.loads(row["payload"]))]
+    db.executemany(
+        """UPDATE deliveries SET status='suppressed',last_error='raw_notice_disabled_by_owner',
+           lease_until=NULL,lease_token=NULL WHERE notification_id=? AND COALESCE(lease_until,0)<=?
+           AND status NOT IN ('accepted','unknown','sending','suppressed','expired')""", ids,
+    )
+
+
 class NotificationOutbox:
     def __init__(self, store: MemoryStore | None = None):
         self.store = store or MemoryStore()
@@ -99,6 +136,8 @@ class NotificationOutbox:
             "notification_id": ident,
             "instance_environment_bound": self.store.data_root.resolve() == INVEST_ROOT.resolve(),
         }
+        if decision_only(category, payload):
+            policy = "analysis_only"
         with self.connection() as db:
             db.execute(
                 "INSERT OR IGNORE INTO notifications VALUES(?,?,?,?,?,?)",
@@ -229,9 +268,12 @@ class NotificationOutbox:
         if sender is None:
             self.recover_discord_receipts(now=now)
         with self.connection() as db:
+            _suppress_old_raw_deliveries(db, clock, only_id)
             db.execute(
                 """UPDATE deliveries SET status='expired',last_error='delivery_expired'
-                WHERE status NOT IN ('accepted','expired') AND COALESCE(lease_until,0)<=?
+                WHERE status NOT IN ('accepted','expired','suppressed','unknown','sending')
+                  AND NOT (status='disabled' AND attempts=0)
+                  AND COALESCE(lease_until,0)<=?
                   AND notification_id IN (SELECT id FROM notifications WHERE expires<=?)""",
                 (clock, clock),
             )
@@ -263,14 +305,28 @@ class NotificationOutbox:
                 if time.monotonic() - delivery_started >= max_seconds:
                     break
                 clock = now.timestamp() + time.monotonic() - started
-                enabled = policy_enabled(item["policy"])
+                enabled = policy_enabled(item["policy"]) and not decision_only(item["category"], payload)
                 token = uuid.uuid4().hex
                 with self.connection() as db:
                     db.execute("BEGIN IMMEDIATE")
+                    # The other channel may have made this notification eligible.
+                    # Never touch a terminal receipt or a lease owned by another worker.
+                    candidate = db.execute(
+                        """SELECT 1 FROM deliveries WHERE notification_id=? AND channel=?
+                           AND status NOT IN ('accepted','unknown','sending','suppressed','expired')
+                           AND COALESCE(lease_until,0)<=?""",
+                        (ident, channel, clock),
+                    ).fetchone()
+                    if not candidate:
+                        continue
                     if item["expires"] <= clock:
                         db.execute(
-                            "UPDATE deliveries SET status='expired',last_error='delivery_expired' WHERE notification_id=? AND status!='accepted'",
-                            (ident,),
+                            """UPDATE deliveries SET status='expired',last_error='delivery_expired'
+                             WHERE notification_id=? AND channel=?
+                               AND status NOT IN ('accepted','expired','suppressed','unknown','sending')
+                               AND NOT (status='disabled' AND attempts=0)
+                               AND COALESCE(lease_until,0)<=?""",
+                            (ident, channel, clock),
                         )
                         continue
                     if not enabled:
@@ -441,6 +497,13 @@ class NotificationOutbox:
                 clock = now.timestamp() + time.monotonic() - started
                 payload_hash = hashlib.sha256(serialized.encode()).hexdigest()
                 with self.connection() as db:
+                    if decision_only(item["category"], payload):
+                        db.execute(
+                            """UPDATE deliveries SET status='suppressed',last_error='raw_notice_disabled_by_owner',
+                               lease_token=NULL,lease_until=NULL WHERE notification_id=? AND channel=?
+                               AND status='preparing' AND lease_token=?""", (ident, channel, token)
+                        )
+                        continue
                     if clock >= item["expires"]:
                         db.execute(
                             "UPDATE deliveries SET status='expired',last_error='delivery_expired',"
