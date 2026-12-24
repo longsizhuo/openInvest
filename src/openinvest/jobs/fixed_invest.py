@@ -95,7 +95,9 @@ def sentinel(*,since=None,max_news=20):
         from openinvest.core.evidence_eligibility import EvidenceIntegrityError
         now=datetime.now(timezone.utc);cutoff=now-timedelta(days=load_config().event.rag_window_days)
         pending = None
-        views=GovernanceReads()
+        # A fixed job can claim paid work. A changed snapshot must end this run
+        # before any claim, even if a subsequent read would succeed.
+        views = GovernanceReads(retry_registry_read=False)
         eligible=[];unqualified=0;historical=0;time_unknown=0;unresolved=0
         selected=[]
         try:

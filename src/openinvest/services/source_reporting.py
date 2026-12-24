@@ -89,7 +89,9 @@ class GovernanceReads:
     """
     _READ_ATTEMPTS = 3
 
-    def __init__(self):self.views={}
+    def __init__(self, *, retry_registry_read: bool = True):
+        self.views = {}
+        self.retry_registry_read = retry_registry_read
 
     @staticmethod
     def identity(root):
@@ -106,7 +108,7 @@ class GovernanceReads:
 
     def get(self,root):
         root=Path(root).resolve()
-        for _ in range(self._READ_ATTEMPTS):
+        for _ in range(self._READ_ATTEMPTS if self.retry_registry_read else 1):
             before=self.identity(root)
             cached=self.views.get(root)
             if cached is not None and cached[0]==before:
