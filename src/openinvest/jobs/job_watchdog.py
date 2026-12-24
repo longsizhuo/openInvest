@@ -262,10 +262,11 @@ def find_agent_backlog(now: datetime) -> List[Dict[str, Any]]:
         else:
             active += 1
     if oldest and now - oldest > AGENT_DRAIN_STALE:
+        hint = "（可用 openinvest pending_news --dismiss-expired 批量结清过期积压）" if expired else ""
         findings.append({
             "key": f"agent_news_unfinished:{oldest.isoformat()}", "since": oldest + AGENT_DRAIN_STALE,
             "active_news": active, "expired_news": expired,
-            "text": f"新闻待处理 {active} 条，已过期未处理 {expired} 条，最早排队 {oldest.isoformat()}。",
+            "text": f"新闻待处理 {active} 条，已过期未处理 {expired} 条，最早排队 {oldest.isoformat()}。{hint}",
         })
     return findings
 

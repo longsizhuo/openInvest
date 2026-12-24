@@ -607,6 +607,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dismiss", nargs="*", default=[], metavar="URL", help="判定无关的 url，不再出现")
     p.add_argument("--dismiss-source-ids",nargs="*",default=[],help="仅略过已审核的来源版本，更正仍可进入待办")
     p.add_argument("--include-expired",action="store_true",help="查看仍未处理的过期来源，供核对恢复")
+    p.add_argument("--dismiss-expired",action="store_true",help="批量结清已过期的待处理新闻快照并写审计回执（不动 48h 内活跃项）")
+    p.add_argument("--older-than-hours",type=float,default=48.0,help="与 --dismiss-expired 配合，只结清早于该小时数的过期项（最少 48）")
+    p.add_argument("--reason",default="expired_backlog_cleanup",help="与 --dismiss-expired 配合的审计原因")
+    p.add_argument("--operator",default="operator",help="与 --dismiss-expired 配合的操作者标识")
+    p.add_argument("--dry-run",action="store_true",help="与 --dismiss-expired 配合，仅预览数量不落盘")
     p.set_defaults(func=cmd_pending_news)
 
     p=sub.add_parser("collect_news",help="保存原始新闻快照与逐来源覆盖水位，不调用模型")

@@ -26,6 +26,8 @@ from typing import Any, Dict, Optional, Tuple
 _DEFAULT_BASE_URL = "https://api.deepseek.com"
 _DEFAULT_MODEL = "deepseek-v4-flash"
 _DEFAULT_PROVIDER = "openai"
+_GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+_GEMINI_DEFAULT_MODEL = "gemini-3-flash-preview"
 
 _HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _HEADER_VALUE_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
@@ -44,31 +46,73 @@ _RESERVED_HEADERS = frozenset({
 })
 
 
+def _is_gemini_route(provider: str, model: str, base_url: str) -> bool:
+    p = (provider or "").strip().lower()
+    m = (model or "").strip().lower()
+    b = (base_url or "").strip().lower()
+    return (
+        p == "gemini"
+        or "gemini" in m
+        or "generativelanguage.googleapis.com" in b
+        or "aiplatform.googleapis.com" in b
+    )
+
+
+def _resolve_llm_config(
+    default_model: str = _DEFAULT_MODEL,
+    default_base_url: str = _DEFAULT_BASE_URL,
+) -> Tuple[Optional[str], str, str, str]:
+    provider_raw = (os.getenv("LLM_PROVIDER") or "").strip().lower()
+    provider = provider_raw or _DEFAULT_PROVIDER
+    explicit_base = os.getenv("LLM_BASE_URL") or ""
+    explicit_model = os.getenv("LLM_MODEL") or ""
+    if _is_gemini_route(provider, explicit_model, explicit_base):
+        api_key = (
+            os.getenv("LLM_API_KEY")
+            or os.getenv("GEMINI_API_KEY")
+            or os.getenv("GOOGLE_API_KEY")
+        )
+        base_url = (
+            explicit_base
+            or os.getenv("GEMINI_BASE_URL")
+            or _GEMINI_DEFAULT_BASE_URL
+        )
+        model = (
+            explicit_model
+            or os.getenv("GEMINI_MODEL")
+            or _GEMINI_DEFAULT_MODEL
+        )
+        return api_key or None, base_url, model, provider
+    api_key = os.getenv("LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY")
+    base_url = (
+        explicit_base
+        or os.getenv("DEEPSEEK_BASE_URL")
+        or default_base_url
+    )
+    model = (
+        explicit_model
+        or os.getenv("DEEPSEEK_MODEL")
+        or default_model
+    )
+    return api_key or None, base_url, model, provider
+
+
 def get_llm_config() -> Tuple[str, str, str, str]:
     """读取 LLM 配置，返回 (api_key, base_url, model, provider)
 
     优先级:
         1. ``LLM_*`` 系列环境变量（通用，新代码推荐用）
-        2. ``DEEPSEEK_*`` 系列（向后兼容，最常见 fork 用户）
-        3. 默认 deepseek-v4-flash @ https://api.deepseek.com
+        2. ``LLM_PROVIDER=gemini``（或 Gemini 模型/端点）→ 兜底 ``GEMINI_API_KEY`` / ``GOOGLE_API_KEY``
+           与 Google AI Studio OpenAI 兼容端点
+        3. ``DEEPSEEK_*`` 系列（向后兼容，最常见 fork 用户）
+        4. 默认 deepseek-v4-flash @ https://api.deepseek.com
 
     Raises:
-        SystemExit: API key 既没 ``LLM_API_KEY`` 也没 ``DEEPSEEK_API_KEY``
+        SystemExit: 对应路由的 API key 缺失
     """
-    api_key = os.getenv("LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY")
+    api_key, base_url, model, provider = _resolve_llm_config()
     if not api_key:
-        raise SystemExit("❌ LLM_API_KEY 或 DEEPSEEK_API_KEY 未设")
-    base_url = (
-        os.getenv("LLM_BASE_URL")
-        or os.getenv("DEEPSEEK_BASE_URL")
-        or _DEFAULT_BASE_URL
-    )
-    model = (
-        os.getenv("LLM_MODEL")
-        or os.getenv("DEEPSEEK_MODEL")
-        or _DEFAULT_MODEL
-    )
-    provider = os.getenv("LLM_PROVIDER", _DEFAULT_PROVIDER)
+        raise SystemExit("❌ LLM_API_KEY / GEMINI_API_KEY / DEEPSEEK_API_KEY 未设")
     return api_key, base_url, model, provider
 
 
@@ -83,19 +127,20 @@ def get_llm_config_safe(
     Returns:
         (api_key_or_none, base_url, model, provider)
     """
-    api_key = os.getenv("LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY")
-    base_url = (
-        os.getenv("LLM_BASE_URL")
-        or os.getenv("DEEPSEEK_BASE_URL")
-        or default_base_url
+    return _resolve_llm_config(default_model=default_model, default_base_url=default_base_url)
+
+
+def is_gemini(
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> bool:
+    _, cfg_base, cfg_model, cfg_provider = get_llm_config_safe()
+    return _is_gemini_route(
+        provider if provider is not None else cfg_provider,
+        model if model is not None else cfg_model,
+        base_url if base_url is not None else cfg_base,
     )
-    model = (
-        os.getenv("LLM_MODEL")
-        or os.getenv("DEEPSEEK_MODEL")
-        or default_model
-    )
-    provider = os.getenv("LLM_PROVIDER", _DEFAULT_PROVIDER)
-    return api_key, base_url, model, provider
 
 
 def get_llm_extra_headers(raw: Optional[str] = None) -> Dict[str, str]:
@@ -219,7 +264,8 @@ def get_dspy_lm(temperature: float = 0.2, max_tokens: int = 1500):
     """
     import dspy
     api_key, base_url, model, provider = get_llm_config()
-    api_base = base_url + "/v1" if not base_url.endswith("/v1") else base_url
+    clean_base = base_url.rstrip("/")
+    api_base = clean_base if clean_base.endswith(("/v1", "/openai")) else clean_base + "/v1"
     extra_headers = get_llm_extra_headers()
     lm_kwargs: Dict[str, Any] = {
         "api_key": api_key,

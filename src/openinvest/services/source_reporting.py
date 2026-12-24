@@ -29,9 +29,48 @@ class ReportingPolicy(Eligibility):
     """One immutable governance view per read, never a cross-request TTL cache."""
     def __init__(self,root):
         super().__init__(root)
-        self.denied=super().excluded_ids()
-        try:self.snapshot=super()._state()
-        except (OSError,ValueError):self.snapshot=None
+        from collections import deque
+
+        excl_path = self.directory / "exclusions.jsonl"
+        reg_path = self.directory / "eligibility.json"
+        if not excl_path.exists() and not reg_path.exists():
+            self.denied = set()
+            self.snapshot = None
+            return
+        try:
+            rows = [json.loads(line) for line in excl_path.read_text().splitlines() if line.strip()]
+            if any(not isinstance(row, dict) or not isinstance(row.get("artifact_id"), str) or not row["artifact_id"] for row in rows):
+                raise ValueError("invalid exclusion row")
+            revoked = {row["artifact_id"] for row in rows}
+            if any(not isinstance(key, str) or not key for key in revoked):
+                raise ValueError("invalid exclusion id")
+            has_registry = reg_path.exists()
+            registry = json.loads(reg_path.read_text()) if has_registry else {"schema": 1, "artifacts": {}}
+            if not isinstance(registry, dict) or registry.get("schema") != 1 or not isinstance(registry.get("artifacts"), dict):
+                raise ValueError("invalid eligibility registry structure")
+            artifacts = registry["artifacts"]
+            excluded = set(revoked)
+            children: dict[str, list[str]] = {}
+            for key, value in artifacts.items():
+                if (not isinstance(key, str) or not key or not isinstance(value, dict)
+                        or not isinstance(value.get("parents", []), list)
+                        or any(not isinstance(parent, str) or not parent for parent in value.get("parents", []))):
+                    raise ValueError("invalid parent lineage structure")
+                if value.get("deleted") is True or value.get("research_participation") == "revoked":
+                    excluded.add(key)
+                for parent in value.get("parents", []):
+                    children.setdefault(parent, []).append(key)
+            pending = deque(excluded)
+            while pending:
+                for child in children.get(pending.popleft(), ()):
+                    if child not in excluded:
+                        excluded.add(child)
+                        pending.append(child)
+            self.denied = excluded
+            self.snapshot = (artifacts, revoked) if has_registry else None
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            raise EvidenceIntegrityError("DATA_UNTRUSTED: exclusion ledger unavailable") from e
+
     def excluded_ids(self):return self.denied
     def _state(self):
         if self.snapshot is None:raise ValueError("no reviewed source registry")
@@ -48,6 +87,8 @@ class GovernanceReads:
     This caches administrative inputs, never an authorization result. Callers
     recheck the identity before acting on a successful qualification.
     """
+    _READ_ATTEMPTS = 3
+
     def __init__(self):self.views={}
 
     @staticmethod
@@ -64,13 +105,17 @@ class GovernanceReads:
         return tuple(result)
 
     def get(self,root):
-        root=Path(root).resolve();before=self.identity(root);cached=self.views.get(root)
-        if cached is not None and cached[0]==before:return cached[1]
-        policy=ReportingPolicy(root)
-        if self.identity(root) != before:
-            raise GovernanceViewChanged('DATA_UNTRUSTED: governance changed during source read')
-        self.views[root]=(before,policy)
-        return policy
+        root=Path(root).resolve()
+        for _ in range(self._READ_ATTEMPTS):
+            before=self.identity(root)
+            cached=self.views.get(root)
+            if cached is not None and cached[0]==before:
+                return cached[1]
+            policy=ReportingPolicy(root)
+            if self.identity(root) == before:
+                self.views[root]=(before,policy)
+                return policy
+        raise GovernanceViewChanged('DATA_UNTRUSTED: governance changed during source read')
 
     def is_current(self,policy):
         cached=self.views.get(policy.root)

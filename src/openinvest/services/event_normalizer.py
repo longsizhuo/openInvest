@@ -95,6 +95,16 @@ Return STRICT JSON: an object with one key "events" whose value is the list. No 
 """
 
 
+_FATAL_PROVIDER_HTTP_STATUSES = frozenset({401, 402, 403})
+
+
+def _provider_http_status(exc: BaseException) -> Optional[int]:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status if isinstance(status, int) and 100 <= status <= 599 else None
+
+
 def normalize(
     items: List[RawNewsItem],
     *,
@@ -147,7 +157,8 @@ def normalize(
 
     results: List[NormalizedEvent] = list(cached)
     # 分批，每批 MAX_BATCH 条
-    for i in range(0, len(items), MAX_BATCH):
+    total_batches = -(-len(items) // MAX_BATCH)
+    for batch_idx, i in enumerate(range(0, len(items), MAX_BATCH)):
         batch = items[i:i + MAX_BATCH]
         if stats is not None:
             stats["batches"] += 1
@@ -160,11 +171,27 @@ def normalize(
                 model=model or _m,
                 api_key=api_key,
                 base_url=base_url or _bu,
+                provider=_p,
             )
         except Exception as e:
             log.warning(f"normalize batch starting idx={i} 失败: {type(e).__name__}: {e}")
             if stats is not None:
                 stats["failed_batches"] += 1
+            http_status = _provider_http_status(e)
+            if http_status in _FATAL_PROVIDER_HTTP_STATUSES:
+                remaining = total_batches - batch_idx - 1
+                if remaining > 0:
+                    log.warning(
+                        "normalize 命中致命 Provider 错误 HTTP %d，熔断跳过剩余 %d 批",
+                        http_status,
+                        remaining,
+                    )
+                    if stats is not None:
+                        stats["batches"] += remaining
+                        stats["failed_batches"] += remaining
+                if stats is not None:
+                    stats["aborted_fatal_status"] = http_status
+                break
             continue
 
         rejected_index=False
@@ -207,6 +234,7 @@ def _call_flash_batch(
     model: str,
     api_key: str,
     base_url: str,
+    provider: str = "openai",
 ) -> List[NormalizedEvent]:
     """单批调用 flash，返回 NormalizedEvent 列表（embedding 暂为空，由 normalize 加）"""
     from openai import OpenAI
@@ -229,18 +257,15 @@ def _call_flash_batch(
         f"<news_items>\n{json.dumps(payload_items, ensure_ascii=False)}\n</news_items>"
     )
 
-    from openinvest.utils.llm import openai_client_kwargs
+    from openinvest.utils.llm import get_thinking_disable_kwargs, openai_client_kwargs
     client = OpenAI(**openai_client_kwargs(api_key, base_url))
     meta = TelemetryMeta(
         agent_role="event_normalizer",
-        provider="deepseek",
+        provider=provider,
         model=model,
     )
     t0 = time.time()
-    extra: Dict[str, Any] = {}
-    if "v4" in model:
-        # v4-flash 默认 thinking 模式且不兼容 response_format / 大 batch；关闭
-        extra["extra_body"] = {"thinking": {"type": "disabled"}}
+    extra: Dict[str, Any] = get_thinking_disable_kwargs(model)
     resp = client.chat.completions.create(
         model=model,
         messages=[

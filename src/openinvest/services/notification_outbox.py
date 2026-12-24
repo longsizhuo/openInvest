@@ -687,6 +687,8 @@ def _quality_reason(decision):
             return "本次台银自动复核超过原请求的有效窗口。"
         if "macro_input_unavailable" in ((decision.get("input_health") or {}).get("input_errors") or []):
             return "本轮缺少有效的宏观行情数据。"
+        if verdict.get("hold_reason") == "provider_unavailable":
+            return "模型服务暂时不可用，本轮未能完成分析。"
         return "行情、账户或来源证据未通过核验。"
     if verdict.get("decision_status") != "REVIEW_REQUIRED":
         return None
