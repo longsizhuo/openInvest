@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.78.2](https://github.com/longsizhuo/openInvest/compare/v0.78.1...v0.78.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **monitoring:** recover public feeds and deliver reviewed outcomes independently ([0ef3aa2](https://github.com/longsizhuo/openInvest/commit/0ef3aa2259ad59c04072e761c0c7bb137d748722))
+
 ## [0.78.1](https://github.com/longsizhuo/openInvest/compare/v0.78.0...v0.78.1) (2026-12-24)
 
 
