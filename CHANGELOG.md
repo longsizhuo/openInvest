@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.78.1](https://github.com/longsizhuo/openInvest/compare/v0.78.0...v0.78.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **llm+watchdog:** add Gemini backend support, 402 circuit breaker, expired news disposition, and governance read retry ([339707b](https://github.com/longsizhuo/openInvest/commit/339707b8fe786d289036be986f710e51cd96fc36))
+* **sentinel:** defer fixed jobs when governance changes during admission ([525ef87](https://github.com/longsizhuo/openInvest/commit/525ef876205928171ccd6683cfb7eb3fb84096a6))
+
 ## [0.78.0](https://github.com/longsizhuo/openInvest/compare/v0.77.2...v0.78.0) (2026-12-20)
 
 
