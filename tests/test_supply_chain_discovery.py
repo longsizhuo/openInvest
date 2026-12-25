@@ -127,11 +127,11 @@ def test_sec_filing_cik_and_name_resolution_watchlist_and_evidence(sec, tmp_path
     )
 
     result = discovery.discover_supply_chain(THEME, as_of="2025-10-03")
-    assert result["watchlist_excluded"] is True
-    assert result["watchlist_status"] == "applied"
+    assert not result["watchlist_excluded"]
+    assert result["watchlist_status"] == "unavailable_as_of"
     assert result["filing_cutoff_date"] == "2025-10-03"
-    assert [row["symbol"] for row in result["candidates"]] == ["OPT", "DELT", "ECHO"]
-    optics, delta, echo = result["candidates"]
+    assert [row["symbol"] for row in result["candidates"]] == ["HELD-A", "WATCH", "OPT", "DELT", "ECHO"]
+    optics, delta, echo = result["candidates"][2:]
     assert optics["cik"] == "0000000103"
     assert optics["filing_date"] == "2025-10-03"
     assert optics["form"] == "8-K"
@@ -161,14 +161,42 @@ def test_sec_filing_cik_and_name_resolution_watchlist_and_evidence(sec, tmp_path
     audit = market_cache.MarketCache(path=tmp_path / "db" / "supply-chain-discovery.sqlite3")
     snapshot = audit.get(discovery._AUDIT_SOURCE, result["audit_snapshot_id"], at=NOW)
     assert snapshot["candidates"] == result["candidates"]
+    assert snapshot["watchlist_status"] == "unavailable_as_of"
+    assert snapshot["watchlist_excluded"] is False
     assert snapshot["discovered_at"] == result["discovered_at"]
     assert market_cache.MarketCache().get(discovery._AUDIT_SOURCE, result["audit_snapshot_id"], at=NOW) is None
 
     included = discovery.discover_supply_chain(THEME, exclude_watchlist=False, as_of="2025-10-03")
-    assert [row["symbol"] for row in included["candidates"][:2]] == ["HELD-A", "WATCH"]
+    assert included["candidates"] == result["candidates"]
+    assert not any(e["source"] == "watchlist" for e in included["errors"])
     assert included["watchlist_excluded"] is False and included["watchlist_status"] == "disabled"
     assert included["ticker_directory"]["status"] == "cached"
     assert [url for url, *_ in calls] == [discovery._EFTS_URL, discovery._EFTS_URL]
+
+
+@pytest.mark.parametrize("cutoff", ["2025-10-03", "2025-10-04T12:00:00-04:00"])
+def test_historical_candidates_ignore_later_holdings_and_targets(sec, cutoff, monkeypatch):
+    responses, _ = sec
+    _seed_directory((101, "HELD-B", "Holding Corp"), (102, "WATCH", "Watch Corp"), (103, "OPT", "Optics Corp"))
+    page = _search_page(_hit(101, score=50), _hit(102, score=40), _hit(103, score=30))
+    responses[discovery._EFTS_URL].extend([page, page, page])
+
+    before = discovery.discover_supply_chain(THEME, as_of=cutoff)
+    _seed_watchlist()
+    after = discovery.discover_supply_chain(THEME, as_of=cutoff)
+    assert [r["symbol"] for r in before["candidates"]] == ["HELD-B", "WATCH", "OPT"]
+    assert after["candidates"] == before["candidates"]
+    for result in (before, after):
+        assert result["status"] == "degraded"
+        assert result["watchlist_status"] == "unavailable_as_of"
+        assert result["watchlist_excluded"] is False
+        assert discovery._error("watchlist", "watchlist_unavailable_as_of") in result["errors"]
+
+    def no_current_ledger():
+        pytest.fail("historical discovery tried to open the current ledger")
+
+    monkeypatch.setattr(discovery, "PortfolioManager", no_current_ledger)
+    assert discovery.discover_supply_chain(THEME, as_of=cutoff)["candidates"] == before["candidates"]
 
 
 def test_timestamp_uses_completed_eastern_filing_days_and_normalizes_utc(sec):
@@ -280,11 +308,12 @@ def test_missing_or_invalid_sec_agent_fails_before_any_http(agent, code, sec, mo
     }]
 
 
-def test_uninitialized_home_still_discovers_without_creating_memory(sec, tmp_path):
+def test_uninitialized_home_still_discovers_without_creating_memory(sec, tmp_path, monkeypatch):
+    monkeypatch.setattr(yfinance.Ticker, "get_info", lambda self: {})
     responses, _ = sec
     responses[discovery._EFTS_URL].append(_search_page(_hit(11)))
-    _seed_directory((11, "OPT", "Optics Corp"))
-    result = discovery.discover_supply_chain(THEME, as_of="2025-10-03")
+    _seed_directory((11, "OPT", "Optics Corp"), at=NOW)
+    result = discovery.discover_supply_chain(THEME)
     assert result["watchlist_status"] == "uninitialized"
     assert result["watchlist_excluded"] is False
     assert result["candidates"][0]["symbol"] == "OPT"
@@ -421,6 +450,7 @@ def test_legitimate_filtered_hits_are_distinct_from_malformed_hits(include_malfo
 
     result = discovery.discover_supply_chain(THEME)
 
+    assert result["watchlist_status"] == "applied" and result["watchlist_excluded"]
     assert result["status"] == ("degraded" if include_malformed else "ok")
     assert result["degraded"] is include_malformed and result["candidates"] == []
     expected = [{"source": "sec_efts", "code": "malformed_hits", "count": 1}] if include_malformed else []
