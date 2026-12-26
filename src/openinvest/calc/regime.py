@@ -32,6 +32,7 @@
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Literal, Optional
 
 # Regime 类型枚举（任何下游引用必须用这个）
@@ -341,10 +342,20 @@ def format_regime_brief(
         regime, metrics.get("price_quantile_2y"), symbol=symbol, prob_hint=prob_hint,
     )
 
+    # INPUTS 行只放 inputs_used（ADR-022 记忆穿越指纹的输入面），**不要**往里塞
+    # 只给 worker 看的辅助量——那会改指纹、让历史 verdict 不可比。
     inputs_str = ", ".join(
         f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}"
         for k, v in inputs.items()
     )
+
+    # 价差变化只用于补充说明，不参与分类或改变 INPUTS 指纹。
+    slope = metrics.get("trend_spread_norm_delta_20d")
+    slope_str = ""
+    if isinstance(slope, (int, float)) and not isinstance(slope, bool) and math.isfinite(slope):
+        delta = round(slope, 2)
+        direction = "持平" if delta == 0 else "增加" if delta > 0 else "减少"
+        slope_str = f"\nTREND_SLOPE: MA20−MA120 有符号价差的 20 日变化 {(delta or 0.0):+.2f} ATR（{direction}）"
 
     # #113：阈值已尺度无关（比值口径），无 per-asset 覆盖
     threshold_str = ", ".join(
@@ -357,6 +368,7 @@ def format_regime_brief(
         f"INPUTS: {inputs_str}\n"
         f"THRESHOLDS: {threshold_str}\n"
         f"STRATEGY_HINT: {hint}"
+        f"{slope_str}"
     )
 
 # 完整历史导出面（含下划线名/常量）——façade `import *` 的完备性依赖本列表
