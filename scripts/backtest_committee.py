@@ -304,10 +304,19 @@ def _patch_tools_to_date(decision_date: str):
         return real_analysis(frame, title, include_source_timestamps=False)
     stack.enter_context(patch.object(ef, "analyze_multi_timeframe", historical_analysis))
 
-    # === 3. get_macro_snapshot 内部用 get_history_data，已自动截断 ===
+    # The historical clock follows the inclusive daily data cutoff. Keep the
+    # public tool argument-free so callers cannot override the clock.
+    from datetime import timezone
+    import openinvest.capabilities.tools as tools
+    decision_end = (cutoff + _td(days=1) - _td(microseconds=1)).replace(tzinfo=timezone.utc)
+
+    def historical_macro():
+        return tools._macro_snapshot_at(decision_end, historical=True)
+
+    stack.enter_context(patch.object(tools, "_impl_get_macro_snapshot", historical_macro))
+    stack.enter_context(patch.dict(tools.TOOL_IMPL, {"get_macro_snapshot": historical_macro}))
 
     # === 4. query_dreaming_insights：filter insight 写入时间 ===
-    import openinvest.capabilities.tools as tools
 
     real_dreaming = tools._impl_query_dreaming_insights
 
