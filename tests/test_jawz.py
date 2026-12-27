@@ -5,6 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from urllib.error import HTTPError
+from urllib.request import HTTPSHandler
+from urllib.response import addinfourl
 
 import pytest
 
@@ -66,7 +68,12 @@ def mcp(monkeypatch):
         def now(cls, tz=None):
             return (CALL_START + timedelta(seconds=len(requests))).astimezone(tz)
 
-    def open_request(request, timeout):
+    class BoundedBody(BytesIO):
+        def read(self, size=-1):
+            assert size == jawz._MAX_RESPONSE_BYTES + 1
+            return super().read(size)
+
+    def open_request(handler, request):
         assert request.full_url == "https://jawz.ai/api/mcp"
         assert request.get_method() == "POST"
         assert not request.has_header("Authorization")
@@ -77,10 +84,13 @@ def mcp(monkeypatch):
         response = responses[packet["params"]["name"]]
         if isinstance(response, HTTPError):
             raise response
-        return BytesIO(json.dumps(response).encode())
+        body = BoundedBody(json.dumps(response).encode())
+        result = addinfourl(body, {}, request.full_url, 200)
+        result.msg = "OK"
+        return result
 
     monkeypatch.setattr(jawz, "datetime", Clock)
-    monkeypatch.setattr(jawz, "urlopen", open_request)
+    monkeypatch.setattr(HTTPSHandler, "https_open", open_request)
     return dashboard, health, responses, requests
 
 
@@ -178,6 +188,21 @@ def test_mismatched_or_incomplete_dashboard_raises(mcp, key, value):
         jawz.read_macro_context(AS_OF)
 
 
+@pytest.mark.parametrize("future", ["2099-11-20T00:00:00Z", "2026-12-02T19:43:02Z"])
+def test_future_dashboard_is_rejected_before_health_read_and_not_cached(mcp, future):
+    dashboard, _, _, requests = mcp
+    dashboard["generated_at"] = future
+    with pytest.raises(ValueError, match="generated_at"):
+        jawz.read_macro_context(AS_OF)
+    assert len(requests) == 1
+    # A historical snapshot may be generated after its as_of date.
+    dashboard["generated_at"] = "2026-12-03T03:43:02+08:00"  # second read + 5 minutes
+    fresh = jawz.read_macro_context(AS_OF)
+    assert fresh["dashboard"]["generated_at"] == dashboard["generated_at"]
+    assert jawz.read_macro_context(AS_OF) == fresh
+    assert len(requests) == 3
+
+
 def test_reject_held_since_after_dashboard_date(mcp):
     dashboard, _, _, _ = mcp
     dashboard["blocks"][0]["badge"]["held_since"] = "2026-11-21"
@@ -216,21 +241,32 @@ def test_remote_read_failure_raises_without_returning_a_partial_brief(mcp, tool,
         jawz.read_macro_context(AS_OF)
 
 
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_redirect_is_rejected_without_reading_body_or_following_location(monkeypatch, code):
+    class RedirectBody(BytesIO):
+        def read(self, size=-1):
+            pytest.fail(f"read({size}) on redirect body")
+
+    body = RedirectBody(b"x" * (jawz._MAX_RESPONSE_BYTES + 2))
+
+    def redirect(handler, request):
+        assert request.full_url == jawz.ENDPOINT
+        response = addinfourl(body, {"location": "https://example.invalid/next"}, request.full_url, code)
+        response.msg = "Found"
+        return response
+
+    # Exercise urllib's actual redirect handling, replacing only the HTTPS transport.
+    monkeypatch.setattr(HTTPSHandler, "https_open", redirect)
+    with pytest.raises(HTTPError) as error:
+        jawz._read("get_dashboard", {"as_of": AS_OF})
+    assert error.value.code == code
+    assert body.closed
+
+
 @pytest.mark.parametrize("tool", ["get_dashboard", "get_data_health"])
-def test_bounded_read_rejects_oversized_packet_before_parsing_or_caching(mcp, monkeypatch, tool):
+def test_bounded_read_rejects_oversized_packet_before_parsing_or_caching(mcp, tool):
     _, _, responses, requests = mcp
     responses[tool]["unused"] = "x" * jawz._MAX_RESPONSE_BYTES
-    original_open = jawz.urlopen
-
-    class BoundedBody(BytesIO):
-        def read(self, size=-1):
-            assert size == jawz._MAX_RESPONSE_BYTES + 1
-            return super().read(size)
-
-    def open_bounded(request, timeout):
-        return BoundedBody(original_open(request, timeout).getvalue())
-
-    monkeypatch.setattr(jawz, "urlopen", open_bounded)
     with pytest.raises(ValueError, match="too large"):
         jawz.read_macro_context(AS_OF)
     del responses[tool]["unused"]
@@ -271,9 +307,10 @@ def test_invalid_fields_never_enter_the_cache(mcp, monkeypatch, path, bad):
     assert len(requests) == 2
 
 
-def test_unvalidated_old_cache_is_ignored_and_health_extensions_are_not_persisted(mcp):
+@pytest.mark.parametrize("revision", ["", "validated-v1"])
+def test_unvalidated_old_cache_is_ignored_and_health_extensions_are_not_persisted(mcp, revision):
     _, health, _, requests = mcp
-    market_cache.MarketCache().put("jawz", AS_OF, {"legacy": True}, at=CALL_START)
+    market_cache.MarketCache().put("jawz", AS_OF, {"legacy": True}, revision=revision, at=CALL_START)
     health["collector"]["last_refresh"] = None
     health["sources"][0]["extra"] = {"unexpected": "value"}
     health["collector"]["extra"] = "unrelated"

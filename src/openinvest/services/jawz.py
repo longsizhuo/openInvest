@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
@@ -13,7 +14,15 @@ from openinvest.services.market_cache import MarketCache
 
 ENDPOINT = "https://jawz.ai/api/mcp"
 _MAX_RESPONSE_BYTES = 1024 * 1024
-_CACHE_REVISION = "validated-v1"  # Historical entries have no TTL and predate validation.
+_MAX_CLOCK_SKEW = timedelta(minutes=5)
+_CACHE_REVISION = "validated-v2"  # Permanent v1 entries may have future generation times.
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # urllib would drain the redirect body without a size limit before following it.
+        fp.close()
+        raise HTTPError(req.full_url, code, "Jawz redirect refused", headers, None)
 
 
 def _day(value: str) -> str:
@@ -105,7 +114,7 @@ def _read(tool: str, arguments: dict) -> tuple[dict, str]:
         }).encode(),
         headers={"Content-Type": "application/json", "Accept": "application/json"},
     )
-    with urlopen(request, timeout=35) as response:
+    with build_opener(_NoRedirect).open(request, timeout=35) as response:
         body = response.read(_MAX_RESPONSE_BYTES + 1)
         retrieved_at = datetime.now(UTC).isoformat()
     if len(body) > _MAX_RESPONSE_BYTES:
@@ -147,6 +156,9 @@ def _load_macro_context(as_of: str, day: date, today: date) -> tuple[dict, bool]
     dashboard = _Dashboard.model_validate(raw)
     if dashboard.as_of != as_of or ("as_of_requested" in raw and dashboard.as_of_requested != as_of):
         raise ValueError(f"Jawz dashboard date does not match {as_of}")
+    # Historical dashboards can be regenerated long after as_of.
+    if datetime.fromisoformat(dashboard.generated_at) > datetime.fromisoformat(retrieved_at) + _MAX_CLOCK_SKEW:
+        raise ValueError("Jawz generated_at is later than dashboard retrieval plus clock skew")
 
     dated = day < today or dashboard.as_of_requested is not None
     cards = []
