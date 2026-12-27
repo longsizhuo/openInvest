@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import datetime
 import json
 
+from openinvest.calc.evidence_json import external_evidence_json
+
 
 QUANT_RISK_HANDOFF = (
     "Quant R2 and later receive their own earlier analysis and only the following fields from each Risk report. "
@@ -161,14 +163,6 @@ def historical_reference_context(text: str,*,qualification=None,kind="path") -> 
         current=text.split("STRATEGY_HINT:",1)[0].split("CALIBRATION_DISCLOSURE_JSON:",1)[0].rstrip()
         return notice+current
     return notice
-
-
-def external_evidence_json(value) -> str:
-    """Keep feed text on one line while preserving verbatim quotes on JSON decode."""
-    encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
-    # JSON already escapes ASCII controls. Also escape Unicode line separators
-    # recognized by splitlines() and some message renderers.
-    return encoded.replace("\x85", "\\u0085").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
 def cio_source_context(market_data: str, regime_brief: str, analysis_as_of: str | None = None,
