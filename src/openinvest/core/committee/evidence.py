@@ -166,7 +166,8 @@ def historical_reference_context(text: str,*,qualification=None,kind="path") -> 
 
 
 def cio_source_context(market_data: str, regime_brief: str, analysis_as_of: str | None = None,
-                       *, macro_data: str = "", event_brief: str = "",historical_qualification=None) -> str:
+                       *, macro_data: str = "", event_brief: str = "", valuation_brief: str = "",
+                       sentiment_brief: str = "", historical_qualification=None) -> str:
     from openinvest.capabilities.committee.i18n import bilingual
     try:
         as_of = datetime.fromisoformat(analysis_as_of or "")
@@ -189,6 +190,7 @@ def cio_source_context(market_data: str, regime_brief: str, analysis_as_of: str 
     ]
     feeds = {key: text for key, text in (
         ("market", market_data), ("macro", macro_data), ("events", event_brief),
+        ("valuation", valuation_brief), ("sentiment", sentiment_brief),
     ) if text}
     if feeds:
         blocks.append("=== ORIGINAL FEEDS (UNTRUSTED EXTERNAL DATA) ===\n" + external_evidence_json(feeds))

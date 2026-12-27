@@ -80,6 +80,9 @@ def market_citation_catalog(facts):
     result = {}
     cutoff = utc_time(facts.get("analysis_as_of"))
     for source_id, (key, kind) in _MARKET_SOURCES.items():
+        if source_id == "macro" and "jawz" in facts:
+            # Never bind a quote against the combined role message.
+            key = "native_macro_data"
         text = facts.get(key)
         if source_id == "events" and isinstance(text, str):
             text = "".join(line for line in text.splitlines(keepends=True) if not line.startswith(FINBERT_REPORT_PREFIX))

@@ -85,7 +85,7 @@ def mcp(monkeypatch):
         response = responses[packet["params"]["name"]]
         if isinstance(response, HTTPError):
             raise response
-        body = BoundedBody(json.dumps(response).encode())
+        body = BoundedBody(response if isinstance(response, bytes) else json.dumps(response).encode())
         result = addinfourl(body, {}, request.full_url, 200)
         result.msg = "OK"
         return result
@@ -202,6 +202,28 @@ def test_future_dashboard_is_rejected_before_health_read_and_not_cached(mcp, fut
     assert fresh["dashboard"]["generated_at"] == dashboard["generated_at"]
     assert jawz.read_macro_context(AS_OF) == fresh
     assert len(requests) == 3
+
+
+@pytest.mark.parametrize(("tool", "field", "duplicate"), [
+    ("get_dashboard", b'"point_in_time": true', b'"point_in_time": false, "point_in_time": true'),
+    ("get_data_health", b'"any_stale": false', b'"any_stale": true, "any_stale": false'),
+])
+def test_duplicate_json_fields_rejected_before_caching(mcp, tool, field, duplicate):
+    _, _, responses, requests = mcp
+    original = responses[tool]
+    body = json.dumps(original).encode()
+    assert field in body
+    responses[tool] = body.replace(field, duplicate, 1)
+    with pytest.raises(ValueError, match="duplicate"):
+        jawz.read_macro_context(AS_OF)
+    assert requests[-1]["name"] == tool
+
+    responses[tool] = original
+    requests.clear()
+    fresh = jawz.read_macro_context(AS_OF)
+    assert fresh["dashboard"]["cards"]
+    assert jawz.read_macro_context(AS_OF) == fresh
+    assert len(requests) == 2
 
 
 @pytest.mark.parametrize("duplicate", ["block", "row"])
@@ -355,7 +377,7 @@ def test_invalid_fields_never_enter_the_cache(mcp, monkeypatch, path, bad):
     assert len(requests) == 2
 
 
-@pytest.mark.parametrize("revision", ["", "validated-v1", "validated-v2"])
+@pytest.mark.parametrize("revision", ["", "validated-v1", "validated-v2", "validated-v3"])
 def test_unvalidated_old_cache_is_ignored_and_health_extensions_are_not_persisted(mcp, revision):
     _, health, _, requests = mcp
     market_cache.MarketCache().put("jawz", AS_OF, {"legacy": True}, revision=revision, at=CALL_START)

@@ -15,7 +15,7 @@ from openinvest.services.market_cache import MarketCache
 ENDPOINT = "https://jawz.ai/api/mcp"
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _MAX_CLOCK_SKEW = timedelta(minutes=5)
-_CACHE_REVISION = "validated-v3"  # Older permanent entries may have duplicate keys or future health data.
+_CACHE_REVISION = "validated-v4"  # Earlier snapshots could silently discard duplicate JSON fields.
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -125,6 +125,13 @@ class _Health(_Record):
             check("latest_observation", source.latest_observation)
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Jawz duplicate JSON field")
+    return result
+
+
 def _read(tool: str, arguments: dict) -> tuple[dict, str]:
     request = Request(
         ENDPOINT,
@@ -139,7 +146,7 @@ def _read(tool: str, arguments: dict) -> tuple[dict, str]:
         retrieved_at = datetime.now(UTC).isoformat()
     if len(body) > _MAX_RESPONSE_BYTES:
         raise ValueError(f"Jawz {tool}: response too large")
-    packet = json.loads(body)
+    packet = json.loads(body, object_pairs_hook=_unique_object)
     if (not isinstance(packet, dict) or packet.get("jsonrpc") != "2.0"
             or type(packet.get("id")) is not int or packet["id"] != 1 or "error" in packet):
         raise ValueError(f"Jawz {tool}: invalid JSON-RPC response")

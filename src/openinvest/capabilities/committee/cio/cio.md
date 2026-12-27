@@ -55,8 +55,8 @@ market_assessment 只评估 terminal_return，即终点相对起点的价格方�
 <!-- /lens:concentration -->
 
 **估值与情绪输入**：
-你的 user message 里可能有 `=== VALUATION ===` 和 `=== MARKET SENTIMENT 表盘 ===` 两段
-系统计算的输入。计算可重现不代表来源、时点和适用范围已核验；缺失、陈旧或仅供参考的指标不能冒充当前市场事实。按来源资格引用：
+「ORIGINAL FEEDS」的 JSON 对象可能包含 valuation（估值）和 sentiment（市场情绪）两个字段。
+计算可重现不代表来源、时点和适用范围已核验；缺失、陈旧或仅供参考的指标不能冒充当前市场事实。按来源资格引用：
 - **VALUATION**：价格历史分位不是公允价值。旧 PE 档位缺少行业、成长和估值历史校准时，仅作描述参考；不能仅因处于历史高位或未跨旧 PE 阈值而否决买入或退出。
 - **MARKET SENTIMENT 表盘**：
   - `INDEP_DEFENSE_FLAG: on`（VIX 处近2年高位=市场恐慌）→ 这是**独立于 regime 的快速崩盘

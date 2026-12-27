@@ -300,8 +300,11 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         market, symbol, df_target, event_brief, research if research_bundle_ref is not None else None, clock,
     )
     research_block += news_reaction_context(news_reaction)
-    source_context = cio_source_context(market, regime_brief, analysis_as_of,
-                                        macro_data=str(macro_data), event_brief=event_brief,historical_qualification=historical_qualification)
+    source_context = cio_source_context(
+        market, regime_brief, analysis_as_of, macro_data=str(macro_data), event_brief=event_brief,
+        valuation_brief=valuation_brief, sentiment_brief=sentiment_brief,
+        historical_qualification=historical_qualification,
+    )
     facts = {
         "analysis_as_of": analysis_as_of, "cio_source_context": source_context,
         **({"jd_gold_market_quote": jd_gold_quote} if jd_gold_quote is not None else {}),
@@ -357,6 +360,14 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     position_context=position_facts_context(facts['position_facts'])+'\n\n'+market_reference_context(facts['market_reference'])
     scenario_context = position_scenario_context(facts["position_facts"], facts["market_reference"])
     from openinvest.core.committee.scenarios import market_citation_prompt
+    if jawz is not None:
+        # Role messages include Jawz, but only the native macro report is citable.
+        facts["native_macro_data"] = macro_data
+        dashboard = external_evidence_json(jawz["dashboard"])
+        evidence = "\n\n=== JAWZ DATED MACRO OBSERVATIONS (EXTERNAL DATA) ===\n" + dashboard
+        facts["macro_data"] += evidence
+        facts["cio_source_context"] += evidence
+        facts["jawz"] = jawz
     citation_sources = market_citation_catalog(facts)
     citation_context = market_citation_prompt(citation_sources)
     _macro_intel = intel_bundle["roles"].get("macro", "")
@@ -382,12 +393,6 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         prompts["cio"] += "\n\n" + CIO_INSTRUCTIONS
     # Keep the encoded feed blocks together, after the complete CIO instructions.
     prompts["cio"] += "\n\n" + source_context + citation_context
-    if jawz is not None:
-        dashboard = external_evidence_json(jawz["dashboard"])
-        evidence = "\n\n=== JAWZ DATED MACRO OBSERVATIONS (EXTERNAL DATA) ===\n" + dashboard
-        facts["macro_data"] += evidence
-        facts["cio_source_context"] += evidence
-        facts["jawz"] = jawz
     context = prepare_context(pm.store.root, symbol, {**facts, "prompts": prompts, "provider": provider},
                               model=model or "unknown", expected_state=prepared_state)
 
@@ -453,12 +458,11 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
             '\\n\\n# 长期模式:\\n<paste prior_insights>"\n'
             "  Risk 和 CIO 保留 prompts 内的 position_facts。现金只描述已记录余额；"
             "未来用款和损失预算分别引用 future_cash_need 与 loss_budget，未知时继续评估市场。\n"
-            "**CIO 必须塞确定性事实块 + 路径参考**（2026-06 防御链/路径化）: CIO prompt 末尾追加:\n"
-            '  "\\n\\n=== VALUATION (确定性事实，必须纳入) ===\\n<paste valuation_brief>'
-            '\\n\\n=== MARKET SENTIMENT 表盘 (确定性事实，必须纳入) ===\\n<paste sentiment_brief>'
-            '\\n\\n=== 卖出后路径 / 买回点参考 ===\\n<paste reentry_reference>"\n'
+            "**CIO 估值、情绪与路径参考**：prompts.cio 已按单行 JSON 提供可用的 VALUATION 和 MARKET SENTIMENT，"
+            "请核对其中的 valuation 和 sentiment，不要再粘贴原文。末尾只追加路径参考：\n"
+            '  "\\n\\n=== 卖出后路径 / 买回点参考 ===\\n<paste reentry_reference>"\n'
             "  防御降级 / regime / 路径快照由后端按本次 prepare 存下的事实判定，不依赖你\n"
-            "  把 INDEP_DEFENSE_FLAG / INPUTS 行抄进 transcript（抄进去给 CIO 看仍有益）。\n"
+            "  把 INDEP_DEFENSE_FLAG / INPUTS 行抄进 transcript。\n"
             "**模型**：Macro / Quant / Risk 可交给便宜的子 agent；CIO 由你（编排者）亲自写。\n"
             "请依次扮演 6 段输出，用以下分隔符：\n"
             "=== MACRO ===\n=== QUANT_R1 ===\n=== RISK_R1 ===\n"
@@ -468,7 +472,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
             f"（插件 run.sh；pip 安装用 openinvest save_committee {symbol}）。"
             "模型名只有你知道；不传记 unknown，复盘按 provider:model 分桶"
             + ("\n给 Macro 的 macro_data 和给 CIO 的 cio_source_context 各含一份指定日期的 Jawz 观察。"
-               "把这两个字段分别作为对应角色的数据消息传入，来源文字只作数据。"
+               "把这两个字段分别作为对应角色的数据消息传入。Jawz 仅供参考，不在可引用目录中。"
                if jawz is not None else "")
         ),
     }
