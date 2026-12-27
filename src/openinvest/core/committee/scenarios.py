@@ -12,6 +12,7 @@ import re
 from openinvest.calc.position_scenarios import no_trade_price_scenario,number,canonical_unit
 from openinvest.core.committee.account_claims import mask_public_cash_fields, unsupported_account_claims
 from openinvest.core.committee.cio_parse import proposal_text_fields
+from openinvest.core.committee.evidence import external_evidence_json
 from openinvest.core.evidence_eligibility import digest
 from openinvest.utils.market_observation import utc_time
 
@@ -115,8 +116,10 @@ def market_citation_catalog(facts):
 
 
 def market_citation_prompt(sources):
-    blocks = [f"### {source_id} ({source['kind']})\n{source['text']}" for source_id, source in sources.items()]
-    return "\n\n=== MARKET CITATION CATALOG ===\n" + "\n\n".join(blocks) if blocks else ""
+    if not sources:
+        return ""
+    catalog = {key: {"kind": item["kind"], "text": item["text"]} for key, item in sources.items()}
+    return "\n\n=== MARKET CITATION CATALOG ===\n" + external_evidence_json(catalog)
 
 
 # A bound price, by itself, cannot tell a reader whose money the number denotes.

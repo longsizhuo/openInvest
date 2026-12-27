@@ -214,3 +214,71 @@ def test_remote_read_failure_raises_without_returning_a_partial_brief(mcp, tool,
         expected = (ValueError, KeyError)
     with pytest.raises(expected):
         jawz.read_macro_context(AS_OF)
+
+
+@pytest.mark.parametrize("tool", ["get_dashboard", "get_data_health"])
+def test_bounded_read_rejects_oversized_packet_before_parsing_or_caching(mcp, monkeypatch, tool):
+    _, _, responses, requests = mcp
+    responses[tool]["unused"] = "x" * jawz._MAX_RESPONSE_BYTES
+    original_open = jawz.urlopen
+
+    class BoundedBody(BytesIO):
+        def read(self, size=-1):
+            assert size == jawz._MAX_RESPONSE_BYTES + 1
+            return super().read(size)
+
+    def open_bounded(request, timeout):
+        return BoundedBody(original_open(request, timeout).getvalue())
+
+    monkeypatch.setattr(jawz, "urlopen", open_bounded)
+    with pytest.raises(ValueError, match="too large"):
+        jawz.read_macro_context(AS_OF)
+    del responses[tool]["unused"]
+    requests.clear()
+    assert jawz.read_macro_context(AS_OF)["dashboard"]["cards"]
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize(("path", "bad"), [
+    (("get_dashboard", "id"), True),
+    (("get_dashboard", "jsonrpc"), "1.0"),
+    (("get_data_health", "result", "isError"), 0),
+    (("get_data_health", "result", "structuredContent"), []),
+    (("dashboard", "as_of_requested"), "2026-11-19"),
+    (("dashboard", "generated_at"), "not-a-timestamp"),
+    (("dashboard", "blocks", 0, "badge", "value"), {"unexpected": "object"}),
+    (("dashboard", "blocks", 0, "badge", "held_since_is_floor"), 1),
+    (("dashboard", "blocks", 0, "rows", 0, "data", "status"), "ok\n### Section"),
+    (("dashboard", "blocks", 0, "rows", 0, "key"), "x" * 257),
+    (("dashboard", "rules_note"), "x" * 4097),
+    (("health", "collector", "status"), None),
+    (("health", "sources", 0, "last_updated"), "2026-02-30"),
+    (("health", "curated_sources", 0, "source_id"), {}),
+    (("health", "any_stale"), "false"),
+    (("health", "scope_note"), ["untrusted"]),
+])
+def test_invalid_fields_never_enter_the_cache(mcp, monkeypatch, path, bad):
+    dashboard, health, responses, requests = mcp
+    obj = {"dashboard": dashboard, "health": health, **responses}
+    for key in path[:-1]:
+        obj = obj[key]
+    with monkeypatch.context() as patch:
+        patch.setitem(obj, path[-1], bad)
+        with pytest.raises(ValueError):
+            jawz.read_macro_context(AS_OF)
+    requests.clear()
+    assert jawz.read_macro_context(AS_OF)["dashboard"]["cards"]
+    assert len(requests) == 2
+
+
+def test_unvalidated_old_cache_is_ignored_and_health_extensions_are_not_persisted(mcp):
+    _, health, _, requests = mcp
+    market_cache.MarketCache().put("jawz", AS_OF, {"legacy": True}, at=CALL_START)
+    health["collector"]["last_refresh"] = None
+    health["sources"][0]["extra"] = {"unexpected": "value"}
+    health["collector"]["extra"] = "unrelated"
+    fresh = jawz.read_macro_context(AS_OF)
+    cached = jawz.read_macro_context(AS_OF)
+    assert len(requests) == 2 and cached == fresh
+    assert cached["data_health"]["collector"] == {"status": "healthy", "last_refresh": None}
+    assert "extra" not in cached["data_health"]["sources"][0]

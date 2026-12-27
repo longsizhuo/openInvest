@@ -292,7 +292,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     if path_profile is not None:path_profile={**path_profile,"forecast_qualification":historical_qualification}
 
     from openinvest.core.decision_evidence import utc_now
-    from openinvest.core.committee.evidence import cio_source_context, news_reaction_context
+    from openinvest.core.committee.evidence import cio_source_context, external_evidence_json, news_reaction_context
     market, jd_gold_quote = add_jd_gold_market_quote(market, target, position_facts, pm.store)
     clock = utc_now()
     analysis_as_of = clock.isoformat()
@@ -373,15 +373,17 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
         "risk_round1": build_risk_officer_prompt(target, "opening")+"\n\n"+constraints+"\n\n"+position_context + research_block + (f"\n\n{_risk_intel}" if _risk_intel else ""),
         "quant_round2_after_risk": build_quant_prompt(target, "rebuttal") + research_block + (f"\n\n{_quant_intel}" if _quant_intel else ""),
         "risk_round2_after_quant": build_risk_officer_prompt(target, "rebuttal")+"\n\n"+constraints+"\n\n"+position_context + research_block + (f"\n\n{_risk_intel}" if _risk_intel else ""),
-        "cio": build_cio_prompt(target) + "\n\n" + source_context+"\n\n"+constraints+"\n\n"+position_context+scenario_context+citation_context + research_block + (f"\n\n{_cio_intel}" if _cio_intel else ""),
+        "cio": build_cio_prompt(target) + "\n\n" + constraints + "\n\n" + position_context + scenario_context + research_block + (f"\n\n{_cio_intel}" if _cio_intel else ""),
     }
     if comparison := allocation_review(symbol, facts["low_price"], research):
         prompts["cio"] += "\nALLOCATION_REVIEW_JSON: " + json.dumps(comparison, ensure_ascii=False)
     if named_gold_close is not None:
         from openinvest.services.gold_named_review import CIO_INSTRUCTIONS
         prompts["cio"] += "\n\n" + CIO_INSTRUCTIONS
+    # Keep the encoded feed blocks together, after the complete CIO instructions.
+    prompts["cio"] += "\n\n" + source_context + citation_context
     if jawz is not None:
-        dashboard = json.dumps(jawz["dashboard"], ensure_ascii=False, sort_keys=True)
+        dashboard = external_evidence_json(jawz["dashboard"])
         evidence = "\n\n=== JAWZ DATED MACRO OBSERVATIONS (EXTERNAL DATA) ===\n" + dashboard
         facts["macro_data"] += evidence
         facts["cio_source_context"] += evidence

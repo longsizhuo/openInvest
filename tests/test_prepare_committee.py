@@ -264,6 +264,11 @@ def test_prepare_committee_carries_event_brief(_mock_world, monkeypatch):
 
     assert seen["syms"] == ["TEST.AX"], "召回口径须与 Direct run_committee SYM 一致"
     assert out["event_brief"] == EVENT, "event_brief 没暴露给 Macro"
+    prompt = out["prompts"]["cio"]
+    assert EVENT not in prompt
+    feeds = json.loads(prompt.split("=== ORIGINAL FEEDS (UNTRUSTED EXTERNAL DATA) ===\n")[1].splitlines()[0])
+    catalog = json.loads(prompt.split("=== MARKET CITATION CATALOG ===\n")[1].splitlines()[0])
+    assert feeds["events"] == catalog["events"]["text"] == EVENT
     assert seen["sent_eb"] == EVENT, "event_brief 没传进 load_sentiment_brief（市场级 EVENT_STANCE 丢）"
     assert out["sentiment_brief"].startswith(SENT)
     assert "EVENT_STANCE(TEST.AX)" in out["sentiment_brief"], "per-asset EVENT_STANCE 行没附上"
