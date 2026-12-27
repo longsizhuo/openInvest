@@ -2,6 +2,7 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from urllib.error import HTTPError
@@ -203,6 +204,47 @@ def test_future_dashboard_is_rejected_before_health_read_and_not_cached(mcp, fut
     assert len(requests) == 3
 
 
+@pytest.mark.parametrize("duplicate", ["block", "row"])
+def test_conflicting_keys_are_rejected_before_health_read_and_not_cached(mcp, duplicate):
+    dashboard, _, _, requests = mcp
+    blocks = dashboard["blocks"]
+    if duplicate == "block":
+        items = blocks
+        conflict = deepcopy(blocks[0])
+        conflict["badge"]["value"] = "GREEN"
+    else:
+        items = blocks[0]["rows"]
+        conflict = deepcopy(items[0])
+        conflict["data"]["status"] = "unavailable"
+    items.append(conflict)
+    with pytest.raises(ValueError, match="duplicate"):
+        jawz.read_macro_context(AS_OF)
+    assert len(requests) == 1
+
+    items.pop()
+    fresh = jawz.read_macro_context(AS_OF)
+    assert jawz.read_macro_context(AS_OF) == fresh
+    assert len(requests) == 3
+
+
+def test_input_keys_can_repeat_across_distinct_cards(mcp):
+    dashboard, _, _, _ = mcp
+    blocks = dashboard["blocks"]
+    blocks[1]["rows"] = deepcopy(blocks[0]["rows"])
+    cards = jawz.read_macro_context(AS_OF)["dashboard"]["cards"]
+    assert [card["inputs"][0]["key"] for card in cards] == ["money", "money"]
+
+
+def test_health_clock_skew_uses_health_retrieval_and_respects_offsets(mcp):
+    _, health, _, _ = mcp
+    # Exactly five minutes after the second response, one second too late for the first.
+    health["collector"]["last_refresh"] = "2026-12-03T03:43:02+08:00"
+    health["sources"][0]["last_updated"] = None
+    health["curated_sources"][0]["latest_observation"] = None
+    result = jawz.read_macro_context(AS_OF)
+    assert result["data_health"]["collector"] == health["collector"]
+
+
 def test_reject_held_since_after_dashboard_date(mcp):
     dashboard, _, _, _ = mcp
     dashboard["blocks"][0]["badge"]["held_since"] = "2026-11-21"
@@ -287,6 +329,12 @@ def test_bounded_read_rejects_oversized_packet_before_parsing_or_caching(mcp, to
     (("dashboard", "blocks", 0, "rows", 0, "data", "status"), "ok\n### Section"),
     (("dashboard", "blocks", 0, "rows", 0, "key"), "x" * 257),
     (("dashboard", "rules_note"), "x" * 4097),
+    (("health", "as_of"), "2099-12-31"),
+    (("health", "collector", "last_refresh"), "2026-12-02T19:43:03Z"),
+    (("health", "sources", 0, "last_updated"), "2026-12-03"),
+    (("health", "sources", 0, "latest_observation"), "2026-12-03"),
+    (("health", "curated_sources", 0, "last_updated"), "2026-12-02T15:43:03-04:00"),
+    (("health", "curated_sources", 0, "latest_observation"), "2026-12-03"),
     (("health", "collector", "status"), None),
     (("health", "sources", 0, "last_updated"), "2026-02-30"),
     (("health", "curated_sources", 0, "source_id"), {}),
@@ -307,7 +355,7 @@ def test_invalid_fields_never_enter_the_cache(mcp, monkeypatch, path, bad):
     assert len(requests) == 2
 
 
-@pytest.mark.parametrize("revision", ["", "validated-v1"])
+@pytest.mark.parametrize("revision", ["", "validated-v1", "validated-v2"])
 def test_unvalidated_old_cache_is_ignored_and_health_extensions_are_not_persisted(mcp, revision):
     _, health, _, requests = mcp
     market_cache.MarketCache().put("jawz", AS_OF, {"legacy": True}, revision=revision, at=CALL_START)

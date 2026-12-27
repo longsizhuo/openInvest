@@ -15,7 +15,7 @@ from openinvest.services.market_cache import MarketCache
 ENDPOINT = "https://jawz.ai/api/mcp"
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _MAX_CLOCK_SKEW = timedelta(minutes=5)
-_CACHE_REVISION = "validated-v2"  # Permanent v1 entries may have future generation times.
+_CACHE_REVISION = "validated-v3"  # Older permanent entries may have duplicate keys or future health data.
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -104,6 +104,26 @@ class _Health(_Record):
     any_unavailable: bool
     scope_note: _Note
 
+    def check_retrieval_time(self, retrieved_at: datetime) -> None:
+        # Health describes the current fetch, even for a historical dashboard.
+        today = retrieved_at.date()
+        latest = retrieved_at + _MAX_CLOCK_SKEW
+
+        def check(field: str, value: str | None) -> None:
+            if value is None:
+                return
+            if len(value) == 10:  # Validated YYYY-MM-DD, without a clock or offset.
+                if date.fromisoformat(value) > today:
+                    raise ValueError(f"Jawz {field} is after the health retrieval date")
+            elif datetime.fromisoformat(value) > latest:
+                raise ValueError(f"Jawz {field} is later than health retrieval plus clock skew")
+
+        check("health.as_of", self.as_of)
+        check("collector.last_refresh", self.collector.last_refresh)
+        for source in self.sources + self.curated_sources:
+            check("last_updated", source.last_updated)
+            check("latest_observation", source.latest_observation)
+
 
 def _read(tool: str, arguments: dict) -> tuple[dict, str]:
     request = Request(
@@ -163,7 +183,11 @@ def _load_macro_context(as_of: str, day: date, today: date) -> tuple[dict, bool]
     dated = day < today or dashboard.as_of_requested is not None
     cards = []
     excluded = []
+    if len({block.key for block in dashboard.blocks}) != len(dashboard.blocks):
+        raise ValueError("Jawz duplicate block key")
     for block in dashboard.blocks:
+        if len({row.key for row in block.rows}) != len(block.rows):
+            raise ValueError("Jawz duplicate input key within a block")
         if dated and any(row.point_in_time is not True for row in block.rows):
             excluded.append(block.key)
             continue
@@ -192,6 +216,7 @@ def _load_macro_context(as_of: str, day: date, today: date) -> tuple[dict, bool]
 
     raw_health, health_retrieved_at = _read("get_data_health", {})
     health = _Health.model_validate(raw_health)
+    health.check_retrieval_time(datetime.fromisoformat(health_retrieved_at))
     return {
         "dashboard": macro,
         "data_health": {**health.model_dump(exclude_unset=True), "retrieved_at_utc": health_retrieved_at},
