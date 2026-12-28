@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.78.3](https://github.com/longsizhuo/openInvest/compare/v0.78.2...v0.78.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* **committee:** separate external CIO evidence and validate Jawz snapshots ([#699](https://github.com/longsizhuo/openInvest/issues/699)) ([0d90144](https://github.com/longsizhuo/openInvest/commit/0d901440e1e00f83ae15afad764ecf5fa63f0269))
+
 ## [0.78.2](https://github.com/longsizhuo/openInvest/compare/v0.78.1...v0.78.2) (2026-12-24)
 
 
