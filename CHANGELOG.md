@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.78.4](https://github.com/longsizhuo/openInvest/compare/v0.78.3...v0.78.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* **news:** use current AKShare feeds and install dev dependencies in fresh CI ([c2fd498](https://github.com/longsizhuo/openInvest/commit/c2fd498a1c5b3d9433c150eea38d3dbf1dd45d7a))
+
 ## [0.78.3](https://github.com/longsizhuo/openInvest/compare/v0.78.2...v0.78.3) (2026-12-28)
 
 
