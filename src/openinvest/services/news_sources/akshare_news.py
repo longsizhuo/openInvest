@@ -33,7 +33,7 @@ def _iso(ts: str) -> str:
 
 def _fetch_em(max_items: int) -> List[RawNewsItem]:
     import akshare as ak
-    df = ak.stock_info_global_em()
+    df = ak.stock_news_global_em()
     items = []
     for _, row in df.head(max_items).iterrows():
         items.append(RawNewsItem(
@@ -48,7 +48,7 @@ def _fetch_em(max_items: int) -> List[RawNewsItem]:
 
 def _fetch_sina(max_items: int) -> List[RawNewsItem]:
     import akshare as ak
-    df = ak.stock_info_global_sina()
+    df = ak.stock_news_global_sina()
     items = []
     for _, row in df.head(max_items).iterrows():
         content = str(row.get("内容") or "").strip()
