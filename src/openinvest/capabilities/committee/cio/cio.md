@@ -55,8 +55,8 @@ market_assessment 只评估 terminal_return，即终点相对起点的价格方�
 <!-- /lens:concentration -->
 
 **估值与情绪输入**：
-你的 user message 里可能有 `=== VALUATION ===` 和 `=== MARKET SENTIMENT 表盘 ===` 两段
-系统计算的输入。计算可重现不代表来源、时点和适用范围已核验；缺失、陈旧或仅供参考的指标不能冒充当前市场事实。按来源资格引用：
+「ORIGINAL FEEDS」的 JSON 对象可能包含 valuation（估值）和 sentiment（市场情绪）两个字段。
+计算可重现不代表来源、时点和适用范围已核验；缺失、陈旧或仅供参考的指标不能冒充当前市场事实。按来源资格引用：
 - **VALUATION**：价格历史分位不是公允价值。旧 PE 档位缺少行业、成长和估值历史校准时，仅作描述参考；不能仅因处于历史高位或未跨旧 PE 阈值而否决买入或退出。
 - **MARKET SENTIMENT 表盘**：
   - `INDEP_DEFENSE_FLAG: on`（VIX 处近2年高位=市场恐慌）→ 这是**独立于 regime 的快速崩盘
@@ -103,7 +103,7 @@ MARKET_ASSESSMENT_JSON: <单行JSON：event=terminal_return、direction=bullish|
 ALTERNATIVES_JSON: <单行 JSON 数组：分别列 kind=HOLD_EXISTING、ADD、REDUCE_RISK、THESIS_EXIT、TACTICAL_REENTRY；每项含 applicability、market_evaluation（favorable|unfavorable|mixed|unknown）、exit_intent、support、counterevidence、constraint_refs（仅ASCII来源ID/字段路径，不写金额、比较式或解释）、assumptions、data_gaps；低位或中期分布占优时所选项另填 regret_horizon（20d|60d）及 opportunity_cost（含 versus、on_recovery、on_failure），并在 support 中用 [citation_id] 引用实质市场依据；风险退出与择时买回不得混成一个项，缺数据可为 unknown>
 REVIEW_PLAN_JSON: <等待具体条件时填单行 JSON；否则 null。结构见下文，禁止每次静默重置等待价位>
 SCENARIO_ANALYSIS_JSON: <单行数组或[]；每项scenario_id、position_ref、target_price、currency、unit、assumption=no_trade、reason。只提出价格假设，不填金额计算；未知数量/成本不能改填0，不决定市场方向>
-MARKET_CITATIONS_JSON: <单行数组或[]；仅填 citation_id（ASCII 字母开头，可含字母、数字、下划线、连字符，最多64字符）、source_id（目录分段名）、source_quote（该段中保留主体的逐字原文）。后端绑定引用位置和维度。区分逐笔观测与完成盘末笔；不得引用账户上下文、模型意见或生成计划>
+MARKET_CITATIONS_JSON: <单行数组或[]；仅填 citation_id（ASCII 字母开头，可含字母、数字、下划线、连字符，最多64字符）、source_id（目录 JSON 顶层键）、source_quote（该条目 text 解码后保留主体的连续原文）。后端绑定引用位置和维度。区分逐笔观测与完成盘末笔；不得引用账户上下文、模型意见或生成计划>
 RISK_REVIEW_PLAN_JSON: <下行风险的独立复核条件，同 REVIEW_PLAN_JSON 结构；有可监测风险条件必须登记，不能只写在 RISK_PLAN 正文；没有则 null>
 REENTRY_PRICE: <择时买回型 TRIM 填买回目标价，纯数字，**用资产的报价币种**（与路径参考同币种同单位），低于现价；止损或集中度退出无需承诺买回，可写 N/A>
 REENTRY_CONDITION: <择时买回型 TRIM / SELL 填基于当前证据的买回触发条件；止损或集中度退出可写 N/A，不得为满足格式虚构买回计划>

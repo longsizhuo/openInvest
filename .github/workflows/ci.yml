@@ -241,6 +241,7 @@ jobs:
           uv run python -c "from openinvest.core.runner.intervention_rules import rule_family, _extract_regime_label"
           uv run python -c "from openinvest.core.runner.event_format import format_event_brief"
           uv run python -c "from openinvest.core.decision_calc import summarize_decisions, decision_trade_evidence"
+          uv run python -c "from openinvest.calc.evidence_json import external_evidence_json"
           uv run python -c "from openinvest.calc.intel_radar import filter_for_role, format_role_intel_brief, score_private_relevance"
           uv run python -c "from openinvest.services.kb_export import export_kb, search_kb, ingest_note, lint_kb"
           uv run python -c "from openinvest.services.radar_adapter import build_radar_brief, load_trendradar_items"
