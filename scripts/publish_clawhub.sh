@@ -95,4 +95,4 @@ else
     "$@"
 fi
 
-echo "✅ ClawHub 发布检查完毕（skill + bundle-plugin @ $VERSION）"
+echo "✅ ClawHub 发布检查完毕（skill + bundle-plugin @ ${VERSION}）"
