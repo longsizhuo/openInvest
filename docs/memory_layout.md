@@ -159,6 +159,16 @@ uv run python scripts/archive/import_gold_trades.py
 uv run python scripts/import_commsec.py --lookback 30 --apply
 ```
 
+## 手工快照与恢复
+
+在 hub 上使用 `python -m scripts.snapshot` 导出或恢复前，先停止所有账本写入。
+保留原始账本，使用 `--force` 覆盖前另做独立备份。恢复仅接受可信的 v2 快照，
+其中必须有 `memory/portfolio.md`、`memory/portfolio_history.jsonl`（可为空）和已初始化的 `db/trades.db`。
+v1 缺少可核验的流水，恢复工具会拒绝，请从原始账本重新生成 v2。
+
+若恢复中断，保持停写，保留目标目录及残留的 `.openinvest-restore-*` 目录。
+人工核对两处文件，必要时用原件或独立备份重建。确认持仓与流水一致后再恢复写入，切勿直接重试覆盖。
+
 ## 并发安全
 
 `core.memory_store.MemoryStore` 用 `fcntl.LOCK_EX` 文件锁保证：
