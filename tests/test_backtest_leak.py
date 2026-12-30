@@ -46,14 +46,13 @@ def seeded_tmp_store(monkeypatch, tmp_path):
     ADR-022 的 look-ahead 护栏等于没在 CI 执行过。DB_PATH 指到 tmp 后种数据，
     _patch_tools_to_date 是 MarketStore 类级 patch，对 tmp 实例同样生效。
     """
-    import openinvest.db.market_store as ms_mod
 
-    monkeypatch.setattr(ms_mod, "DB_PATH", str(tmp_path / "market.db"))
-    store = ms_mod.MarketStore()
+    from tests.backtest_workspace import bind_workspace, date_fixture_prices
+    store = bind_workspace(monkeypatch, tmp_path)
     for sym in _SEED_SYMS:
         for i, d in enumerate(_SEED_DAYS):
             store.save_generic_price(sym, d, 100.0 + 0.5 * i)
-    monkeypatch.setattr(ef, "_STORE", store)
+    date_fixture_prices(store)
 
     def _no_network(*a, **kw):
         raise ConnectionError("yfinance disabled in test")
@@ -147,9 +146,6 @@ def test_prompt_has_no_decision_date(seeded_tmp_store, monkeypatch, tmp_path):
     monkeypatch.setattr(cc, "_persist", lambda *a, **k: None)
 
     import scripts.backtest_committee as bt
-    # 把 .backtest/ 输出根指到 tmp_path，连那个空 mkdir 都不落进真实 memory/。
-    _RealMS = bt.MemoryStore
-    monkeypatch.setattr(bt, "MemoryStore", lambda: _RealMS(root=tmp_path))
     bt.run_one_day(_LEAK_DATE, ["GC=F"], resume=False)
 
     assert captured, "一份 prompt 都没截获 —— run_one_day 没走到 committee？"

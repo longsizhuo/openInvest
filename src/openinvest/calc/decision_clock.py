@@ -1,7 +1,7 @@
 """Point-in-time contracts for a posted price, a review and a registered forecast."""
 
 from dataclasses import asdict, dataclass, fields
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from openinvest.calc.cashflow import CashflowLeg, Posting, compare_to_hold
@@ -11,6 +11,52 @@ def _utc(at: datetime) -> datetime:
     if not isinstance(at, datetime) or at.utcoffset() is None:
         raise ValueError("an explicit timezone is required")
     return at.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True)
+class ResponseClock:
+    """A paper action can wait for a later quote, never backdate a receipt.
+
+    The source cutoff includes all information delivered to the decision.
+    An unacknowledged notification has no response deadline and cannot fill.
+    """
+
+    information_at: datetime
+    decision_at: datetime
+    notified_at: datetime | None
+    delay: timedelta
+    expires_at: datetime | None = None
+
+    def __post_init__(self):
+        if _utc(self.decision_at) < _utc(self.information_at):
+            raise ValueError("decision precedes visible information")
+        if self.notified_at is not None and _utc(self.notified_at) < _utc(self.decision_at):
+            raise ValueError("notification precedes decision")
+        if not isinstance(self.delay, timedelta) or self.delay < timedelta(0):
+            raise ValueError("invalid response delay")
+        if self.expires_at is not None:
+            _utc(self.expires_at)
+
+    @property
+    def earliest_at(self) -> datetime | None:
+        return None if self.notified_at is None else _utc(self.notified_at) + self.delay
+
+    def permits(self, *, sampled_at: datetime, visible_at: datetime, as_of: datetime) -> bool:
+        """Conservative daily execution proxy, not a stale or revised bar."""
+        sampled, visible, cutoff = map(_utc, (sampled_at, visible_at, as_of))
+        if sampled > visible:
+            raise ValueError("execution observation before its sample")
+        return (self.notified_at is not None and sampled > _utc(self.notified_at)
+                and sampled >= self.earliest_at and visible <= cutoff
+                and (self.expires_at is None or visible < _utc(self.expires_at)))
+
+    def record(self) -> dict:
+        stamps = {
+            "information_at": self.information_at, "decision_at": self.decision_at,
+            "notification_accepted_at": self.notified_at, "earliest_at": self.earliest_at,
+            "expires_at": self.expires_at,
+        }
+        return {k: _utc(t).isoformat() if t is not None else None for k, t in stamps.items()}
 
 
 def posting_seconds_remaining(source_published_at, system_visible_at, *, as_of, quote_expires_at) -> float:

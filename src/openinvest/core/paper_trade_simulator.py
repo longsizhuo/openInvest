@@ -13,20 +13,23 @@
 - 起始 ¥100,000 CNY（标准 baseline，所有实验可比）
 - 多币种 cash dict（CNY/AUD/USD/...）
 - 多资产 holdings dict（symbol → units）
-- 每个 decision_date 执行 verdict 时按当日实际市价 + 实际汇率成交
+- 通用回测先登记意向，后续合格报价到达时才记账。旧版即时估算只供显式研究对照。
 - 每天 mark-to-market 得到 portfolio_value_cny 时序
 
 不做：
 - 杠杆 / 期权 / 卖空
 - 实际渠道费用（模拟器只在黄金卖出时应用固定费用假设）
-- 滑点（按当日 close 价成交，无 bid/ask spread）
-- 这些简化让 backtest 是"理想化上限"，实盘会因摩擦成本略差
+- 滑点（按合格日线的价格模拟成交，无 bid/ask spread）
+- 成交、流动性、成本和数据源均为研究假设，模拟结果不能代表实盘
 """
 from __future__ import annotations
 
 import logging
 import math
+from bisect import bisect_right
+from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import date as Date
 from typing import Any, Dict, List, Optional, Tuple
 
 from openinvest.utils.exchange_fee import get_history_data
@@ -142,14 +145,35 @@ class PaperTradeSimulator:
         self,
         start_date: str,
         initial_cash_cny: float = 100_000.0,
+        *,
+        require_fill: bool = False,
     ):
+        if Date.fromisoformat(start_date).isoformat() != start_date:
+            raise ValueError("expected canonical start date")
         self.start_date = start_date
+        self.require_fill = require_fill
+        if not math.isfinite(initial_cash_cny) or initial_cash_cny < 0:
+            raise ValueError("invalid starting capital")
         self.account = PaperAccount(
             cash={"CNY": initial_cash_cny, "AUD": 0.0, "USD": 0.0, "HKD": 0.0},
             holdings={},
             transactions=[],
             daily_values=[(start_date, initial_cash_cny)],
         )
+        self._dates = [start_date]
+        self._balances = [(dict(self.account.cash), {})]
+
+    def _save_balance(self, day: str) -> None:
+        """Preserve end-of-session balances, including foreign cash and partial fills."""
+        if day != self._dates[-1]:
+            self._dates.append(day)
+            self._balances.append(({}, {}))
+        self._balances[-1] = (dict(self.account.cash), deepcopy(self.account.holdings))
+
+    def skip(self, day: str, asset: str, reason: str) -> Transaction:
+        tx = Transaction(day, asset, "SKIP", 0, 0, "", 0, 0, reason)
+        self.account.transactions.append(tx)
+        return tx
 
     # ---------- 执行 verdict ----------
 
@@ -172,10 +196,20 @@ class PaperTradeSimulator:
         # qty_cny,方向由 direction 决定。⚠ 旧代码 `alloc_cny <= 0` 把负的减仓 alloc 全吞成
         # HOLD → SELL/TRIM 从不成交(回测里委员会"减仓"全是 no-op,曾被误判成"会 de-risk")。
         qty_cny = abs(float(verdict.get("alloc_cny", 0) or 0))
+        if not math.isfinite(qty_cny):
+            raise ValueError("non-finite allocation")
+        if self.require_fill and direction != "HOLD" and qty_cny and fill_quote is None:
+            raise ValueError("A walk-forward trade requires a later qualified fill")
+        fill_day = fill_quote.date if fill_quote else decision_date
+        if (Date.fromisoformat(decision_date).isoformat() != decision_date
+                or Date.fromisoformat(fill_day).isoformat() != fill_day or decision_date < self.start_date):
+            raise ValueError("invalid session date")
+        if direction != "HOLD" and qty_cny and fill_day < self._dates[-1]:
+            raise ValueError("Backdated trade would change a sealed balance")
         # 基准币种非 CNY 时 alloc_cny 存的是基准币种金额（verdict["alloc_currency"]），按当日汇率换回人民币
         _acur = str(verdict.get("alloc_currency") or "CNY").upper()
         if fill_quote is not None and (fill_quote.date <= decision_date or
-                not all(math.isfinite(x) and x > 0 for x in
+                not all(not isinstance(x, bool) and math.isfinite(x) and x > 0 for x in
                         (fill_quote.price, fill_quote.price_fx_to_cny, fill_quote.allocation_fx_to_cny))):
             raise ValueError("Paper fill requires a later observation and positive finite price and FX")
         if direction != "HOLD" and _acur != "CNY" and qty_cny:
@@ -197,10 +231,11 @@ class PaperTradeSimulator:
 
         ccy = get_asset_currency(asset)
         price = fill_quote.price if fill_quote else self._get_price(asset, decision_date)
-        fx = fill_quote.price_fx_to_cny if fill_quote else (
-            get_fx_rate(ccy, "CNY", as_of_date=decision_date) or self._fallback_fx(ccy))
+        fx = fill_quote.price_fx_to_cny if fill_quote else get_fx_rate(ccy, "CNY", as_of_date=decision_date)
+        if fx is None or not math.isfinite(fx) or fx <= 0:
+            return self.skip(decision_date, asset, "execution FX unavailable")
 
-        if price is None or price <= 0:
+        if price is None or not math.isfinite(price) or price <= 0:
             tx = Transaction(
                 decision_date=decision_date, asset=asset, action="SKIP",
                 units=0, price=0, cost_currency=ccy, cny_value=0, fx_rate=fx,
@@ -223,8 +258,10 @@ class PaperTradeSimulator:
             self.account.transactions.append(tx)
             return tx
 
-        if fill_quote and tx.action in ("BUY", "SELL"):
-            tx.execution_date = fill_quote.date
+        if tx.action in ("BUY", "SELL"):
+            if fill_quote:
+                tx.execution_date = fill_quote.date
+            self._save_balance(fill_day)
         return tx
 
     def _execute_buy(self, date, asset, alloc_cny, price, ccy, fx):
@@ -238,11 +275,16 @@ class PaperTradeSimulator:
             shortfall_ccy = need_ccy - available_ccy
             shortfall_cny = shortfall_ccy * fx
             cny_cash = self.account.cash.get("CNY", 0)
-            if cny_cash >= shortfall_cny:
-                # 模拟换汇（无手续费简化）
-                self.account.cash["CNY"] = cny_cash - shortfall_cny
-                self.account.cash[ccy] = available_ccy + shortfall_ccy
-                available_ccy = need_ccy
+            # Repeated fractional allocations can leave a sub-nanoyuan
+            # residue. Cap both legs at the actual cash, never round it up.
+            if cny_cash >= shortfall_cny or (
+                cny_cash > 0 and math.isclose(cny_cash, shortfall_cny, rel_tol=0, abs_tol=1e-9)
+            ):
+                spent = min(cny_cash, shortfall_cny)
+                bought = shortfall_ccy if spent == shortfall_cny else spent / fx
+                self.account.cash["CNY"] = cny_cash - spent
+                available_ccy += bought
+                self.account.cash[ccy] = available_ccy
 
         if available_ccy < need_ccy:
             # 还是不够，按可用现金买
@@ -316,29 +358,39 @@ class PaperTradeSimulator:
 
     # ---------- mark-to-market ----------
 
-    def mark_to_market(self, date: str) -> float:
-        """计算 date 当日账户总市值（CNY）"""
+    def mark_to_market(self, date: str, *, prices=None, rates=None) -> float:
+        """Value the balances that actually existed on date, never the final portfolio."""
+        index = bisect_right(self._dates, date) - 1
+        if index < 0:
+            raise ValueError("valuation precedes account inception")
+        if date >= self._dates[-1]:
+            cash, holdings = self.account.cash, self.account.holdings
+        else:
+            cash, holdings = self._balances[index]
+
+        def rate(ccy):
+            value = rates.get(ccy) if rates is not None else get_fx_rate(ccy, "CNY", as_of_date=date)
+            if value is None or not math.isfinite(value) or value <= 0:
+                raise PaperValuationUnavailable(f"Missing FX for {ccy} on {date}")
+            return value
+
         # cash 部分
         total_cny = 0.0
-        for ccy, amt in self.account.cash.items():
+        for ccy, amt in cash.items():
             if amt == 0:
                 continue
-            fx = get_fx_rate(ccy, "CNY", as_of_date=date) or self._fallback_fx(ccy)
-            total_cny += amt * fx
+            total_cny += amt * rate(ccy)
 
         # holdings 部分
-        for sym, h in self.account.holdings.items():
+        for sym, h in holdings.items():
             if h["units"] <= 0:
                 continue
-            price = self._get_price(sym, date)
-            if price is None:
-                if sym.upper() == "GC=F":
-                    raise PaperValuationUnavailable(f"Cannot value paper GC=F on {date}: missing gold price or USD/CNY")
-                # 拉不到价：用 avg_cost 兜底
-                price = h["avg_cost"]
+            price = prices.get(sym) if prices is not None else self._get_price(sym, date)
+            if price is None or not math.isfinite(price) or price <= 0:
+                missing = "gold price or USD/CNY" if sym.upper() == "GC=F" else "price or FX"
+                raise PaperValuationUnavailable(f"Cannot value paper {sym} on {date}: missing {missing}")
             ccy = h["ccy"]
-            fx = get_fx_rate(ccy, "CNY", as_of_date=date) or self._fallback_fx(ccy)
-            total_cny += h["units"] * price * fx
+            total_cny += h["units"] * price * rate(ccy)
 
         return round(total_cny, 2)
 
@@ -363,11 +415,6 @@ class PaperTradeSimulator:
         if symbol.upper() == "GC=F":
             return gold_paper_mark(price, get_fx_rate("USD", "CNY", as_of_date=date))
         return price
-
-    @staticmethod
-    def _fallback_fx(ccy: str) -> float:
-        """汇率拉不到的兜底（按 2024 中间均值）"""
-        return {"CNY": 1.0, "USD": 7.1, "AUD": 4.7, "HKD": 0.91}.get(ccy.upper(), 1.0)
 
     # ---------- 序列化 ----------
 

@@ -90,17 +90,14 @@ def _install_stubs(monkeypatch, tmp_path, verdict_script: List[Dict[str, Any]]):
     """种子行情 + 桩掉 LLM：返回记录 run_committee 入参的 calls 列表。"""
     import openinvest.core.committee as committee
     import openinvest.core.committee.persist as persist
-    import openinvest.core.memory_store as mem_mod
-    import openinvest.db.market_store as ms_mod
     import openinvest.utils.exchange_fee as ef
 
-    monkeypatch.setattr(mem_mod, "MEMORY_ROOT", tmp_path / "memory")
-    monkeypatch.setattr(ms_mod, "DB_PATH", str(tmp_path / "market.db"))
-    store = ms_mod.MarketStore()
+    from tests.backtest_workspace import bind_workspace, date_fixture_prices
+    store = bind_workspace(monkeypatch, tmp_path)
     for i, d in enumerate(pd.bdate_range("2019-06-03", DAY)):
         store.save_generic_price("AAPL", d.strftime("%Y-%m-%d"), 100.0 + 0.5 * i,
                                  high=101.0 + 0.5 * i, low=99.0 + 0.5 * i, volume=1e6)
-    monkeypatch.setattr(ef, "_STORE", store)
+    date_fixture_prices(store)
     monkeypatch.setattr(ef, "get_macro_data", lambda: "macro-data")
     monkeypatch.setattr(persist, "_capture_macro_context", lambda as_of_date=None: {"captured_at": as_of_date})
 
