@@ -43,6 +43,22 @@ claude mcp add --transport http openinvest https://openinvest.involutionhell.com
 codex mcp add openinvest --url https://openinvest.involutionhell.com/mcp
 ```
 
+**Cline CLI** (new connections only)
+
+```bash
+cline mcp add openinvest https://openinvest.involutionhell.com/mcp --transport http --yes
+```
+
+If you already have an openInvest connection in [Cline](https://docs.cline.bot/mcp/mcp-overview), keep it.
+For a new connection, use the command above or choose **Remote Servers** and
+**Streamable HTTP** with the same URL. Run `cline mcp`, select the server
+and complete OAuth in your browser. Retry authorization on the existing
+connection if sign-in fails.
+
+For a read-only check, ask Cline to call only `doctor` and stop.
+`ready` means the ledger is initialized. `needs_setup` confirms the connection
+works and the ledger still needs initialization.
+
 <details>
 <summary>Cursor, ChatGPT, Hermes &amp; Bearer-token clients</summary>
 
