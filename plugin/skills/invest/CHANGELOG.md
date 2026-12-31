@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.40.1](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.40.0...invest-skill-v0.40.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **holdings:** prevent zero-unit imports and preserve cash on retry ([#712](https://github.com/longsizhuo/openInvest/issues/712)) ([44a92df](https://github.com/longsizhuo/openInvest/commit/44a92dfac88d1762cf08af4bd43a5d21bf30f871))
+* **holdings:** recheck initialization under lock and preserve balances and receipts ([3939a03](https://github.com/longsizhuo/openInvest/commit/3939a038ad7b22c2755db9c37e9dc1f84fe897fb))
+
+
+### Docs
+
+* **skill:** explain rejected positions and zero-balance conflicts ([a27fcf5](https://github.com/longsizhuo/openInvest/commit/a27fcf5ef1ca3254958138f8a080a23863b1b8d5))
+
 ## [0.40.0](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.39.0...invest-skill-v0.40.0) (2026-12-31)
 
 
