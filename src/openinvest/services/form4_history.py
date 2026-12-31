@@ -187,7 +187,7 @@ def _read_original(folder: Path, key: str, item: _Purchase, stamp: datetime):
     else:
         return None
     with stream:
-        payload = stream.read(radar.MAX_LINE + 1)
+        payload = stream.read(radar.MAX_SUBMISSION + 1)
     _, rows, accepted, issuer = radar._edgar_record(
         payload, stamp, (item.issuer, key), indexed=(item.filed, key, {item.issuer, item.buyer}),
     )

@@ -18,7 +18,7 @@ import requests
 from openinvest.services import discovery_radar as radar
 from openinvest.services.form4_backtest import signals
 from openinvest.services.form4_history import backfill_form4
-from tests.test_discovery_radar import submission
+from tests.test_discovery_radar import submission, with_large_image
 
 DAY = date(2024, 1, 4)
 INDEXED = "2024-01-05T03:10:00Z"
@@ -245,6 +245,16 @@ def test_raw_rechecks_zero_and_uses_unrounded_amount(tmp_path, source):
     assert [t["filed_at"] for t in row["evidence"]] == ["2024-01-04T18:00:00.000000+00:00"] * 2
     with closing(sqlite3.connect(radar._database())) as db:
         assert db.execute("SELECT DISTINCT accepted_at FROM form4_scans").fetchall() == [("2024-01-04T17:45:00+00:00",)]
+
+
+def test_large_graphic_in_compressed_backfill(tmp_path, source):
+    path = tmp_path / (acc(1) + ".txt.gz")
+    path.write_bytes(gzip.compress(with_large_image(original(1))))
+    report = backfill_form4([source], DAY, DAY, index_dir=tmp_path, filings_dir=tmp_path)
+    assert report["inserted_filings"] == 1 and report["missing_original_examples"] == [acc(2)]
+    path.write_bytes(gzip.compress(with_large_image(original(1), 4 * 1024**2)))
+    with pytest.raises(ValueError, match="4 MiB"):
+        backfill_form4([source], DAY, DAY, index_dir=tmp_path, filings_dir=tmp_path)
 
 
 def test_missing_original_never_falls_back_to_quarter(tmp_path, source):

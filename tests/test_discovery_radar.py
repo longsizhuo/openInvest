@@ -274,10 +274,39 @@ def test_wrong_or_incomplete_edgar_files_are_rejected(tmp_path, old, new):
     assert not radar._database().exists()
 
 
+def with_large_image(data: bytes, size=2_500_000) -> bytes:
+    # 仅添加一份模拟的大图，不解码图像。主文档仍为短小的完整 Form 4。
+    appendix = b"<DOCUMENT>\n<TYPE>GRAPHIC\n<TEXT>\n" + b"x" * size + b"\n</TEXT>\n</DOCUMENT>\n"
+    return data.replace(b"COUNT:\t1", b"COUNT:\t2").replace(b"</SEC-DOCUMENT>", appendix + b"</SEC-DOCUMENT>")
+
+
+def test_attachment_does_not_expand_primary_or_jsonl_limit(tmp_path):
+    path = tmp_path / "huge.txt"
+    # 以实际字节数限定 XML，中文的字符数小于阈值也不能越界。
+    payload = submission().replace("<ownershipDocument>", "<ownershipDocument>" + "行" * 750_000)
+    path.write_bytes(payload.encode("utf8"))
+    with pytest.raises(ValueError, match="2 MiB"):
+        radar.import_edgar_form4(STAMP, path=path)
+    path.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+    with pytest.raises(ValueError, match="2 MiB"):
+        radar.import_form4(path)
+
+
+def test_large_graphic_online_and_offline_are_identical(tmp_path, sec_download):
+    calls, reply = sec_download
+    payload = with_large_image(submission().encode())
+    reply._content = payload
+    path = tmp_path / "large-image.txt"
+    path.write_bytes(payload)
+    report = radar.import_edgar_form4(STAMP, from_sec=("88", filing()["accession"]))
+    assert report["inserted_filings"] == 1 and len(calls) == 1
+    assert radar.import_edgar_form4(STAMP, path=path)["duplicate_filings"] == 1
+
+
 def test_limits_and_summer_time(tmp_path):
     source = tmp_path / "filing.txt"
-    source.write_bytes(b"X" * (radar.MAX_LINE + 1))
-    with pytest.raises(ValueError, match="2 MiB"):
+    source.write_bytes(b"X" * (radar.MAX_SUBMISSION + 1))
+    with pytest.raises(ValueError, match="4 MiB"):
         radar.import_edgar_form4(STAMP, path=source)
     source.write_text(submission(accepted="20260701160000", day="20260701", date="2026-06-30"), encoding="utf-8")
     result = radar.import_edgar_form4("2026-07-01T20:01:00Z", path=source)
@@ -377,7 +406,7 @@ def test_untrusted_downloads_cannot_create_database(sec_download, problem):
         reply.status_code = 429
         reply.headers["Retry-After"] = "600"
     if problem == "oversize":
-        reply._content = b"X" * (radar.MAX_LINE + 1)
+        reply._content = b"X" * (radar.MAX_SUBMISSION + 1)
     with pytest.raises(ValueError):
         radar.import_edgar_form4(STAMP, from_sec=(
             "89" if problem == "issuer" else "88", filing(2 if problem == "accession" else 1)["accession"],

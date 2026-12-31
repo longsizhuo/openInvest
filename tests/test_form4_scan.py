@@ -13,7 +13,7 @@ from openinvest.services import discovery_radar as radar
 from openinvest.services import form4_market as market
 from openinvest.services import form4_scan as scan
 from openinvest.services import supply_chain_discovery as sec
-from tests.test_discovery_radar import filing, submission
+from tests.test_discovery_radar import filing, submission, with_large_image
 
 DAY = "2025-12-23"
 AT = "2025-12-23T21:10:00Z"
@@ -266,6 +266,13 @@ def test_attachment_is_not_an_extra_purchase(attachment, archive, tmp_path):
     file.write_text(raw.replace("<TYPE>" + attachment, "<TYPE>4"), encoding="utf-8")
     with pytest.raises(ValueError, match="唯一"):
         radar.import_edgar_form4(AT, path=file)
+
+
+def test_large_graphic_in_daily_scan(archive, tmp_path):
+    (tmp_path / (accession(1) + ".txt")).write_bytes(with_large_image(body(1).encode()))
+    result = scan.scan_form4(DAY, **archive)
+    assert result["collection"]["inserted"] == 2
+    assert result["collection"]["remaining"] == 0
 
 
 def test_replay_of_results_in_a_new_index_keeps_original_time(archive, tmp_path):

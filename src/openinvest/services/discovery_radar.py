@@ -19,6 +19,8 @@ from openinvest.paths import INVEST_ROOT
 SIGNAL = "form4_cluster"
 EASTERN = ZoneInfo("America/New_York")
 MAX_LINE = 2 * 1024 * 1024
+# 授权书扫描图可能超过主文档大小。整份申报仍受 SEC 下载器的单文件上限约束。
+MAX_SUBMISSION = 4 * 1024 * 1024
 
 
 class FutureTradeDate(ValueError):
@@ -183,8 +185,8 @@ def _primary_xml(body: str, declared: str) -> str:
 def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | None,
                   *, indexed: tuple[date, str, set[str]] | None = None):
     """接收时间只作下限。不能用提交、交易或签字时间推断文件何时公开。"""
-    if len(payload) > MAX_LINE:
-        raise ValueError("EDGAR 文件超过 2 MiB")
+    if len(payload) > MAX_SUBMISSION:
+        raise ValueError("EDGAR 文件超过 4 MiB")
     text = payload.decode("utf-8-sig").replace("\r\n", "\n").strip()
     header, separator, body = text.partition("</SEC-HEADER>")
     if not separator or not header.startswith("<SEC-DOCUMENT>") or not body.endswith("</SEC-DOCUMENT>"):
@@ -205,6 +207,8 @@ def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | N
     if field(header, "CONFORMED SUBMISSION TYPE:") != "4":
         raise ValueError("不接受 Form 4 修订版")
     xml = _primary_xml(body, field(header, "PUBLIC DOCUMENT COUNT:"))
+    if len(xml.encode("utf-8")) > MAX_LINE:
+        raise ValueError("Form 4 主文档 XML 超过 2 MiB")
 
     identities = {}
     for part in re.split(r"(?m)(?=^(?:ISSUER|REPORTING-OWNER):[ \t]*$)", header):
@@ -251,10 +255,10 @@ def import_edgar_form4(filed_at: str | None, *, path: Path | None = None,
         raise ValueError("公开时刻不得晚于当前时间")
     if from_sec is not None and path is None:
         from openinvest.services.supply_chain_discovery import fetch_sec_submission
-        payload = fetch_sec_submission(*from_sec, max_bytes=MAX_LINE)
+        payload = fetch_sec_submission(*from_sec, max_bytes=MAX_SUBMISSION)
     elif path is not None and from_sec is None:
         with path.open("rb") as stream:
-            payload = stream.read(MAX_LINE + 1)
+            payload = stream.read(MAX_SUBMISSION + 1)
     else:
         raise ValueError("需要且只能选择一个 EDGAR 输入源")
     record, rows, accepted, issuer = _edgar_record(payload, filed, from_sec)

@@ -159,7 +159,7 @@ def _download(accession: str, ids: set[str]) -> bytes:
     paths = sorted(ids)
     for cik in paths:
         try:
-            return sec.fetch_sec_submission(cik, accession, max_bytes=radar.MAX_LINE)
+            return sec.fetch_sec_submission(cik, accession, max_bytes=radar.MAX_SUBMISSION)
         except sec.SecArchiveError as exc:
             # 只有 404 可以尝试索引中同一编号的另一路径，拒绝访问和限流均不得换路径重试。
             if exc.code != 404 or cik == paths[-1]:
@@ -200,7 +200,7 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
             if directory is None:
                 payload = task.result()
             else:
-                payload = _read(directory / (accession + ".txt"), radar.MAX_LINE)
+                payload = _read(directory / (accession + ".txt"), radar.MAX_SUBMISSION)
             transport_failures = 0
             # 未核实的快照仅从下载完成后可见。绝不把日期零点、接收时间当成披露时刻。
             visible = times.get(accession) or datetime.now(UTC)

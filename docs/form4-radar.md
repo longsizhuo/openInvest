@@ -48,7 +48,7 @@ openinvest import-form4 --from-sec "$ISSUER_CIK" "$ACCESSION" --filed-at "$PUBLI
 ```
 
 - `PUBLIC_TIME` 需为带时区、已核实的公开时刻。原始头中的 `ACCEPTANCE-DATETIME` 按美东时间解析，回执同时列出 `accepted_at` 和 `filed_at`。接收时刻只能提供下限，若无法核实公开时间，先不要用于正式回测。不能把接收时间自动当作可交易时刻。
-- 仅接受不超过 2 MiB、唯一 Form 4 主文档、单申报人的原始文件。忽略 EX-24 等附件，不读取附件中的交易或链接。文件头与 XML 必须一致，下载时还要与请求的 CIK 和编号一致。缺失或矛盾的身份、早于接收时刻或申报日的公开时间、修订版及不完整的文件都会被拒绝。
+- 仅接受单申报人、唯一 Form 4 主文档的原始文件。含附件的完整申报最多 4 MiB，压缩文件按解压后大小检查。主文档 XML 仍限 2 MiB。忽略 EX-24 等附件，不读取附件中的交易或链接。文件头与 XML 必须一致，下载时还要与请求的 CIK 和编号一致。缺失或矛盾的身份、早于接收时刻或申报日的公开时间、修订版及不完整的文件都会被拒绝。
 - 在线导入使用固定 SEC 归档地址，不接受任意网址或重定向。根据 [SEC 访问指引](https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data)，请在本地配置包含应用名称和有效联系邮箱的 `OPENINVEST_SEC_USER_AGENT`。与供应链检索共用进程内每秒 4 次的上限。多进程运行还需控制总请求频率。未配置联系人时仍可从本地文件导入。
 
 ## 批量导入与回放
