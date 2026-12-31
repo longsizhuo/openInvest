@@ -130,10 +130,9 @@ def test_lookahead_warmup_and_multiple_episodes(data):
 def test_observation_never_available_for_backtest():
     for i in (1, 2):
         record = paper(i, i)
-        rows = radar._parse(record)
-        radar._store([(record["accession"], rows)], receipt=(
-            record["accession"], DAY.isoformat(), rows[0][4], rows[0][2], "observed", "", "eligible",
-        ))
+        issuer, rows = radar._parse(record)
+        receipt = radar._Receipt(record["accession"], DAY.isoformat(), issuer, rows[0][2], "observed", "", "eligible")
+        radar._store([(receipt, rows)])
     assert radar.get_discovery_radar(as_of=TIME)["candidates"]
     assert replay.signals(DAY, LAST, allow_index_times=True) == ([], {"observed": 2})
 

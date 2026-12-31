@@ -238,7 +238,7 @@ def test_unconfigured_or_ambiguous_input_does_not_download(archive):
 
 @pytest.mark.parametrize("suffix", ["-05:00", "+14:00", "Z"])
 def test_xml_date_keeps_declared_calendar_day(suffix):
-    row, = radar._parse(filing(date="2025-12-22" + suffix, filed_at=AT))
+    _, (row,) = radar._parse(filing(date="2025-12-22" + suffix, filed_at=AT))
     assert row[3] == "2025-12-22"
 
 

@@ -63,7 +63,9 @@ openinvest discovery-radar --signal-type form4_cluster --min-score 2 --window-da
 
 ## 按季度回填历史
 
-请使用独立的 `INVEST_HOME` 研究目录。两个历史命令均只读本地输入，不会请求当前市值。回填将符合筛选且有时间依据的买入及其回执写入研究目录。重复运行按申报编号去重，有冲突则整批回滚。原始文件、时间依据、股本和行情保存在研究者指定的位置。
+请使用独立的 `INVEST_HOME` 研究目录。两个历史命令均只读本地输入，不会请求当前市值。回填只写入有时间依据的申报。重复运行按申报编号去重，有冲突则整批回滚。原始文件、时间依据、股本和行情保存在研究者指定的位置。
+
+原件核验后，即使因无有效买入或交易日期异常而排除，也会保存该编号的回执。`skipped_filings` 统计这些排除项，`eligible_filings` 等于本轮新增与重复的有效申报数之和。缺原件或时间依据的编号留待后续补齐。单份 EDGAR 文件和 JSONL 导入也会为确认无买入的记录留回执。同一编号不能换入口追加交易、改写时间依据或悄悄改变筛选结论。需要换口径时请另用空研究目录。
 
 从 [SEC 季度内部人交易数据](https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets) 取得覆盖申报日范围的原始 ZIP。程序直接读 `SUBMISSION.tsv`、`REPORTINGOWNER.tsv` 和 `NONDERIV_TRANS.tsv`。季度末最后一个工作日有部分记录会在下一包发布，应一并提供相邻季度。最好从首个信号日前至少一个完整窗口开始，并把延迟公开的申报也纳入检查。日期参数均为美东日期，两端包含。
 

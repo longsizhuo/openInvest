@@ -234,7 +234,7 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
     except (KeyError, TypeError, AttributeError, csv.Error, zipfile.BadZipFile, EOFError,
             OverflowError, zlib.error, RecursionError) as exc:
         raise ValueError("季度文件、日索引或时间表损坏") from exc
-    items, receipts = [], []
+    items = []
     missing_files, excluded_dates = [], []
     for key in sorted(clocks):
         stamp, basis = clocks[key]
@@ -247,32 +247,37 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
         else:
             try:
                 source = _read_original(filings_dir, key, data, stamp)
-            except radar.FutureTradeDate:
+            except radar.FutureTradeDate as exc:
                 # 原文含未来交易日，整份剔除并列明编号。其余原件损坏或身份冲突仍终止整批。
                 excluded_dates.append(key)
-                continue
+                if exc.accepted is None:
+                    raise
+                trades, accepted = [], exc.accepted.astimezone(UTC).isoformat()
             except (ValueError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
                 raise ValueError(f"原件校验失败（{key}）{exc}") from exc
-            if source is None:
-                missing_files.append(key)
-                continue
-            trades, accepted = source
-            stats["checked_originals"] += 1
-            if trades and not data.trades:
-                stats["recovered_from_originals"] += 1
-            if not trades:
-                stats["no_original_purchase"] += 1
-                continue
-        items.append((key, trades))
+            else:
+                if source is None:
+                    missing_files.append(key)
+                    continue
+                trades, accepted = source
+                stats["checked_originals"] += 1
+                if trades and not data.trades:
+                    stats["recovered_from_originals"] += 1
+                if not trades:
+                    stats["no_original_purchase"] += 1
         # 未提供原文时，接收时间保留空值，不能以日索引时间代填。
-        receipts.append((key, data.filed.isoformat(), data.issuer, visible, basis, accepted, "eligible"))
-        stats[basis] += 1
-    saved = radar._store(items, receipts=receipts)
+        receipt = radar._Receipt(key, data.filed.isoformat(), data.issuer, visible, basis, accepted,
+                                 "eligible" if trades else "excluded")
+        items.append((receipt, trades))
+        if trades:
+            stats[basis] += 1
+    saved = radar._store(items)
     missing = sorted(records.keys() - clocks.keys())
     return {**saved, "status": "partial" if missing or missing_files else "ok",
             "start": start.isoformat(), "end": end.isoformat(), "quarters": len(quarters), "counts": dict(stats),
             "transaction_source": "original" if filings_dir else "quarter",
-            "purchase_candidates": len(records), "eligible_filings": len(items) if filings_dir else len(records),
+            "purchase_candidates": len(records),
+            "eligible_filings": saved["inserted_filings"] + saved["duplicate_filings"],
             "missing_time": len(missing), "missing_examples": missing[:10],
             "missing_originals": len(missing_files), "missing_original_examples": missing_files[:10],
             "excluded_future_filings": len(excluded_dates), "excluded_future_examples": excluded_dates[:10]}

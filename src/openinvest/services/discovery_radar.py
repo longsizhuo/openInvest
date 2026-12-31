@@ -9,6 +9,7 @@ from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 from lxml import etree
@@ -23,10 +24,34 @@ MAX_LINE = 2 * 1024 * 1024
 class FutureTradeDate(ValueError):
     """原始申报中包含晚于接收或公开日期的买入。"""
 
+    def __init__(self, accepted: datetime | None):
+        super().__init__("交易日期晚于申报日期")
+        self.accepted = accepted
+
+
+class _Receipt(NamedTuple):
+    """买入明细可以为空，已核对的申报仍须保留身份、时间依据和筛选结论。"""
+
+    accession: str
+    filing_day: str
+    issuer: str
+    visible_at: str
+    basis: str
+    accepted_at: str
+    outcome: str
+
+    def agrees_with(self, other: _Receipt) -> bool:
+        # JSONL 没有 EDGAR 文件头。可缺少申报日和接收时间，不能覆盖或推翻已有证据。
+        return (self.accession == other.accession and self.issuer == other.issuer
+                and self.visible_at == other.visible_at and self.basis == other.basis
+                and self.outcome == other.outcome
+                and (not self.filing_day or not other.filing_day or self.filing_day == other.filing_day)
+                and (not self.accepted_at or not other.accepted_at or self.accepted_at == other.accepted_at))
+
 
 def _instant(value: str) -> datetime:
     if not isinstance(value, str) or not re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})", value
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))", value
     ):
         raise ValueError("时间必须是带时区的 ISO 时间戳")
     try:
@@ -66,13 +91,15 @@ def _trade_date(value: str) -> date:
 
 
 def _parse(record: dict, *, identity: tuple[str, str] | None = None,
-           accepted: datetime | None = None) -> list[tuple]:
+           accepted: datetime | None = None) -> tuple[str, list[tuple]]:
     if not isinstance(record, dict):
         raise ValueError("每行须包含一份申报")
     accession = record.get("accession")
     if not isinstance(accession, str) or not re.fullmatch(r"[0-9]{10}-[0-9]{2}-[0-9]{6}", accession):
         raise ValueError("申报编号无效")
     filed = _instant(record.get("filed_at"))
+    if filed > datetime.now(UTC):
+        raise ValueError("公开时刻不得晚于当前时间")
     xml = record.get("xml")
     if not isinstance(xml, str) or "<!DOCTYPE" in xml or "\x00" in xml:
         raise ValueError("仅接受不含 DTD 的 Form 4 XML")
@@ -83,21 +110,21 @@ def _parse(record: dict, *, identity: tuple[str, str] | None = None,
         raise ValueError("首版仅支持原始 Form 4，修订版需单独核对")
     # 多申报人可能共用一笔交易，不能把同一笔钱当成多位独立买家。
     owners = root.findall("reportingOwner")
-    if identity is not None and (len(owners) != 1 or len(root.findall("issuer")) != 1):
+    if not owners or len(root.findall("issuer")) != 1 or (identity is not None and len(owners) != 1):
         raise ValueError("SEC 文件头与 XML 的申报人数或发行人数不一致")
+    issuer = _cik(root.findtext("issuer/issuerCik", "").strip())
     if len(owners) != 1:
-        return []
+        return issuer, []
     owner = owners[0]
     buyer = _cik(owner.findtext("reportingOwnerId/rptOwnerCik", "").strip())
-    issuer = _cik(root.findtext("issuer/issuerCik", "").strip())
     if identity is not None and identity != (issuer, buyer):
         raise ValueError("SEC 文件头与 XML 中的发行人或申报人不匹配")
     if not any(owner.findtext("reportingOwnerRelationship/" + key, "").strip().lower() in {"1", "true"}
                for key in ("isDirector", "isOfficer")):
-        return []
+        return issuer, []
     symbol = root.findtext("issuer/issuerTradingSymbol", "").strip().upper()
     if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", symbol) or symbol in {"N/A", "NONE"}:
-        return []
+        return issuer, []
 
     rows = []
     for tx in root.findall("nonDerivativeTable/nonDerivativeTransaction"):
@@ -112,10 +139,10 @@ def _parse(record: dict, *, identity: tuple[str, str] | None = None,
             continue
         traded = _trade_date(tx.findtext("transactionDate/value", "").strip())
         if traded > filed.astimezone(EASTERN).date() or (accepted and traded > accepted.date()):
-            raise FutureTradeDate("交易日期晚于申报日期")
+            raise FutureTradeDate(accepted)
         rows.append((accession, len(rows), filed.isoformat(timespec="microseconds"),
                      traded.isoformat(), issuer, symbol, buyer, str(price * shares)))
-    return rows
+    return issuer, rows
 
 
 def _database() -> Path:
@@ -205,9 +232,10 @@ def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | N
     accepted = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=EASTERN)
     if filed < accepted or filed.astimezone(EASTERN).date() < date.fromisoformat(filing_day):
         raise ValueError("公开时刻不得早于 SEC 接收时刻或申报日")
-    record = {"accession": accession, "filed_at": filed.isoformat(), "xml": xml.strip()}
+    record = {"accession": accession, "filed_at": filed.isoformat(), "xml": xml.strip(),
+              "filing_day": date.fromisoformat(filing_day).isoformat()}
     try:
-        rows = _parse(record, identity=(issuer, identities["REPORTING-OWNER"]), accepted=accepted)
+        _, rows = _parse(record, identity=(issuer, identities["REPORTING-OWNER"]), accepted=accepted)
     except etree.XMLSyntaxError as exc:
         raise ValueError("EDGAR 申报内的 XML 不完整") from exc
     return record, rows, accepted, issuer
@@ -219,6 +247,8 @@ def import_edgar_form4(filed_at: str | None, *, path: Path | None = None,
     if not filed_at:
         raise ValueError("请通过 --filed-at 指定已核实的带时区公开时刻")
     filed = _instant(filed_at)
+    if filed > datetime.now(UTC):
+        raise ValueError("公开时刻不得晚于当前时间")
     if from_sec is not None and path is None:
         from openinvest.services.supply_chain_discovery import fetch_sec_submission
         payload = fetch_sec_submission(*from_sec, max_bytes=MAX_LINE)
@@ -229,7 +259,9 @@ def import_edgar_form4(filed_at: str | None, *, path: Path | None = None,
         raise ValueError("需要且只能选择一个 EDGAR 输入源")
     record, rows, accepted, issuer = _edgar_record(payload, filed, from_sec)
     accession = record["accession"]
-    return {**_store([(accession, rows)]), "accession": accession, "issuer_cik": issuer,
+    receipt = _Receipt(accession, record["filing_day"], issuer, filed.isoformat(timespec="microseconds"),
+                       "verified", accepted.astimezone(UTC).isoformat(), "eligible" if rows else "excluded")
+    return {**_store([(receipt, rows)]), "accession": accession, "issuer_cik": issuer,
             "accepted_at": accepted.astimezone(UTC).isoformat(), "filed_at": filed.isoformat(),
             "source_url": f"https://www.sec.gov/Archives/edgar/data/{int(issuer)}/{accession.replace('-', '')}/{accession}.txt"}
 
@@ -240,10 +272,12 @@ def _json_records(stream):
             raise ValueError(f"第 {line_no} 行超过 2 MiB")
         try:
             record = json.loads(line)
-            rows = _parse(record)
+            issuer, rows = _parse(record)
+            stamp = _instant(record["filed_at"]).isoformat(timespec="microseconds")
         except (ValueError, TypeError, OverflowError, RecursionError, etree.XMLSyntaxError) as exc:
             raise ValueError(f"第 {line_no} 行的申报无效，请核对编号、时间和 XML") from exc
-        yield record["accession"], rows
+        yield _Receipt(record["accession"], "", issuer, stamp, "verified", "",
+                       "eligible" if rows else "excluded"), rows
 
 
 def import_form4(path: Path) -> dict:
@@ -252,15 +286,12 @@ def import_form4(path: Path) -> dict:
         return _store(_json_records(stream))
 
 
-def _store(records: Iterable[tuple[str, list[tuple]]], *, receipt: tuple | None = None,
-           receipts: Iterable[tuple] | None = None) -> dict:
+def _store(records: Iterable[tuple[_Receipt, list[tuple]]]) -> dict:
     """整批事务导入。重放同一申报不累加，同编号内容冲突时回滚并报告行号。"""
     db = _database()
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     db.touch(mode=0o600, exist_ok=True)
     inserted = skipped = duplicate = 0
-    declared = receipt is None and receipts is None
-    audits = [receipt] if receipt is not None else list(receipts or ())
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("""CREATE TABLE IF NOT EXISTS discovery_candidates (
             accession TEXT NOT NULL, seq INTEGER NOT NULL, filed_at TEXT NOT NULL,
@@ -273,7 +304,9 @@ def _store(records: Iterable[tuple[str, list[tuple]]], *, receipt: tuple | None 
             outcome TEXT NOT NULL)""")
         conn.execute("CREATE INDEX IF NOT EXISTS form4_visibility ON form4_scans(basis, visible_at)")
         conn.execute("BEGIN IMMEDIATE")
-        for line_no, (accession, rows) in enumerate(records, 1):
+        for line_no, (receipt, rows) in enumerate(records, 1):
+            accession = receipt.accession
+            existing = conn.execute("SELECT * FROM form4_scans WHERE accession=?", (accession,)).fetchone()
             previous = conn.execute(
                 "SELECT * FROM discovery_candidates WHERE accession=? ORDER BY seq", (accession,),
             ).fetchall()
@@ -284,22 +317,15 @@ def _store(records: Iterable[tuple[str, list[tuple]]], *, receipt: tuple | None 
             elif not rows:
                 skipped += 1
             else:
-                if conn.execute("SELECT 1 FROM form4_scans WHERE accession=?", (accession,)).fetchone():
+                if existing:
                     raise ValueError("已有回执未记录有效买入，不能用相同编号追加交易")
                 conn.executemany("INSERT INTO discovery_candidates VALUES (?,?,?,?,?,?,?,?)", rows)
                 inserted += 1
-            if declared and rows:
-                # 手工导入显式声明的公开时刻也要留证。重复导入不改写已有的观测或索引时间依据。
-                conn.execute("INSERT OR IGNORE INTO form4_scans VALUES (?,?,?,?,?,?,?)",
-                             (accession, "", rows[0][4], rows[0][2], "verified", "", "eligible"))
-        for audit in audits:
-            # 交易及其时间依据必须一起提交。同编号不允许改写时间依据或覆盖不同的采集结论。
-            previous = conn.execute(
-                "SELECT * FROM form4_scans WHERE accession=?", (audit[0],)
-            ).fetchone()
-            if previous and previous != audit:
+            # 同一批也可能先出现排除记录再出现买入。逐份写回执，任一冲突回滚整批。
+            if existing and not receipt.agrees_with(_Receipt(*existing)):
                 raise ValueError("历史回执和已有记录冲突，请在独立数据目录复核")
-            conn.execute("INSERT OR IGNORE INTO form4_scans VALUES (?,?,?,?,?,?,?)", audit)
+            if not existing:
+                conn.execute("INSERT INTO form4_scans VALUES (?,?,?,?,?,?,?)", receipt)
     return {"status": "ok", "inserted_filings": inserted, "duplicate_filings": duplicate, "skipped_filings": skipped}
 
 

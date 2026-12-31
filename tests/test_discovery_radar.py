@@ -89,6 +89,48 @@ def test_conflicting_replay_rolls_back():
     assert radar.get_discovery_radar(as_of=STAMP)["candidates"] == []
 
 
+@pytest.mark.parametrize("first", ["jsonl", "edgar"])
+def test_excluded_import_cannot_become_purchase(tmp_path, first):
+    source = tmp_path / "filing.txt"
+    if first == "edgar":
+        source.write_text(submission(code="M"), encoding="utf-8")
+        assert radar.import_edgar_form4(STAMP, path=source)["skipped_filings"] == 1
+    else:
+        assert load(filing(code="M"))["skipped_filings"] == 1
+    with pytest.raises(ValueError, match="已有回执"):
+        load(filing(2, 2), filing())
+    assert not radar.get_discovery_radar(as_of=STAMP)["candidates"]
+    source.write_text(submission(), encoding="utf-8")
+    with pytest.raises(ValueError, match="已有回执"):
+        radar.import_edgar_form4(STAMP, path=source)
+
+
+def test_mixed_outcomes_in_one_file_roll_back():
+    with pytest.raises(ValueError, match="已有回执"):
+        load(filing(code="M"), filing())
+    assert load(filing())["inserted_filings"] == 1
+
+
+def test_missing_owner_cannot_reserve_a_filing():
+    record = filing()
+    record["xml"] = record["xml"].replace("reportingOwner", "missingOwner")
+    with pytest.raises(ValueError, match="第 1 行"):
+        load(record)
+    assert load(filing())["inserted_filings"] == 1
+
+
+@pytest.mark.parametrize("stamp", [
+    "2026-12-30T21:00:00+00:60", "2026-12-30T21:00:00-14:01", "9998-12-31T00:00:00Z",
+])
+def test_invalid_offset_and_future_publication_times_are_rejected(tmp_path, stamp):
+    with pytest.raises(ValueError):
+        load(filing(filed_at=stamp))
+    source = tmp_path / "filing.txt"
+    source.write_text(submission(), encoding="utf-8")
+    with pytest.raises(ValueError):
+        radar.import_edgar_form4(stamp, path=source)
+
+
 def test_joint_filing_and_derivative_do_not_create_buyers():
     joint = filing()
     joint["xml"] = joint["xml"].replace("<nonDerivativeTable>", "<reportingOwner/><nonDerivativeTable>")
@@ -270,6 +312,7 @@ def test_cli_download_only_from_edgar_and_match_local_file(sec_download, monkeyp
 @pytest.mark.parametrize("issuer,accession,stamp", [
     ("../88", "0000000088-26-000001", STAMP), ("88", "https://example.invalid", STAMP),
     ("88", "0000000088-26-000001", None), ("88", "0000000088-26-000001", "2026-12-30"),
+    ("88", "0000000088-26-000001", "9998-12-31T00:00:00Z"),
 ])
 def test_invalid_download_parameters_make_no_requests(sec_download, issuer, accession, stamp):
     calls, _ = sec_download

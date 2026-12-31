@@ -115,6 +115,7 @@ def test_indexed_backfill_is_idempotent_and_requires_opt_in(tmp_path, source):
 def test_verified_times_missing_and_conflict(tmp_path, source):
     report = backfill_form4([source], DAY, DAY, filed_times=clocks(tmp_path, (2, PUBLIC)))
     assert report["status"] == "partial" and report["missing_time"] == 1
+    assert report["eligible_filings"] == 1 and report["purchase_candidates"] == 2
     # 第二条时间冲突时，第一条即使已写入也须回滚。
     with pytest.raises(ValueError, match="冲突"):
         backfill_form4([source], DAY, DAY, index_dir=tmp_path)
@@ -236,6 +237,7 @@ def test_raw_rechecks_zero_and_uses_unrounded_amount(tmp_path, source):
     assert report["status"] == "ok" and report["purchase_candidates"] == 4
     assert report["inserted_filings"] == report["eligible_filings"] == 2
     assert report["counts"]["recovered_from_originals"] == report["counts"]["no_original_purchase"] == 1
+    assert report["skipped_filings"] == 2
     assert report["excluded_future_examples"] == [acc(6)]
     assert backfill_form4([source], DAY, DAY, **opts)["duplicate_filings"] == 2
     row, = signals(DAY, DAY)[0]
@@ -251,6 +253,40 @@ def test_missing_original_never_falls_back_to_quarter(tmp_path, source):
     assert report["status"] == "partial" and report["missing_original_examples"] == [acc(2)]
     assert report["missing_time"] == 2 and report["inserted_filings"] == 1
     assert not signals(DAY, DAY, allow_index_times=True)[0]
+
+
+@pytest.mark.parametrize("changed", [{"price": "0"}, {"date": "2024-01-05"}])
+def test_excluded_original_cannot_be_replaced_by_quarter(tmp_path, source, changed):
+    # 先读原件，后读金额非零的季表。后者不能补入已排除的编号，整批须回滚。
+    path = tmp_path / (acc(2) + ".txt")
+    path.write_bytes(original(2, **changed))
+    result = backfill_form4([source], DAY, DAY, index_dir=tmp_path, filings_dir=tmp_path)
+    assert result["eligible_filings"] == 0 and result["missing_originals"] == 1
+    with pytest.raises(ValueError, match="已有回执"):
+        backfill_form4([source], DAY, DAY, index_dir=tmp_path)
+    with closing(sqlite3.connect(radar._database())) as db:
+        assert not db.execute("SELECT 1 FROM discovery_candidates").fetchone()
+        assert db.execute("SELECT accession,outcome FROM form4_scans").fetchall() == [(acc(2), "excluded")]
+
+
+def test_original_does_not_silently_leave_quarter_purchase_in_place(tmp_path, source):
+    opts = {"filed_times": clocks(tmp_path, (1, PUBLIC))}
+    backfill_form4([source], DAY, DAY, **opts)
+    (tmp_path / (acc(1) + ".txt")).write_bytes(original(1, price="0"))
+    with pytest.raises(ValueError, match="冲突"):
+        backfill_form4([source], DAY, DAY, filings_dir=tmp_path, **opts)
+    with closing(sqlite3.connect(radar._database())) as db:
+        assert db.execute("SELECT outcome FROM form4_scans").fetchall() == [("eligible",)]
+
+
+def test_same_timestamp_does_not_upgrade_indexed_receipt(tmp_path, source):
+    # 单份导入声明首次公开时间，即使时间值恰好相同也不能覆盖原有索引依据。
+    path = tmp_path / (acc(1) + ".txt")
+    path.write_bytes(original(1))
+    backfill_form4([source], DAY, DAY, filings_dir=tmp_path, index_dir=tmp_path)
+    with pytest.raises(ValueError, match="回执"):
+        radar.import_edgar_form4(INDEXED, path=path)
+    assert signals(DAY, DAY) == ([], {"indexed": 1})
 
 
 @pytest.mark.parametrize("mode", ["wrong_number", "wrong_symbol", "broken_gzip", "two_files", "before_accepted"])

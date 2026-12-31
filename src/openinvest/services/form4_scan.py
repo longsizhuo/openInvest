@@ -188,9 +188,9 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
                 payload, visible, None, indexed=(item.filed, accession, ids),
             )
             # 补发索引日期可能更晚，回执必须保留文件头里核对过的原始申报日。
-            receipt = (accession, item.filed.isoformat(), issuer, visible.isoformat(timespec="microseconds"),
-                       basis, accepted.astimezone(UTC).isoformat(), "eligible" if rows else "excluded")
-            saved = radar._store([(accession, rows)], receipt=receipt)
+            receipt = radar._Receipt(accession, item.filed.isoformat(), issuer, visible.isoformat(timespec="microseconds"),
+                                     basis, accepted.astimezone(UTC).isoformat(), "eligible" if rows else "excluded")
+            saved = radar._store([(receipt, rows)])
         except sec.SecArchiveError as exc:
             reason = str(exc.code)
             # 单个连接中断留待断点续跑。连续三次网络失败停止本轮，拒绝访问或限流则立即停止。
