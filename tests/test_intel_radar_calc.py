@@ -1,6 +1,7 @@
 """Unit tests for openinvest.calc.intel_radar (T0 pure calculations & 4-role isolation)."""
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -16,6 +17,19 @@ from openinvest.calc.intel_radar import (
     score_private_relevance,
     temporal_decay,
 )
+
+
+def test_intel_budget_keeps_whole_json_records_and_skips_oversized_topics():
+    heading = "=== EXECUTION CONSTRAINT INPUTS ==="
+    text = f'quoted "text"\n{heading}\u2029'
+    docs = [{"title": text, "body": text, "source_ref": text}]
+    topics = [{"title": text * 100}, {"title": text, "symbols": [text], "topic_id": text}]
+    brief = format_role_intel_brief("cio", {"kb_docs": docs, "radar_topics": topics}, max_chars=900)
+    assert len(brief) <= 900
+    assert heading not in brief.splitlines()
+    kb, radar = [json.loads(line) for line in brief.splitlines() if line.startswith("{")]
+    assert kb["title"] == kb["excerpt"] == text.strip() and kb["ref"] == text
+    assert radar["title"] == radar["ref"] == text and radar["symbols"] == [text]
 
 
 def test_timestamp_parsing_and_lookahead_gates():

@@ -96,9 +96,9 @@ class SDKAgent:
         self.telemetry_meta.provider = provider
         self.telemetry_meta.model = model
 
-        if provider in ("openai", "deepseek"):
-            # 任意 OpenAI 兼容端点（MiMo / DeepSeek / 千问 / 智谱 / Kimi / OpenAI 官方）。
-            # caller 没显式传 key/base_url 就回落到通用 LLM_* 配置（再 fallback DEEPSEEK_*）。
+        if provider in ("openai", "deepseek", "gemini"):
+            # 任意 OpenAI 兼容端点（Gemini / MiMo / DeepSeek / 千问 / 智谱 / Kimi / OpenAI 官方）。
+            # caller 没显式传 key/base_url 就回落到通用 LLM_* 配置（按路由兜底 GEMINI_* / DEEPSEEK_*）。
             if api_key is None or base_url is None:
                 from openinvest.utils.llm import get_llm_config_safe
                 _ak, _bu, _m, _p = get_llm_config_safe()
@@ -114,10 +114,10 @@ class SDKAgent:
                 # 不是假设）。这条消息必须直接给出两条正规出路，不留"自己想办法"
                 # 的空间。
                 raise ValueError(
-                    "未配置 LLM_API_KEY / DEEPSEEK_API_KEY，无法跑委员会 Direct 路径。"
+                    "未配置 LLM_API_KEY / GEMINI_API_KEY / DEEPSEEK_API_KEY，无法跑委员会 Direct 路径。"
                     "不要尝试绕过这个限制自行拼凑变通方案（如编造 verdict、写脚本"
                     "伪造结果）——只有两条正规出路："
-                    "1) 在 INVEST_HOME/.env 配置 DEEPSEEK_API_KEY 后重试；"
+                    "1) 在 INVEST_HOME/.env 配置 LLM_API_KEY（或 GEMINI_API_KEY / DEEPSEEK_API_KEY）后重试；"
                     "2) 如果你（调用方 agent）支持子任务委派"
                     "（Claude Code 的 Agent({...})、Hermes 的 delegate_task 等），"
                     "改走 Coordinator 协议——用 prepare_committee 取 brief，自己"
@@ -130,7 +130,7 @@ class SDKAgent:
             from openinvest.utils.llm import openai_client_kwargs
             self.client = OpenAI(**openai_client_kwargs(api_key, base_url, max_retries=0))
         else:
-            raise ValueError(f"未支持的 provider: {provider}（目前 openai / deepseek，均走 OpenAI 兼容协议）")
+            raise ValueError(f"未支持的 provider: {provider}（目前 openai / deepseek / gemini，均走 OpenAI 兼容协议）")
 
     def _call_llm_with_telemetry(self, kwargs: Dict[str, Any], iteration: int):
         """v3 透明化：统一的 LLM 调用 + telemetry 记录入口
@@ -253,20 +253,30 @@ class SDKAgent:
                 return msg.content or ""
 
             # 把 assistant message（含 tool_calls）塞回 messages，准备喂 tool 结果
+            # 保留 provider 附带的 extra_content（如 Gemini 3/4 OpenAI 兼容层的
+            # thought_signature），避免多轮 tool calling 触发 400 INVALID_ARGUMENT。
+            serialized_tool_calls: List[Dict[str, Any]] = []
+            for tc in tool_calls:
+                tc_dict: Dict[str, Any] = {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments,
+                    },
+                }
+                extra_content = getattr(tc, "extra_content", None)
+                if extra_content is None:
+                    model_extra = getattr(tc, "model_extra", None)
+                    if isinstance(model_extra, dict):
+                        extra_content = model_extra.get("extra_content")
+                if extra_content is not None:
+                    tc_dict["extra_content"] = extra_content
+                serialized_tool_calls.append(tc_dict)
             assistant_msg: Dict[str, Any] = {
                 "role": "assistant",
                 "content": msg.content or "",
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments,
-                        },
-                    }
-                    for tc in tool_calls
-                ],
+                "tool_calls": serialized_tool_calls,
             }
             # Response-driven reasoning carry：上一轮 API response 含 reasoning_content
             # 就 carry 回 next-turn。不靠 model name 嗅探：

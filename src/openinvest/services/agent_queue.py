@@ -171,12 +171,13 @@ def completed_news_statuses(snapshot_ids, *, memory_root):
         return dict(connection.execute(sql, tuple(snapshot_ids)))
 
 
-def _set_news_statuses(statuses):
+def _set_news_statuses(statuses, *, memory_root=None):
     import sqlite3
     from contextlib import closing
 
-    path = MemoryStore().data_root / "db/source_snapshots.sqlite"
-    if not path.exists():
+    owner = MemoryStore(Path(memory_root)) if memory_root is not None else MemoryStore()
+    path = owner.data_root / "db/source_snapshots.sqlite"
+    if not statuses or not path.exists():
         return
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.executemany(
@@ -184,8 +185,8 @@ def _set_news_statuses(statuses):
         )
 
 
-def set_news_status(snapshot_id, status):
-    _set_news_statuses([(status, snapshot_id)])
+def set_news_status(snapshot_id, status, *, memory_root=None):
+    _set_news_statuses([(status, snapshot_id)], memory_root=memory_root)
 
 
 def bind_news_source(item,*,memory_root=None):
@@ -269,11 +270,16 @@ def pending_news(limit: int = 30, dismiss_urls: Iterable[str] = (),dismiss_sourc
     records=canonical_news_inputs(processing_status="pending")
     by_url={url:{news_snapshot_id(row) for row in records if row.get("url")==url} for url in set(dismiss_urls or ())}
     ambiguous=[url for url,versions in by_url.items() if len(versions)>1]
+    dismiss_updates = []
+    dismiss_ids_set = set(dismiss_source_ids or ())
     for record in records:
-        if news_snapshot_id(record) in set(dismiss_source_ids or ()) or (record.get("url") in by_url and record["url"] not in ambiguous):
+        sid = news_snapshot_id(record)
+        if sid in dismiss_ids_set or (record.get("url") in by_url and record["url"] not in ambiguous):
             append_jsonl(_dir() / "news_dismissed.jsonl",
-                         {"url":record["url"],"source_snapshot_id":news_snapshot_id(record), "at": now.isoformat(timespec="seconds")})
-            set_news_status(news_snapshot_id(record),"dismissed")
+                         {"url": record["url"], "source_snapshot_id": sid, "at": now.isoformat(timespec="seconds")})
+            dismiss_updates.append(("dismissed", sid))
+    if dismiss_updates:
+        _set_news_statuses(dismiss_updates)
     mark_drained()
     all_items=pending_news_items(now,include_expired=True)
     items=all_items if include_expired else [row for row in all_items if row["status"]!="expired_unprocessed"]
@@ -284,6 +290,91 @@ def pending_news(limit: int = 30, dismiss_urls: Iterable[str] = (),dismiss_sourc
     result.update(legacy_verification_required=len(legacy),legacy_items=legacy[:max(1,int(limit))])
     result["revoked_source_inputs"]=sum(row["source_excluded"] for row in canonical_news_inputs(processing_status="pending",include_excluded=True))
     return result
+
+
+def dispose_expired_news(
+    *,
+    older_than_hours: float = 48.0,
+    operator: str = "operator",
+    reason: str = "expired_backlog_cleanup",
+    dry_run: bool = False,
+    memory_root=None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Auditable bulk disposition of expired unprocessed news snapshots.
+
+    Only closes snapshots strictly older than ``max(NEWS_TTL, older_than_hours)``.
+    Active (non-expired) pending items are never touched; snapshots remain in
+    ``source_snapshots.sqlite`` with ``status='dismissed'`` and a signed batch
+    receipt in ``news_expired_dispositions.jsonl`` (never treated as ingestion).
+    """
+    from openinvest.core.evidence_eligibility import digest
+
+    min_hours = NEWS_TTL.total_seconds() / 3600.0
+    if isinstance(older_than_hours, bool) or not isinstance(older_than_hours, (int, float)) or older_than_hours < min_hours:
+        raise ValueError(f"older_than_hours must be >= {min_hours:g}")
+    if not isinstance(operator, str) or not operator.strip():
+        raise ValueError("explicit_operator_required")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("explicit_reason_required")
+
+    now = now or _now()
+    cutoff_age = timedelta(hours=float(older_than_hours))
+    expired_ids: List[str] = []
+    oldest_disposed: Optional[datetime] = None
+    newest_disposed: Optional[datetime] = None
+    remaining_active = 0
+    remaining_expired = 0
+
+    for item in iter_pending_news(now, include_expired=True, memory_root=memory_root):
+        queued = datetime.fromisoformat(item["queued_at"])
+        age = now - queued
+        if age > cutoff_age:
+            expired_ids.append(item["source_snapshot_id"])
+            oldest_disposed = min(oldest_disposed, queued) if oldest_disposed else queued
+            newest_disposed = max(newest_disposed, queued) if newest_disposed else queued
+        elif item["status"] == "expired_unprocessed":
+            remaining_expired += 1
+        else:
+            remaining_active += 1
+
+    summary: Dict[str, Any] = {
+        "status": "ok",
+        "dry_run": bool(dry_run),
+        "older_than_hours": float(older_than_hours),
+        "disposed": len(expired_ids),
+        "remaining_active": remaining_active,
+        "remaining_expired": remaining_expired,
+        "oldest_disposed_at": oldest_disposed.isoformat() if oldest_disposed else None,
+        "newest_disposed_at": newest_disposed.isoformat() if newest_disposed else None,
+    }
+    if dry_run or not expired_ids:
+        return summary
+
+    audit_path = _dir(memory_root) / "news_expired_dispositions.jsonl"
+    payload = {
+        "kind": "expired_news_batch_disposition",
+        "schema_version": 1,
+        "operator": operator.strip(),
+        "reason": reason.strip(),
+        "older_than_hours": float(older_than_hours),
+        "disposed_count": len(expired_ids),
+        "oldest_queued_at": summary["oldest_disposed_at"],
+        "newest_queued_at": summary["newest_disposed_at"],
+        "sample_ids": expired_ids[:10],
+        "completed": False,
+        "qualification_granted": False,
+        "recorded_at": now.isoformat(),
+    }
+    envelope = {"payload": payload, "sha256": digest(payload)}
+    with _file_lock(audit_path):
+        with audit_path.open("a", encoding="utf-8", newline="\n") as stream:
+            stream.write(json.dumps(envelope, ensure_ascii=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    _set_news_statuses([("dismissed", sid) for sid in expired_ids], memory_root=memory_root)
+    summary["audit_sha256"] = envelope["sha256"]
+    return summary
 
 
 @contextmanager
@@ -446,7 +537,7 @@ def record_legacy_committee_disposition(request_id, symbol, *, operator, reason,
 
 def enqueue_committee(symbols: List[str], event_ids: List[str], reason: str = "", *, request_key: str | None = None,
                       plan_source=None, valid_until=None, memory_root=None, event_versions=None,
-                      source_notification_id=None, bank_cost_review=False) -> str:
+                      source_notification_id=None, bank_cost_review=False, market_signal_review=False) -> str:
     """event_trigger 在 agent 模式下用它代替 POST /api/committee/run。返回 "queued:<id>"。"""
     import hashlib
     qid = hashlib.sha256(request_key.encode()).hexdigest()[:24] if request_key else uuid.uuid4().hex[:12]
@@ -474,6 +565,11 @@ def enqueue_committee(symbols: List[str], event_ids: List[str], reason: str = ""
         row["valid_until"] = valid_until
     if source_notification_id is not None:
         row['source_notification_id'] = source_notification_id
+    if market_signal_review:
+        if (market_signal_review is not True or not source_notification_id or not event_ids or not event_versions
+                or bank_cost_review or plan_source or type(valid_until) not in (int, float)):
+            raise ValueError("invalid bound market review")
+        row["market_signal_review"] = True
     if bank_cost_review:
         from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
         if (bank_cost_review is not True or list(symbols) != [_BANK_GOLD_SYMBOL] or event_ids
@@ -586,6 +682,10 @@ def bind_context_requests(memory_root,symbol,event_brief,prepared_at,*,source_pl
                         or any(ch not in "0123456789abcdef" for ch in source_id)):
                     continue
                 binding["source_notification_id"] = source_id
+                if request.get("market_signal_review") is True:
+                    if required != binding["event_versions"]:
+                        continue
+                    binding["market_signal_review"] = True
                 if request.get("bank_cost_review") is True:
                     binding["bank_cost_review"] = True
             if "plan_source" in request:
@@ -593,7 +693,7 @@ def bind_context_requests(memory_root,symbol,event_brief,prepared_at,*,source_pl
                 if not _covers_plan_source(source, symbol, source_plan_bindings):
                     continue
                 binding["plan_source"] = source
-            if (symbol == _BANK_GOLD_SYMBOL and "valid_until" in request
+            if ((symbol == _BANK_GOLD_SYMBOL or binding.get("market_signal_review")) and "valid_until" in request
                     and ("source_notification_id" in binding or "plan_source" in binding)):
                 deadline = request["valid_until"]
                 if type(deadline) not in (int, float) or not isfinite(deadline) or deadline <= prepared.timestamp():
@@ -641,6 +741,8 @@ def acknowledge_context_decision(memory_root,context_id,decision_id):
                     continue
                 if ("source_notification_id" in item
                         and item["source_notification_id"] != original.get("source_notification_id")):
+                    continue
+                if item.get("market_signal_review") != original.get("market_signal_review"):
                     continue
                 if "plan_source" in original or "plan_source" in item:
                     source = original.get("plan_source")

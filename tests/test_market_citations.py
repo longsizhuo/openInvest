@@ -1730,8 +1730,9 @@ def test_finbert_annotation_is_not_a_public_market_quote():
     report = 'Issuer reported a weaker quarter. "Orders declined."'
     score = FINBERT_REPORT_PREFIX + '{"negative": 0.99}'
     sources = market_citation_catalog({"event_brief": report + "\n" + score})
-    assert report in market_citation_prompt(sources)
-    assert score not in market_citation_prompt(sources)
+    catalog = json.loads(market_citation_prompt(sources).splitlines()[-1])
+    assert catalog["events"]["text"] == report + "\n"
+    assert score not in catalog["events"]["text"]
     assert validate_market_citations([citation(source_quote=report)], market_sources=sources)["status"] == "bound"
     assert validate_market_citations([citation(source_quote=score)], market_sources=sources)["errors"][0]["code"] == (
         "market_citation_quote_not_in_source"

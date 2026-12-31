@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
+import os
 import re
 import sqlite3
 
@@ -134,12 +135,14 @@ def _completed_market_signal(
     from openinvest.services.source_reporting import NATIVE_BANK_WITNESS_KINDS
 
     symbol = binding["symbol"]
+    ordinary = binding.get("market_signal_review") is True
     followup = payload["followup"]
     for event in payload.get("events", []):
-        if exact_native and ((event.get("_market_witness") or {}).get("kind") not in NATIVE_BANK_WITNESS_KINDS):
+        native = (event.get("_market_witness") or {}).get("kind") in NATIVE_BANK_WITNESS_KINDS
+        if (exact_native and not native) or (ordinary and native):
             continue
         signal_category = category
-        if exact_native:
+        if exact_native or ordinary:
             # The channel policy can change the transport category.
             # The exact retained observation establishes the signal stance.
             signal_category = {"risk": "market_risk", "opportunity": "market_opportunity"}.get(
@@ -150,13 +153,21 @@ def _completed_market_signal(
         stance = "risk" if signal_category == "market_risk" else "opportunity"
         eid = event.get("event_id")
         version = binding["event_versions"].get(eid)
+        matches = symbol in event.get("affected_symbols", [])
+        if ordinary:
+            from openinvest.services.symbol_map import news_symbols_for
+            routes = followup.get("event_symbols") or {}
+            if routes and symbol not in routes.get(eid, []):
+                continue
+            aliases = {s.upper() for s in news_symbols_for(symbol)} | {symbol.upper()}
+            matches = any(s.upper() in aliases for s in event.get("affected_symbols", []))
         if (
             type(version) is int
             and version > 0
             and version == context["source_event_versions"].get(eid)
             and version == versions.get(eid)
             and eid in followup.get("event_ids", [])
-            and symbol in event.get("affected_symbols", [])
+            and matches
             and event.get("stance") == stance
             and _matches_event_version(store, event, version)
         ):
@@ -210,7 +221,7 @@ def _completed_signal_trigger(store, decision, now, *, exact_request_ids=None, a
                 or not ack
                 or any(
                     ack.get(k) != binding.get(k)
-                    for k in ("queued_at", "event_versions", "source_notification_id")
+                    for k in ("queued_at", "event_versions", "source_notification_id", "market_signal_review", "valid_until")
                 )
             ):
                 continue
@@ -248,11 +259,15 @@ def _completed_signal_trigger(store, decision, now, *, exact_request_ids=None, a
             # reserved symbol and exact, independently completed source request.
             records = db.execute(
                 """
-                SELECT n.id,n.category,n.payload,f.submitted_causes,f.status FROM notifications n
+                SELECT n.id,n.category,n.payload,f.submitted_causes,f.status,n.created FROM notifications n
                 JOIN followups f ON f.notification_id=n.id
                 WHERE (n.category IN ('market_opportunity','market_risk','plan_review') OR (? AND n.category='event')
                        OR (? AND n.category=? AND n.policy='internal' AND f.status IN ('queued','unknown') AND n.id=?))
-                  AND n.created<=? AND n.expires>?
+                  AND n.created<=?
+                  AND (n.expires>? OR (n.id=? AND n.category IN ('market_opportunity','market_risk','event')
+                       AND (json_type(n.payload,'$.followup.valid_until') IS NULL OR
+                            (json_type(n.payload,'$.followup.valid_until') IN ('integer','real')
+                             AND json_extract(n.payload,'$.followup.valid_until')>?))))
                   AND (((n.category NOT IN ('plan_review', ?) OR f.status='queued') AND EXISTS (
                           SELECT 1 FROM json_each(f.submitted) task WHERE task.key=? AND task.value=?))
                        OR (f.status='unknown' AND n.id=? AND EXISTS (
@@ -266,6 +281,10 @@ def _completed_signal_trigger(store, decision, now, *, exact_request_ids=None, a
                     source_id,
                     queued.timestamp(),
                     now.timestamp(),
+                    # A fresh, completed review has its own lifetime. The raw
+                    # headline remains expired and cannot be sent again.
+                    source_id if binding.get("market_signal_review") is True else None,
+                    now.timestamp(),
                     BANK_COST_REVIEW,
                     symbol,
                     "queued:" + rid,
@@ -273,7 +292,7 @@ def _completed_signal_trigger(store, decision, now, *, exact_request_ids=None, a
                     symbol,
                 ),
             )
-            for notification_id, category, original, submitted, dispatch_status in records:
+            for notification_id, category, original, submitted, dispatch_status, created in records:
                 payload, versions = json.loads(original), json.loads(submitted).get(symbol, {})
                 followup = payload.get("followup") or {}
                 if symbol not in followup.get("symbols", []):
@@ -285,6 +304,14 @@ def _completed_signal_trigger(store, decision, now, *, exact_request_ids=None, a
                     if cost:
                         return cost
                     continue
+                if ("valid_until" not in followup and binding.get("market_signal_review") is True
+                        and notification_id == source_id and category in ("event", "market_opportunity", "market_risk")):
+                    from openinvest.core.config import load_config
+                    maximum = created + load_config(_force_reload=True).event.rag_window_days * 86400
+                    deadline = binding.get("valid_until")
+                    if type(deadline) not in (int, float) or not now.timestamp() < deadline <= maximum:
+                        continue
+                    followup = {**followup, "valid_until": deadline}
                 if dispatch_status == "unknown" and notification_id == source_id:
                     # An HTTP response can be lost even when the exact queued
                     # request was later used in a sealed, completed decision.
@@ -296,7 +323,12 @@ def _completed_signal_trigger(store, decision, now, *, exact_request_ids=None, a
                     ):
                         continue
                     versions = request["event_versions"]
-                exact_native = exact_source and category != "plan_review"
+                ordinary = binding.get("market_signal_review") is True
+                if ordinary and (not marked or not request or request.get("market_signal_review") is not True
+                                 or category not in ("event", "market_risk", "market_opportunity")
+                                 or request.get("valid_until") != binding.get("valid_until")):
+                    continue
+                exact_native = exact_source and category != "plan_review" and not ordinary
                 if exact_source:
                     deadline = followup.get("valid_until")
                     if (
@@ -305,7 +337,7 @@ def _completed_signal_trigger(store, decision, now, *, exact_request_ids=None, a
                         or (marked and notification_id != source_id)
                     ):
                         continue
-                    if exact_native and (
+                    if (exact_native or ordinary) and (
                         notification_id != source_id or request.get("valid_until") != deadline
                     ):
                         continue
@@ -392,7 +424,8 @@ def verified_signal_hold(store, decision_id, symbol, *, now=None, expected_trigg
     now = now or datetime.now(timezone.utc)
     if not isinstance(decision_id, str) or not re.fullmatch(r"[a-f0-9]{32}", decision_id):
         return None
-    if load_config(_force_reload=True).event.email_mode != "daily_and_signals":
+    if (load_config(_force_reload=True).event.email_mode != "daily_and_signals"
+            and os.getenv("INVEST_DECISION_NOTICES_ONLY") != "1"):
         return None
     base = store.root / ".evidence"
     record = read_optional_notification_seal(base / "decisions" / f"{decision_id}.json", id_field="decision_id")

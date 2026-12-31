@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.78.4](https://github.com/longsizhuo/openInvest/compare/v0.78.3...v0.78.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* **news:** use current AKShare feeds and install dev dependencies in fresh CI ([c2fd498](https://github.com/longsizhuo/openInvest/commit/c2fd498a1c5b3d9433c150eea38d3dbf1dd45d7a))
+
+## [0.78.3](https://github.com/longsizhuo/openInvest/compare/v0.78.2...v0.78.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* **committee:** separate external CIO evidence and validate Jawz snapshots ([#699](https://github.com/longsizhuo/openInvest/issues/699)) ([0d90144](https://github.com/longsizhuo/openInvest/commit/0d901440e1e00f83ae15afad764ecf5fa63f0269))
+
+## [0.78.2](https://github.com/longsizhuo/openInvest/compare/v0.78.1...v0.78.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **monitoring:** recover public feeds and deliver reviewed outcomes independently ([0ef3aa2](https://github.com/longsizhuo/openInvest/commit/0ef3aa2259ad59c04072e761c0c7bb137d748722))
+
+## [0.78.1](https://github.com/longsizhuo/openInvest/compare/v0.78.0...v0.78.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **llm+watchdog:** add Gemini backend support, 402 circuit breaker, expired news disposition, and governance read retry ([339707b](https://github.com/longsizhuo/openInvest/commit/339707b8fe786d289036be986f710e51cd96fc36))
+* **sentinel:** defer fixed jobs when governance changes during admission ([525ef87](https://github.com/longsizhuo/openInvest/commit/525ef876205928171ccd6683cfb7eb3fb84096a6))
+
+## [0.78.0](https://github.com/longsizhuo/openInvest/compare/v0.77.2...v0.78.0) (2026-12-20)
+
+
+### Features
+
+* **discovery:** add SEC EDGAR supply-chain bottleneck discovery ([#681](https://github.com/longsizhuo/openInvest/issues/681)) ([ada0d0a](https://github.com/longsizhuo/openInvest/commit/ada0d0a098102189c33b5830a0f647125256a9f3))
+
+
+### Bug Fixes
+
+* **backup:** keep new archives private and protect legacy backup destinations ([#685](https://github.com/longsizhuo/openInvest/issues/685)) ([e6c8847](https://github.com/longsizhuo/openInvest/commit/e6c8847eb5a3067354568d80b3d008d2f5a58320))
+* **import:** require model origin approval before sending holdings ([#686](https://github.com/longsizhuo/openInvest/issues/686)) ([0b69d7f](https://github.com/longsizhuo/openInvest/commit/0b69d7fa381670d1399e9eea2a26b6b2b11051d9))
+* **plugin:** restrict automatic ledger digests to local Hermes CLI sessions ([#684](https://github.com/longsizhuo/openInvest/issues/684)) ([64cd1d2](https://github.com/longsizhuo/openInvest/commit/64cd1d24d7568743a9a054b74021e6808601533f))
+
 ## [0.77.2](https://github.com/longsizhuo/openInvest/compare/v0.77.1...v0.77.2) (2026-12-20)
 
 

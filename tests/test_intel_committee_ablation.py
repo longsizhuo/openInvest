@@ -4,7 +4,6 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -263,17 +262,36 @@ def test_ablation_modes_in_session_and_coordinator(tmp_path: Path, monkeypatch):
 
 
 def test_backtest_patch_enforces_intel_lookahead_cutoff(tmp_path: Path, monkeypatch):
+    import hashlib
+    import json
+    from tests.backtest_workspace import bind_workspace
+    from scripts.backtest_market import DailyTape
+    bind_workspace(monkeypatch, tmp_path)
     mem = tmp_path / "memory"
     _seed_committee_memory(mem)
     tr_db = tmp_path / "trendradar.db"
     _seed_intel_sources(mem, tr_db)
-    monkeypatch.setattr("openinvest.core.memory_store.MEMORY_ROOT", mem)
     reset_config()
 
     from scripts.backtest_committee import _patch_tools_to_date
     from openinvest.services import kb_export
 
+    db = tmp_path / "db"
+    (db / "replay.jsonl").write_text("")
+    kb = mem / "kb"
+    records = [{"path": str(p.relative_to(kb)), "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+                "visible_at": "2024-06-15T12:00:00Z", "source": "test:archive"}
+               for p in kb.rglob("*.md") if "KB_QUANT_SENTINEL" in p.read_text() or "FUTURE_LEAK" in p.read_text()]
+    assert len(records) == 2
     with _patch_tools_to_date("2024-06-20"):
+        assert not kb_export.search_kb("TEST.AX", symbols=["TEST.AX"])
+    (db / "kb_versions.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    tape = DailyTape.from_workspace()
+    with _patch_tools_to_date("2024-06-20", tape=tape):
         hits = kb_export.search_kb("TEST.AX", symbols=["TEST.AX"], use_qmd=True)
         assert any("TEST.AX Valuation Note" == h["title"] for h in hits)
         assert not any("Future September" in h["title"] for h in hits)
+        assert not kb_export.search_kb("TEST.AX", as_of=datetime(2024,6,14,tzinfo=timezone.utc))
+        note = kb / next(h["path"] for h in hits if h["title"] == "TEST.AX Valuation Note")
+        note.write_text(note.read_text() + "\nLATER REVISION")
+        assert not kb_export.search_kb("TEST.AX", symbols=["TEST.AX"])

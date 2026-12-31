@@ -128,11 +128,11 @@ def main() -> None:
 
 
 def _add_idempotency_key(p: argparse.ArgumentParser) -> None:
-    """动钱子命令共用（ADR-016）：同 key 的第二笔返回 {"status": "duplicate"} 不入账。"""
+    """账本写入共用幂等键（ADR-016）。键仍在去重记录中时，同键请求返回 duplicate。"""
     p.add_argument("--idempotency-key", default=None, metavar="KEY",
-                   help="幂等键：超时 / 结果未知时重试同一笔请复用同一个 key，账本只记一次；"
-                        "只比对 key 不比对参数，另一笔（换标的/数量/金额）必须换新 key；"
-                        "远端模式不传会自动生成 uuid4，出错时回显供重试")
+                   help="幂等键只比对键值，不比对参数。同一笔请求保留原键，另一笔（换标的、数量或金额）换新键。"
+                        "远端存入、取出、买入、卖出未指定键时自动生成。结果未知时请保留原请求和回显的键，"
+                        "先核对同一账本，勿自动重发。当前 hub 仅保留最近 500 个键。")
 
 
 def _trade_ids(value: str) -> list[int | str]:
@@ -607,6 +607,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dismiss", nargs="*", default=[], metavar="URL", help="判定无关的 url，不再出现")
     p.add_argument("--dismiss-source-ids",nargs="*",default=[],help="仅略过已审核的来源版本，更正仍可进入待办")
     p.add_argument("--include-expired",action="store_true",help="查看仍未处理的过期来源，供核对恢复")
+    p.add_argument("--dismiss-expired",action="store_true",help="批量结清已过期的待处理新闻快照并写审计回执（不动 48h 内活跃项）")
+    p.add_argument("--older-than-hours",type=float,default=48.0,help="与 --dismiss-expired 配合，只结清早于该小时数的过期项（最少 48）")
+    p.add_argument("--reason",default="expired_backlog_cleanup",help="与 --dismiss-expired 配合的审计原因")
+    p.add_argument("--operator",default="operator",help="与 --dismiss-expired 配合的操作者标识")
+    p.add_argument("--dry-run",action="store_true",help="与 --dismiss-expired 配合，仅预览数量不落盘")
     p.set_defaults(func=cmd_pending_news)
 
     p=sub.add_parser("collect_news",help="保存原始新闻快照与逐来源覆盖水位，不调用模型")

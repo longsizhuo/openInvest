@@ -10,10 +10,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 import sys
 from pathlib import Path
-from typing import Any, Dict
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -27,80 +25,60 @@ def run_holdout(
     assets: list = None,
 ):
     """从 Optuna study 拿 best params，在 hold-out 范围跑一次 walk-forward"""
-    import optuna
-    from scripts.run_walk_forward import run_walk_forward
-    from openinvest.core.backtest_reward import compute_strategy_reward, explain_reward
+    from scripts.backtest_runner import prepare_workspace, training_summary
+    from scripts.run_walk_forward import ENGINE, run_walk_forward, require_rankable
 
-    assets = assets or ["NDQ.AX", "GC=F"]
+    # Never open the original study for migration/writes or import v1 rewards.
+    holdout_workspace = prepare_workspace(holdout_workspace)
+    training = training_summary(optuna_workspace)
+    protocol = training.get("protocol", {})
+    if protocol.get("engine") != ENGINE or protocol.get("mode") != "strict":
+        raise ValueError("Holdout requires a strict study from this replay engine")
+    if not protocol.get("end") or protocol["end"] >= holdout_start:
+        raise ValueError("Training and holdout periods must not overlap")
+    assets = assets or protocol["assets"]
+    if assets != protocol["assets"] or protocol["response_minutes"] != 120:
+        raise ValueError("Incompatible holdout universe or response clock")
+    params = training["best_params"]
+    from openinvest.core.backtest_reward import compute_strategy_reward
 
-    # 1. 拿 Optuna best params
-    storage = f"sqlite:///{optuna_workspace / 'optuna_study.db'}"
-    study = optuna.load_study(study_name="invest_committee", storage=storage)
-    best = study.best_trial
-    print(f"🏆 Best trial #{best.number} from {len(study.trials)} trials")
-    print(f"   train reward: {best.value:.4f}")
-    print(f"   params: {best.params}")
+    from scripts.rl_train import trial_parameters
+    with trial_parameters(params):
+        print(f"\n📅 Hold-out: {holdout_start} → {holdout_end}")
+        result = run_walk_forward(
+            start=holdout_start, end=holdout_end,
+            step_days=protocol["step_days"], assets=assets,
+            initial_cash_cny=100_000.0,
+            output_path=holdout_workspace / "holdout_result.json",
+        )
 
-    # 2. config override + env vars
-    from openinvest.core.config import set_config_override
-    set_config_override({
-        "regime": {
-            "trend_spread_atr_ratio": best.params["regime_uptrend"],
-            "crash_atr_spike_ratio_min": best.params["regime_atr"],
-        },
-    })
-    os.environ["INVEST_MAX_DEBATE_ROUNDS"] = str(best.params["max_rounds"])
-    os.environ["INVEST_CIO_CONFIDENCE_CAP"] = str(best.params["cio_confidence_cap"])
-    os.environ["INVEST_ALLOC_AGGRESSIVENESS"] = str(best.params["alloc_aggressiveness"])
-
-    # 3. setup hold-out workspace
-    import openinvest.core.memory_store as ms
-    ms.MEMORY_ROOT = holdout_workspace / "memory"
-    import openinvest.db.trades_db as t
-    t.DB_PATH = str(holdout_workspace / "db" / "trades.db")
-    import openinvest.db.insights_db as i
-    i.DEFAULT_DB_PATH = str(holdout_workspace / "db" / "insights.db")
-    (holdout_workspace / "memory").mkdir(parents=True, exist_ok=True)
-    (holdout_workspace / "db").mkdir(parents=True, exist_ok=True)
-
-    import scripts.backtest_runner as br
-    br._seed_workspace_memory(holdout_workspace)
-    br._warmup_market_data(assets)
-
-    # 4. 跑 hold-out walk-forward
-    print(f"\n📅 Hold-out: {holdout_start} → {holdout_end}")
-    result = run_walk_forward(
-        start=holdout_start, end=holdout_end,
-        step_days=7, assets=assets,
-        initial_cash_cny=100_000.0,
-        output_path=holdout_workspace / "holdout_result.json",
-    )
-
-    metrics = result["metrics"]
-    holdout_reward = compute_strategy_reward(metrics)
+        require_rankable(result)
+        metrics = result["metrics"]
+        holdout_reward = compute_strategy_reward(metrics)
 
     print("\n" + "=" * 70)
-    print(f"📊 Hold-out 验证结果（用 train best params）")
-    print(f"   train reward (2024-05~11): {best.value:.4f}")
-    print(f"   holdout reward (2024-11~12): {holdout_reward:.4f}")
-    print(f"   {'✅ 泛化 OK' if holdout_reward > best.value * 0.5 else '⚠ 可能 overfit'}（hold-out > 50% train reward 视为 OK）")
+    print("📊 Hold-out 验证结果（用 train best params）")
+    print(f"   training reward: {training['best_reward']:.4f}")
+    print(f"   holdout reward: {holdout_reward:.4f} (research only)")
     print(f"\n   总收益:     {metrics['total_return_pct']:+.2f}%")
     print(f"   年化:       {metrics['annualized_return_pct']:+.2f}%")
     print(f"   最大回撤:   {metrics['max_drawdown_pct']:.2f}%")
     print(f"   Sharpe:     {metrics['sharpe_ratio']:.2f}")
     print(f"   交易:       BUY={metrics['n_buys']}  SELL={metrics['n_sells']}  HOLD={metrics['n_holds']}  SKIP={metrics['n_skips']}")
-    print(f"\n   vs 基准:")
+    print("\n   vs 基准:")
     for name, vs in metrics["vs_benchmarks"].items():
         print(f"   - {name:12}: {vs['alpha_pct']:+.2f}% (赢 {vs['beat_days_pct']:.0f}% 天)")
     print("=" * 70)
 
     # 落 summary
     summary = {
-        "train_reward": best.value,
-        "train_params": best.params,
+        "train_reward": training["best_reward"],
+        "train_params": params,
         "holdout_reward": holdout_reward,
         "holdout_metrics": metrics,
-        "generalization_ok": holdout_reward > best.value * 0.5,
+        "validation": result["validation"],
+        "training_protocol": protocol,
+        "generalization_ok": None,
     }
     (holdout_workspace / "validation_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2, default=str),
@@ -113,7 +91,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     p = argparse.ArgumentParser()
     p.add_argument("--optuna-workspace", required=True, type=Path,
-                   help="Optuna study 所在 workspace（含 optuna_study.db）")
+                   help="独立回测工作区（只读 training_summary.json）")
     p.add_argument("--holdout-workspace", required=True, type=Path,
                    help="hold-out workspace（独立）")
     p.add_argument("--start", default="2024-11-18")

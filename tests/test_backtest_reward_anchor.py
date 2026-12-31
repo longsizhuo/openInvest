@@ -24,7 +24,12 @@ def test_reward_anchors_on_buyhold_not_yuebao():
 
 def test_buy_hold_benchmark_key_exists():
     """_build_benchmark_curves 必须产出 buy_hold 键(reward 锚 + R1 assert 依赖它)。"""
-    from scripts.run_walk_forward import _build_benchmark_curves
-    curves = _build_benchmark_curves("2025-01-02", "2025-01-31", 100_000.0,
-                                     assets=["GC=F", "510300.SS", "NDQ.AX"])
+    from scripts.run_walk_forward import _build_benchmark_curves, DailyTape
+    tape = DailyTape.from_closes({
+        symbol: {"2025-01-02": p, "2025-01-03": p if symbol.endswith("=X") else p * 1.1}
+        for symbol, p in {"GC=F": 2400, "510300.SS": 4, "NDQ.AX": 40, "USDCNY=X": 7, "AUDCNY=X": 5}.items()
+    })
+    curves = _build_benchmark_curves("2025-01-02", "2025-01-03", 100_000.0,
+                                     assets=["GC=F", "510300.SS", "NDQ.AX"], tape=tape)
+    assert abs(curves["buy_hold"][-1][1] - 110_000) < .02
     assert "buy_hold" in curves and curves["buy_hold"], "缺 buy_hold 同资产基准曲线"

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3](https://github.com/longsizhuo/openInvest/compare/invest-backup-skill-v0.3.2...invest-backup-skill-v0.3.3) (2026-12-20)
+
+
+### Bug Fixes
+
+* **backup:** keep new archives private and protect legacy backup destinations ([#685](https://github.com/longsizhuo/openInvest/issues/685)) ([e6c8847](https://github.com/longsizhuo/openInvest/commit/e6c8847eb5a3067354568d80b3d008d2f5a58320))
+
 ## [0.3.2](https://github.com/longsizhuo/openInvest/compare/invest-backup-skill-v0.3.1...invest-backup-skill-v0.3.2) (2026-11-07)
 
 

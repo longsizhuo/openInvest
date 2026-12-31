@@ -22,13 +22,51 @@ CLI 脚本入口 + 维护工具。**不在生产 cron 里跑**（生产 cron 走
 | `purge_close_only_rows.py` | 删行情源没有 bar 的"仅收盘价行"（旧金价现价缓存造的周末/假日行）；默认 dry-run，`--apply` 才删，交易日缺 H/L 的行留给 `backfill_history` | 一次 |
 | `refresh_benchmarks.py` | 拉取/缓存外部 benchmark NAV | 周度候选 |
 | `check_benchmark_freshness.py` | 硬编码 benchmark 收益率过期告警（cron 友好退出码） | cron 候选 |
-| `backtest_committee.py` | 历史日期跑委员会，工具全部截 as-of-D 防 look-ahead | 研究用 |
-| `backtest_runner.py` | `backtest_committee` 的 workspace 隔离壳（monkeypatch 数据路径） | 研究用 |
+| `backtest_committee.py` | 在指定信息时点运行历史委员会 | 研究用 |
+| `backtest_runner.py` | 初始化并校验独立研究工作区，分发回测命令 | 研究用 |
+| `backtest_market.py` | 按可见时间选取行情版本、汇率和成交依据 | 研究用 |
 | `run_walk_forward.py` | walk-forward paper trading 主入口（PaperTradeSimulator + 基准曲线） | 研究用 |
 | `holdout_validate.py` | Optuna 调参结果 holdout 窗验证（防过拟合） | 研究用 |
 | `rl_train.py` | Optuna 贝叶斯搜索 regime/committee 参数 | 研究用 |
 
 回测链 `backtest_committee ← backtest_runner ← holdout_validate`、`run_walk_forward ← holdout_validate / rl_train` 有交叉 import，整链留在根目录。
+
+## 隔离的逐日回测
+
+在已可导入 `openinvest` 的现有 Python 环境中，从仓库根目录启动新进程。为每组实验指定独立的空目录。入口会在导入应用存储前绑定 `INVEST_HOME`，禁止复用生产目录、未标记的非空目录或链接。不会复制日常账户、策略或凭据。`--reset` 会将已标记的旧目录改名留存。
+
+```bash
+python -m scripts.backtest_runner --workspace /tmp/invest-study --init-only
+```
+
+在该目录的 `db/replay.jsonl` 中按版本逐行提供行情。以下为两天的合成示例。时间均含时区，`market_at` 是报价采样时间，`visible_at` 是该版本首次到达时间。修订作为独立记录，保留原记录。外币资产另需以相同格式提供对应的人民币汇率。
+
+```jsonl
+{"symbol":"510300.SS","day":"2026-01-05","close":100,"source":"synthetic","market_at":"2026-01-05T07:00:00Z","visible_at":"2026-01-05T07:02:00Z"}
+{"symbol":"510300.SS","day":"2026-01-06","close":120,"source":"synthetic","market_at":"2026-01-06T07:00:00Z","visible_at":"2026-01-06T07:02:00Z"}
+```
+
+将固定决策保存为同一工作区的 `signals.jsonl`。显式的 `notification_accepted_at: null` 表示未收到回执。还可提供 `information_at`、`decision_at`、`notification_accepted_at` 和 `expires_at`。缺省时间采用下述模拟假设。
+
+```jsonl
+{"date":"2026-01-05","symbol":"510300.SS","verdict":"BUY","alloc_cny":1000}
+{"date":"2026-01-06","symbol":"510300.SS","verdict":"HOLD"}
+```
+
+```bash
+python -m scripts.backtest_runner --workspace /tmp/invest-study --skip-warmup \
+  --walk-forward --start 2026-01-05 --end 2026-01-06 --step 1 \
+  --assets 510300.SS --initial-cash 1000 --decisions signals.jsonl --out result.json
+```
+
+相对路径按工作区解释。该例按 120 模拟买入，两日净值均为 1000。输出包括每日净值、回撤、基准、覆盖缺口和执行时钟。从模块 `scripts.run_walk_forward` 直接调用时省去 `--skip-warmup --walk-forward`。使用 Python 函数时先调用 `scripts.backtest_runner.prepare_workspace(path)`，再调用 `scripts.run_walk_forward.run_walk_forward(..., decisions_path=Path("signals.jsonl"))`。省略冻结决策时将调用委员会，可能产生模型费用。
+
+- **日历与时钟**。起点落周末顺延至周一，随后按 `--step` 个自然日递增，略过命中周末的日期。按 UTC 日末截取信息，决策和接收延迟分别由 `--decision-seconds`、`--notification-seconds` 指定，默认均为 0。自接收再等 `--response-minutes`（默认 120）分钟，仅取之后交易日的首个合格新报价。成交按该报价可见时记录。日线无法还原恰好两小时后的价格或真实回执。
+- **缺价与估值**。采用资产实际有记录的日期并集。没有该资产新报价的决策点略过，已发出的意向等到下一合格报价、过期或样本结束。等待时不重复下发。休市可沿用已知价格估值。没有权威日历时无法区分休市与整行漏采。被动基准为预先安排的等权买入持有。黄金 `GC=F` 按美元每金衡盎司乘可见的美元兑人民币汇率，卖出费假设为 0.38%。未模拟银行点差、其他费用、滑点和现金利息。
+- **数据边界**。默认严格模式校验提供的价格版本及时间顺序，不验证外部来源真实性、决策文本的历史可得性或模型记忆。无 JSONL 时仅从工作区 `db/market_data.db` 读取带时间的版本，成交还需匹配的原生收盘时间及接收证据。可选的 `db/kb_versions.jsonl` 每行包含相对 `memory/kb` 的 `path`、原文件 `sha256`、`visible_at`、`source`。历史检索同时检查页面发布时间、取得与编译时间、归档版本和可见时间。无凭据的内容不参与检索。
+- **研究限制**。只有显式 `--exploratory` 才读工作区 SQLite 最终快照，输出标为 `unverified_final_snapshot`，禁止用于严格排名。此模式需单独工作区，不与 `replay.jsonl` 混用。默认不下载行情。仅显式 `--warmup --exploratory` 会请求外部数据。训练和留出验证使用分开的已初始化目录，旧研究、缺失决策、时段重叠和协议不一致均不得作为合格结果。历史实验脚本的旧成交规则不会自动变为新时钟。
+
+历史回测中，`get_macro_snapshot` 按决议日 UTC 日末判断数据是否过期，保留每条行情原有的观测时间和来源校验。缺少日线来源证据时，美元指数和 TIP 回报仍不可用。前瞻模式（`--prospective`）和常规调用继续使用实时采集时钟。
 
 ## research/（离线研究 / 验证，standalone）
 

@@ -90,6 +90,7 @@ class CommitteeReport:
             f"=== ASSET: {self.asset.get('display_name', self.asset.get('symbol'))} ===",
             cio_source_context(self.market_data, self.regime_brief, self.analysis_as_of,
                                macro_data=self.source_macro_data, event_brief=self.source_event_brief,
+                               valuation_brief=self.valuation_brief, sentiment_brief=self.sentiment_brief,
                                historical_qualification=self.historical_qualification) + research_context(self.research_view)
             + descriptive_risk_context(self.research_view) + news_reaction_context(self.news_reaction),
             f"\n=== MACRO STRATEGIST (跨资产共享) ===\n{self.macro_view}",
@@ -99,15 +100,6 @@ class CommitteeReport:
         if self.market_reference:
             lines.append(market_reference_context(self.market_reference)
                          + position_scenario_context(position, self.market_reference))
-        # 确定性事实块（必须纳入推理，非投票）：估值 + 情绪表盘
-        if self.valuation_brief:
-            lines.append(
-                f"\n=== VALUATION (来源、时点及适用范围须核对) ===\n{self.valuation_brief}"
-            )
-        if self.sentiment_brief:
-            lines.append(
-                f"\n=== MARKET SENTIMENT 表盘 (区分当前观测、历史参考与未知) ===\n{self.sentiment_brief}"
-            )
         cio_intel = (self.intel_context or {}).get("cio")
         if cio_intel:
             lines.append(f"\n{cio_intel}")

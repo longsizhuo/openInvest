@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.39.0](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.38.0...invest-skill-v0.39.0) (2026-12-20)
+
+
+### Features
+
+* **discovery:** add SEC EDGAR supply-chain bottleneck discovery ([#681](https://github.com/longsizhuo/openInvest/issues/681)) ([ada0d0a](https://github.com/longsizhuo/openInvest/commit/ada0d0a098102189c33b5830a0f647125256a9f3))
+
+
+### Bug Fixes
+
+* **import:** require model origin approval before sending holdings ([#686](https://github.com/longsizhuo/openInvest/issues/686)) ([0b69d7f](https://github.com/longsizhuo/openInvest/commit/0b69d7fa381670d1399e9eea2a26b6b2b11051d9))
+
 ## [0.38.0](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.37.2...invest-skill-v0.38.0) (2026-12-15)
 
 

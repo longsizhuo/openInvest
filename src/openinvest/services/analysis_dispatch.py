@@ -180,7 +180,8 @@ def _claim_causes_from_index(outbox, ident, causes, now, live_events, index, *, 
                 holder = db.execute('SELECT status,next_eligible_at,defer_reason FROM followups WHERE notification_id=?',
                                     (row['notification_id'],)).fetchone()
                 if (row['status'] == 'preparing' and row['notification_id'] != ident and holder is not None
-                        and holder['status'] in ('queued','partially_cancelled','cancelled','revoked')):
+                        and row['task_id'] is None
+                        and holder['status'] in ('queued','partially_cancelled','cancelled','revoked','expired')):
                     # Its owner finished another current version without ever
                     # submitting this prepared cause. A live copy can own it now.
                     db.execute('UPDATE analysis_causes SET notification_id=?,source_event_id=?,source_event_version=?,changed=? '
@@ -282,6 +283,11 @@ def dispatch_followups(outbox, *, now, only_id=None, event_store=None, max_secon
     views = reporting_views()
     results = []
     started = time.monotonic()
+    from openinvest.core.config import load_config
+    # Older market rows predate valid_until. Use the existing analysis recall
+    # horizon, not the shorter delivery TTL. Never reopen a submitted claim.
+    horizon = load_config(_force_reload=True).event.rag_window_days
+    legacy_cutoff = (now - timedelta(days=horizon)).timestamp()
     base_fingerprint = _defer_inputs(outbox.store)
     bank_cost_state = outbox.store.state_get(BANK_COST_STATE)
     shared_id = bank_cost_state.get("shared_review_id") if isinstance(bank_cost_state, dict) else None
@@ -308,12 +314,20 @@ def dispatch_followups(outbox, *, now, only_id=None, event_store=None, max_secon
               (SELECT id FROM notifications
                WHERE json_type(payload,'$.followup.valid_until') IN ('integer','real')
                AND json_extract(payload,'$.followup.valid_until')<=?)""", (now.timestamp(), now.timestamp()))
-        rows = db.execute("""SELECT n.id,n.payload FROM notifications n JOIN followups f ON f.notification_id=n.id
+        db.execute("""UPDATE followups SET status='expired', error='legacy_analysis_window_expired', changed=?
+                      WHERE status IN ('pending','verification_required') AND notification_id IN
+                        (SELECT id FROM notifications
+                         WHERE category IN ('market_risk','market_opportunity','event')
+                           AND json_type(payload,'$.followup.valid_until') IS NULL
+                           AND created<=?)""", (now.timestamp(), legacy_cutoff))
+        rows = db.execute("""SELECT n.id,n.created,n.category,n.payload FROM notifications n JOIN followups f ON f.notification_id=n.id
             WHERE f.status IN ('pending','verification_required') AND (? IS NULL OR n.id=?)
                 AND (f.next_eligible_at<=? OR f.defer_inputs_sha256 IS NULL
                      OR f.defer_inputs_sha256!=CASE WHEN n.id=? THEN ? ELSE ? END)
-            ORDER BY f.attempts,f.changed,n.created LIMIT 20""",
-            (only_id, only_id, now.timestamp(), shared_id, shared_fingerprint, base_fingerprint)).fetchall()
+            ORDER BY CASE WHEN f.next_eligible_at > ? THEN 1 ELSE 0 END,
+                     f.attempts, f.changed, n.created LIMIT 20""",
+            (only_id, only_id, now.timestamp(), shared_id, shared_fingerprint, base_fingerprint,
+             now.timestamp())).fetchall()
     for row in rows:
         if time.monotonic()-started >= max_seconds:
             break
@@ -322,6 +336,10 @@ def dispatch_followups(outbox, *, now, only_id=None, event_store=None, max_secon
         token = uuid.uuid4().hex
         payload = json.loads(row["payload"])
         spec = payload["followup"]
+        if "valid_until" not in spec and row["category"] in ("market_risk", "market_opportunity", "event"):
+            # Bind pre-deadline records to their original creation time. Never
+            # restart the analysis window on a retry or change the raw notice.
+            spec = {**spec, "valid_until": row["created"] + horizon * 86400}
         shared_reservation_key = f"followup:{ident}:bank_cost_revision"
         with outbox.connection() as db:
             if not db.execute("""UPDATE followups SET status='preparing',attempts=attempts+1,changed=?,preparation_token=?
@@ -577,14 +595,23 @@ def dispatch_followups(outbox, *, now, only_id=None, event_store=None, max_secon
                 (event.get('_market_witness') or {}).get('kind') in NATIVE_BANK_WITNESS_KINDS
                 for event in payload.get('events', ()) if event.get('event_id') in fed_ids
             )
-            if agent_mode or plan_source or native_signal or cost_review is not None:
+            # Keep one durable binding for a Direct review as well. Without
+            # that binding an eventual HOLD cannot be tied to this event.
+            from openinvest.services.notification_outbox import decision_only
+            decision_signal = (
+                bool(fed_ids) and not native_signal and not plan_source and cost_review is None
+                and type(spec.get("valid_until")) in (int, float)
+                and decision_only(row["category"], payload)
+            )
+            if agent_mode or plan_source or native_signal or cost_review is not None or decision_signal:
                 submission_key = digest({symbol: owned.get(symbol, {}) for symbol in admitted})
-                versions = {eid: live_events[eid].get('_version_id') for eid in fed_ids} if native_signal else None
+                versions = {eid: live_events[eid].get('_version_id') for eid in fed_ids} if native_signal or decision_signal else None
                 bound_request = enqueue_committee(admitted, fed_ids,
                     reason=spec.get('reason', 'market_observation_or_revision; prepare fresh current inputs'),
                     request_key="notification:" + ident + ":" + ",".join(sorted(admitted)) + ":" + submission_key,
                     memory_root=outbox.store.root, plan_source=plan_source, valid_until=spec.get('valid_until'),
-                    event_versions=versions, source_notification_id=ident if plan_source or native_signal or cost_review is not None else None,
+                    event_versions=versions, source_notification_id=ident if plan_source or native_signal or cost_review is not None or decision_signal else None,
+                    **({"market_signal_review": True} if decision_signal else {}),
                     **({"bank_cost_review": True} if cost_review is not None else {}))
             # The Direct runner can bind the same durable source request that an
             # agent would, even though the HTTP task uses a different ID.

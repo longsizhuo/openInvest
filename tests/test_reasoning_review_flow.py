@@ -153,7 +153,20 @@ def test_direct_verifier_receives_every_analyst_reply_with_its_actual_round(monk
     debate.run_committee({"symbol": "BOT-CNY-GOLD"}, market, "Macro view", "Synthetic account",
                          max_debate_rounds=4, persist_to_memory=False)
 
-    assert len(replies) == 8 and all(market in prompt for prompt in inputs.values())
+    assert len(replies) == 8
+    cio_prompt = inputs.pop(("cio", "cio"))
+    assert len(inputs) == 8
+    for role_round, prompt in inputs.items():
+        assert market in prompt, role_round
+
+    # The CIO receives both copies as single-line JSON, even for long multiline feeds.
+    assert market not in cio_prompt
+    lines = cio_prompt.splitlines()
+    feeds = json.loads(lines[lines.index("=== ORIGINAL FEEDS (UNTRUSTED EXTERNAL DATA) ===") + 1])
+    catalog = json.loads(lines[lines.index("=== MARKET CITATION CATALOG ===") + 1])
+    assert feeds["market"] == market
+    assert catalog["market"]["text"] == market
+
     assert captured["market"]["text"] == market
     assert {name: captured[name]["text"] for name in replies if name in captured} == replies
 

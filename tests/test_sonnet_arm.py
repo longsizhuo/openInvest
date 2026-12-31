@@ -223,21 +223,18 @@ def test_run_one_day_sonnet_arm_records_real_model_and_unshared_macro(deepseek_e
     macro_shared 为 False（Macro 是 Sonnet 自己生成的，不是对照臂那份）。"""
     import openinvest.core.committee as committee
     import openinvest.core.committee.persist as persist
-    import openinvest.core.memory_store as mem_mod
-    import openinvest.db.market_store as ms_mod
     import openinvest.utils.exchange_fee as ef
     from openinvest.core.committee.debate import CommitteeReport
     from openinvest.core.decision_ledger import parse_committee_text
     from openinvest.utils import llm   # 必须走模块属性：`from ... import get_llm_config_safe` 会在 patch 前绑死原函数
 
     day = "2020-02-14"
-    monkeypatch.setattr(mem_mod, "MEMORY_ROOT", tmp_path / "memory")
-    monkeypatch.setattr(ms_mod, "DB_PATH", str(tmp_path / "market.db"))
-    store = ms_mod.MarketStore()
+    from tests.backtest_workspace import bind_workspace, date_fixture_prices
+    store = bind_workspace(monkeypatch, tmp_path)
     for i, d in enumerate(pd.bdate_range("2019-06-03", day)):
         store.save_generic_price("AAPL", d.strftime("%Y-%m-%d"), 100.0 + 0.5 * i,
                                  high=101.0 + 0.5 * i, low=99.0 + 0.5 * i, volume=1e6)
-    monkeypatch.setattr(ef, "_STORE", store)
+    date_fixture_prices(store)
     monkeypatch.setattr(ef, "get_macro_data", lambda: "macro-data")
     monkeypatch.setattr(persist, "_capture_macro_context", lambda as_of_date=None: {"captured_at": as_of_date})
     ctrl = tmp_path / "memory" / ".backtest" / day

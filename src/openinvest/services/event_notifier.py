@@ -129,6 +129,17 @@ def send_event_alert_receipt(
     if analysis_only:
         category = 'market_risk' if any(event.get('stance') == 'risk' for event in events) else 'market_opportunity'
         policy = 'analysis_only'
+    # The owner can opt out of raw headlines and moves without opting out
+    # of independently authorized reviews, their results, or explicit alerts.
+    from openinvest.services.notification_outbox import decision_only
+    if decision_only(category, payload):
+        policy = "analysis_only"
+        if followup and not analysis_only:
+            stances = {event.get("stance") for event in events}
+            if stances == {"opportunity"}:
+                category = "market_opportunity"
+            elif "risk" in stances:
+                category = "market_risk"
     if category == "market_opportunity":
         payload["opportunity_review"] = True
     step = signal_review_step(events, category) if mode == "daily_and_signals" and not analysis_only else None

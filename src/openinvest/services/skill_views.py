@@ -770,8 +770,9 @@ def build_doctor_view(root: Path) -> Dict[str, Any]:
 
     # 2) .env 凭据（全是可选项：Coordinator 路径零凭据，Direct 路径才要 LLM key，邮件只影响 daily_report 发信）
     env_path = root / ".env"
-    # LLM_API_KEY 优先；兼容老 fork 用户的 DEEPSEEK_API_KEY
-    has_llm_key = bool(os.getenv("LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY"))
+    # 统一走 utils.llm，兼容 LLM_API_KEY / GEMINI_API_KEY / DEEPSEEK_API_KEY
+    from openinvest.utils.llm import get_llm_config_safe
+    has_llm_key = bool(get_llm_config_safe()[0])
     has_email_sender = bool(os.getenv("EMAIL_SENDER"))
     has_email_pass = bool(os.getenv("EMAIL_PASSWORD"))
     has_email = has_email_sender and has_email_pass
@@ -827,9 +828,9 @@ def build_doctor_view(root: Path) -> Dict[str, Any]:
             from openinvest.utils.llm import get_llm_config_safe, get_llm_extra_headers
             _llm_key, _llm_base, _llm_model, _llm_provider = get_llm_config_safe()
             _llm_headers = {**get_llm_extra_headers(), "Authorization": f"Bearer {_llm_key}"}
-            # base_url 可能已含 /v1（如 MiMo Token Plan），也可能不含（如 DeepSeek 默认）
+            # base_url 可能已含 /v1（如 MiMo Token Plan）或 /openai（如 Google Gemini），也可能不含（如 DeepSeek 默认）
             _base_clean = _llm_base.rstrip("/")
-            _models_path = "/models" if _base_clean.endswith("/v1") else "/v1/models"
+            _models_path = "/models" if _base_clean.endswith(("/v1", "/openai")) else "/v1/models"
             r = requests.get(
                 f"{_base_clean}{_models_path}",
                 headers=_llm_headers,

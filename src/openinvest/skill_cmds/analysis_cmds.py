@@ -303,7 +303,15 @@ def cmd_ingest_event(args) -> None:
 
 def cmd_pending_news(args) -> None:
     """agent 模式待办：等 Agent 归一化的新闻（等价 MCP pending_news）"""
-    from openinvest.services.agent_queue import pending_news
+    from openinvest.services.agent_queue import dispose_expired_news, pending_news
+    if getattr(args, "dismiss_expired", False):
+        _print_json(dispose_expired_news(
+            older_than_hours=getattr(args, "older_than_hours", 48.0),
+            operator=getattr(args, "operator", "operator"),
+            reason=getattr(args, "reason", "expired_backlog_cleanup"),
+            dry_run=getattr(args, "dry_run", False),
+        ))
+        return
     _print_json(pending_news(limit=args.limit, dismiss_urls=args.dismiss or [],dismiss_source_ids=getattr(args,"dismiss_source_ids",None) or [],include_expired=getattr(args,"include_expired",False)))
 
 

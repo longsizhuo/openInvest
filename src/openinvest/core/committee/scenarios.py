@@ -12,6 +12,7 @@ import re
 from openinvest.calc.position_scenarios import no_trade_price_scenario,number,canonical_unit
 from openinvest.core.committee.account_claims import mask_public_cash_fields, unsupported_account_claims
 from openinvest.core.committee.cio_parse import proposal_text_fields
+from openinvest.core.committee.evidence import external_evidence_json
 from openinvest.core.evidence_eligibility import digest
 from openinvest.utils.market_observation import utc_time
 
@@ -79,6 +80,9 @@ def market_citation_catalog(facts):
     result = {}
     cutoff = utc_time(facts.get("analysis_as_of"))
     for source_id, (key, kind) in _MARKET_SOURCES.items():
+        if source_id == "macro" and "jawz" in facts:
+            # Never bind a quote against the combined role message.
+            key = "native_macro_data"
         text = facts.get(key)
         if source_id == "events" and isinstance(text, str):
             text = "".join(line for line in text.splitlines(keepends=True) if not line.startswith(FINBERT_REPORT_PREFIX))
@@ -115,8 +119,10 @@ def market_citation_catalog(facts):
 
 
 def market_citation_prompt(sources):
-    blocks = [f"### {source_id} ({source['kind']})\n{source['text']}" for source_id, source in sources.items()]
-    return "\n\n=== MARKET CITATION CATALOG ===\n" + "\n\n".join(blocks) if blocks else ""
+    if not sources:
+        return ""
+    catalog = {key: {"kind": item["kind"], "text": item["text"]} for key, item in sources.items()}
+    return "\n\n=== MARKET CITATION CATALOG ===\n" + external_evidence_json(catalog)
 
 
 # A bound price, by itself, cannot tell a reader whose money the number denotes.

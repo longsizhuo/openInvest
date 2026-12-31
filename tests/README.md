@@ -38,7 +38,7 @@ uv run lint-imports --no-cache                    # 分层契约（import-linter
 | 入口层 | `test_web_api`（FastAPI TestClient 全端点）、`test_web_api_event_loop`、`test_mcp_server`（MCP 工具集快照）、`test_mcp_http*`、`test_remote_dispatch`、`test_cli_*`、`test_portfolio_cmds` |
 | 事件 / 新闻 | `test_event_*`、`test_news_sources`、`test_news_feeds`、`test_searxng_news`、`test_price_sentinel`、`test_job_watchdog` |
 | 定时任务 / 报告 | `test_scheduler_*`、`test_daily_report_*`、`test_dreaming_*`、`test_verdict_review*`、`test_backup_job`、`test_pnl_snapshot`、`test_account_performance` |
-| 行情 / 计算 | `test_market_store*`、`test_gold_price`、`test_fx`、`test_market_metrics`、`test_what_if_fx`、`test_base_currency`、`test_backtest_*`、`test_paper_trade_simulator*` |
+| 行情 / 计算 | `test_market_store*`、`test_gold_price`、`test_fx`、`test_market_metrics`、`test_what_if_fx`、`test_base_currency`、`test_backtest_*`（`test_backtest_isolation` 检查工作区隔离与初始化失败，`test_backtest_context` 检查嵌套和异常后的上下文恢复）、`test_walk_forward`（行情版本、下一笔可成交报价与逐日净值）、`test_paper_trade_simulator*` |
 | 插件 / skill 打包 | `test_run_sh_hint`、`test_backup_skill_run_sh`（真跑 bash + zip）、`test_skills_loader`、`test_onboarding_smoke` |
 | 配置 / schema | `test_config`、`test_schemas`、`test_migrate_*`、`test_risk_profile` |
 

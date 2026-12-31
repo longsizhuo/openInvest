@@ -15,7 +15,7 @@ Train/Val/Test 集分割（防 overfit）：
 用法：
   python -m scripts.backtest_runner \\
     --workspace /tmp/rl_train \\
-    --rl-train --n-trials 30 --train-start 2024-01-02 --train-end 2024-04-30
+    --rl-train --assets NDQ.AX,GC=F --n-trials 30 --train-start 2024-01-02 --train-end 2024-04-30
 
 注：必须由 backtest_runner 调用（隔离 workspace）。
 
@@ -28,19 +28,54 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+from contextlib import contextmanager
+from unittest.mock import patch
 from pathlib import Path
 from typing import Any, Dict
 
 log = logging.getLogger(__name__)
 
 
+@contextmanager
+def trial_parameters(params):
+    """Keep training overrides inside a single serialized historical run."""
+    from scripts.backtest_runner import require_workspace
+    require_workspace()
+    from scripts.backtest_committee import _TOOL_SCOPE
+    from openinvest.core.config import _loader
+
+    settings = {
+        "INVEST_MAX_DEBATE_ROUNDS": str(params["max_rounds"]),
+        "INVEST_CIO_CONFIDENCE_CAP": str(params["cio_confidence_cap"]),
+        "INVEST_ALLOC_AGGRESSIVENESS": str(params["alloc_aggressiveness"]),
+    }
+    with _TOOL_SCOPE, patch.multiple(
+        _loader, _persistent_overrides=None, _config_cache=None, _yaml_path_used=None, _overrides_used=None
+    ):
+        previous = {key: os.environ.get(key) for key in settings}
+        try:
+            os.environ.update(settings)
+            _loader.set_config_override({"regime": {
+                "trend_spread_atr_ratio": params["regime_uptrend"],
+                "crash_atr_spike_ratio_min": params["regime_atr"],
+            }})
+            yield
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+
 def _build_objective(
     workspace: Path, train_start: str, train_end: str,
-    assets: list, step_days: int = 7,
+    assets: list, step_days: int = 7, *, tape,
 ):
     """生成 Optuna objective function 闭包，使用指定 workspace + 日期范围"""
     import optuna
-    from scripts.run_walk_forward import run_walk_forward
+    from scripts.run_walk_forward import run_walk_forward, require_rankable
     from openinvest.core.backtest_reward import compute_strategy_reward, explain_reward
 
     # 单一可信源：experiments/train_config.py
@@ -49,51 +84,28 @@ def _build_objective(
 
     def objective(trial: optuna.Trial) -> float:
         # === 参数空间（从 TrainConfig 读，不再 hardcode）===
-        regime_uptrend = _cfg.regime_uptrend.suggest(trial, "regime_uptrend")
-        regime_atr = _cfg.regime_atr.suggest(trial, "regime_atr")
-        max_rounds = _cfg.max_rounds.suggest(trial, "max_rounds")
-        cio_confidence_cap = _cfg.cio_confidence_cap.suggest(trial, "cio_confidence_cap")
-        alloc_aggressiveness = _cfg.alloc_aggressiveness.suggest(trial, "alloc_aggressiveness")
-
-        # === apply 参数到代码（config override 替代 monkey-patch）===
-        from openinvest.core.config import set_config_override
-        set_config_override({
-            "regime": {
-                "trend_spread_atr_ratio": regime_uptrend,
-                "crash_atr_spike_ratio_min": regime_atr,
-            },
-        })
-
-        # max_rounds / cio_confidence_cap / alloc_aggressiveness 通过 env 透传
-        import os
-        os.environ["INVEST_MAX_DEBATE_ROUNDS"] = str(max_rounds)
-        os.environ["INVEST_CIO_CONFIDENCE_CAP"] = str(cio_confidence_cap)
-        os.environ["INVEST_ALLOC_AGGRESSIVENESS"] = str(alloc_aggressiveness)
+        names = ("regime_uptrend", "regime_atr", "max_rounds", "cio_confidence_cap", "alloc_aggressiveness")
+        params = {key: getattr(_cfg, key).suggest(trial, key) for key in names}
 
         # === 跑 walk-forward ===
         trial_workspace = workspace / f"trial_{trial.number:03d}"
         trial_workspace.mkdir(parents=True, exist_ok=True)
 
-        try:
+        with trial_parameters(params):
             result = run_walk_forward(
-                start=train_start, end=train_end,
-                step_days=step_days, assets=assets,
-                initial_cash_cny=100_000.0,
-                output_path=trial_workspace / "result.json",
+                start=train_start, end=train_end, step_days=step_days, assets=assets,
+                initial_cash_cny=100_000.0, output_path=trial_workspace / "result.json",
+                tape=tape, out_subdir=f".backtest_trial_{trial.number:03d}",
             )
-        except Exception as e:
-            log.error(f"trial {trial.number} failed: {e}")
-            # 失败给个 reward 大负数让 Optuna 远离这块
-            return -10.0
+            require_rankable(result)
+            metrics = result["metrics"]
+            reward = compute_strategy_reward(metrics)
 
-        metrics = result["metrics"]
-        reward = compute_strategy_reward(metrics)
-
-        # 落 reward 分解
-        (trial_workspace / "reward.txt").write_text(
-            explain_reward(metrics) + f"\n\nfinal reward: {reward}",
-            encoding="utf-8",
-        )
+            # 落 reward 分解
+            (trial_workspace / "reward.txt").write_text(
+                explain_reward(metrics) + f"\n\nfinal reward: {reward}",
+                encoding="utf-8",
+            )
 
         # Optuna 报告中间信号（trial.report 让 pruner 能 early-stop）
         trial.set_user_attr("annualized_return_pct", metrics["annualized_return_pct"])
@@ -109,27 +121,38 @@ def run_optuna_training(
     workspace: Path, train_start: str, train_end: str,
     assets: list, n_trials: int = 30, step_days: int = 7,
 ) -> Dict[str, Any]:
-    """主入口：跑 Optuna study + 返回 best params + 所有 trial 数据"""
+    """Use one immutable observed tape across all trials of the same study."""
+    from scripts.backtest_runner import prepare_workspace
+    from scripts.run_walk_forward import ENGINE, DailyTape
+
+    workspace = prepare_workspace(workspace)
+    tape = DailyTape.from_workspace()
+    tape.sessions(assets, train_start, train_end)
     import optuna
 
-    log.info(f"🎯 RL Training")
+    log.info("🎯 RL Training")
     log.info(f"   workspace: {workspace}")
     log.info(f"   train period: {train_start} → {train_end} (step={step_days})")
     log.info(f"   assets: {assets}")
     log.info(f"   n_trials: {n_trials}")
 
-    objective = _build_objective(workspace, train_start, train_end, assets, step_days)
+    objective = _build_objective(workspace, train_start, train_end, assets, step_days, tape=tape)
+    protocol = dict(engine=ENGINE, mode="strict", tape=tape.digest, start=train_start,
+                    end=train_end, assets=assets, step_days=step_days, response_minutes=120)
 
     # 用 SQLite storage 让 trial 断点续传
     storage_url = f"sqlite:///{workspace}/optuna_study.db"
     study = optuna.create_study(
-        study_name="invest_committee",
+        study_name=f"invest_committee_{ENGINE}",
         storage=storage_url,
         load_if_exists=True,
         direction="maximize",
         sampler=optuna.samplers.TPESampler(seed=42),
     )
 
+    if study.trials and study.user_attrs.get("protocol") != protocol:
+        raise ValueError("Incompatible study inputs, use a separate isolated workspace")
+    study.set_user_attr("protocol", protocol)
     study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
 
     # 汇总
@@ -142,7 +165,8 @@ def run_optuna_training(
     log.info(f"   Sharpe: {best_trial.user_attrs.get('sharpe_ratio', '?')}")
 
     result = {
-        "n_trials_completed": len(study.trials),
+        "protocol": protocol,
+        "n_trials_completed": sum(t.state == optuna.trial.TrialState.COMPLETE for t in study.trials),
         "best_trial_number": best_trial.number,
         "best_reward": best_trial.value,
         "best_params": best_trial.params,

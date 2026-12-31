@@ -133,10 +133,10 @@ def test_rss_prefilter_unknown_symbol_falls_back_to_root():
 def test_cn_wire_adapter_maps_dataframes(monkeypatch):
     import pandas as pd
     import akshare as ak
-    monkeypatch.setattr(ak, "stock_info_global_em", lambda: pd.DataFrame([
+    monkeypatch.setattr(ak, "stock_news_global_em", lambda: pd.DataFrame([
         {"标题": "央行开展 3000 亿逆回购", "摘要": "净投放...", "发布时间": "2026-07-07 09:00:00",
          "链接": "https://finance.eastmoney.com/a/1.html"}]))
-    monkeypatch.setattr(ak, "stock_info_global_sina", lambda: pd.DataFrame([
+    monkeypatch.setattr(ak, "stock_news_global_sina", lambda: pd.DataFrame([
         {"时间": "2026-07-07 09:01:00", "内容": "沪深300开盘涨0.5%"}]))
     from openinvest.services.news_sources.akshare_news import fetch_cn_wire
     items = fetch_cn_wire(max_items=5)
@@ -150,8 +150,8 @@ def test_cn_wire_adapter_maps_dataframes(monkeypatch):
 def test_cn_wire_source_failure_degrades(monkeypatch):
     import akshare as ak
     def boom(): raise RuntimeError("上游改版")
-    monkeypatch.setattr(ak, "stock_info_global_em", boom)
-    monkeypatch.setattr(ak, "stock_info_global_sina", boom)
+    monkeypatch.setattr(ak, "stock_news_global_em", boom)
+    monkeypatch.setattr(ak, "stock_news_global_sina", boom)
     from openinvest.services.news_sources.akshare_news import fetch_cn_wire
     assert fetch_cn_wire() == []  # 静默降级不抛
 
