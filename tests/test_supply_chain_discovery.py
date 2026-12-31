@@ -550,17 +550,19 @@ def test_audit_database_and_sidecars_are_private(tmp_path, monkeypatch, preexist
     assert all(S_IMODE(file.stat().st_mode) == 0o600 for file in [path, *sidecars])
 
 
-def test_gitignore_covers_account_audit_db_and_exact_sidecars(tmp_path):
+@pytest.mark.parametrize("database", ["supply-chain-discovery", "form4-radar"])
+def test_gitignore_covers_account_audit_db_and_exact_sidecars(tmp_path, database):
     gitignore = Path(__file__).resolve().parents[1] / ".gitignore"
     (tmp_path / ".gitignore").write_bytes(gitignore.read_bytes())
     subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
-    paths = [f"db/supply-chain-discovery.sqlite3{suffix}" for suffix in ("", "-wal", "-shm", "-journal")]
+    paths = [f"db/{database}.sqlite3{suffix}" for suffix in ("", "-wal", "-shm", "-journal")]
+    # 使用 NUL 分隔文件名，避免 Windows 的 CRLF 被 Git 当成路径的一部分。
     result = subprocess.run(
-        ["git", "-C", str(tmp_path), "check-ignore", "--no-index", "--stdin"],
-        input="\n".join([*paths, "db/supply-chain-discovery.sqlite3-backup", "other/audit.sqlite3"]) + "\n",
+        ["git", "-C", str(tmp_path), "check-ignore", "--no-index", "--stdin", "-z"],
+        input="\0".join([*paths, f"db/{database}.sqlite3-backup", "other/audit.sqlite3", ""]),
         text=True, capture_output=True, check=True,
     )
-    assert result.stdout.splitlines() == paths
+    assert result.stdout.split("\0") == [*paths, ""]
 
 
 def test_deadline_bounds_even_a_stalled_http_transport(monkeypatch):

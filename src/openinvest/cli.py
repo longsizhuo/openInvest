@@ -727,6 +727,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", dest=argparse.SUPPRESS, help="输出 JSON（默认）")
     p.set_defaults(func=cmd_discover_supply_chain)
 
+    p = sub.add_parser("import-form4", help="导入本地 SEC Form 4 JSONL，不访问网络或账本")
+    p.add_argument("file", help="每行包括 accession、带时区的 filed_at 和原始 xml")
+    p.set_defaults(func=cmd_import_form4)
+
+    p = sub.add_parser("discovery-radar", help="检索本地 Form 4 集中买入记录，结果仅供研究")
+    p.add_argument("--as-of", help="带时区的披露截止时间（含该时刻）")
+    p.add_argument("--window-days", type=int, default=7, help="美东交易和披露日历窗口（1–90）")
+    p.add_argument("--min-score", type=int, default=2, help="最少独立高管或董事人数（2–100）")
+    p.add_argument("--signal-type", action="append", choices=["form4_cluster"], dest="signal_types")
+    p.set_defaults(func=cmd_discovery_radar)
+
     p = sub.add_parser(
         "config",
         help="读/改可经 API 配置的白名单参数（concentration_lens / risk_profile / "

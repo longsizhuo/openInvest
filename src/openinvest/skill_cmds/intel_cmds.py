@@ -21,7 +21,7 @@ from openinvest.services.radar_adapter import _discover_db_files, build_radar_br
 from openinvest.skill_cmds._helpers import _print_json
 from openinvest.utils.advisory import is_advisory_mode
 
-__all__ = ["cmd_kb", "cmd_radar", "cmd_discover_supply_chain"]
+__all__ = ["cmd_kb", "cmd_radar", "cmd_discover_supply_chain", "cmd_import_form4", "cmd_discovery_radar"]
 
 
 def _fail(msg: str) -> None:
@@ -149,3 +149,32 @@ def cmd_discover_supply_chain(args: argparse.Namespace) -> None:
     _print_json(result)
     if result["status"] == "error":
         sys.exit(1)
+
+
+def cmd_import_form4(args: argparse.Namespace) -> None:
+    """文件只允许由本机用户显式指定，不给 MCP 暴露任意路径读取能力。"""
+    if is_advisory_mode():
+        _fail("import-form4 is blocked in advisory mode")
+    from openinvest.services.discovery_radar import import_form4
+
+    try:
+        _print_json(import_form4(Path(args.file)))
+    except ValueError as exc:
+        _fail(str(exc))
+    except (OSError, sqlite3.Error):
+        _fail("无法读取申报文件或写入发现数据库。")
+
+
+def cmd_discovery_radar(args: argparse.Namespace) -> None:
+    """与本地 MCP 共用回放和查询逻辑。"""
+    if is_advisory_mode():
+        _fail("discovery-radar is blocked in advisory mode")
+    from openinvest.services.discovery_radar import get_discovery_radar
+
+    try:
+        _print_json(get_discovery_radar(args.signal_types, args.min_score,
+                                       as_of=args.as_of, window_days=args.window_days))
+    except ValueError as exc:
+        _fail(str(exc))
+    except (OSError, sqlite3.Error):
+        _fail("无法读取发现数据库。")

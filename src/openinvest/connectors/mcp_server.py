@@ -657,6 +657,21 @@ def radar_brief(
     )
 
 
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True))
+@_ledger_errors
+def get_discovery_radar(
+    signal_types: Optional[List[Literal["form4_cluster"]]] = None,
+    min_score: Annotated[int, Field(strict=True, ge=2, le=100)] = 2,
+    as_of: Optional[str] = None,
+    window_days: Annotated[int, Field(strict=True, ge=1, le=90)] = 7,
+) -> Dict[str, Any]:
+    """查询已导入的本地 Form 4 数据。分数为不同买家人数，as_of 须含时区。仅供研究。"""
+    _check_advisory()
+    from openinvest.services.discovery_radar import get_discovery_radar as query
+
+    return query(signal_types, min_score, as_of=as_of, window_days=window_days)
+
+
 @_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False))
 @_ledger_errors
 def discover_supply_chain(
