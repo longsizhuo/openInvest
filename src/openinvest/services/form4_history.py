@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import zipfile
+import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -212,7 +213,8 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
                 raise ValueError("季度包之间的买入申报重复，请检查输入范围")
             records.update(portion)
         clocks = _clocks(records, start, index_dir, filed_times, stats)
-    except (KeyError, TypeError, AttributeError, csv.Error, zipfile.BadZipFile, EOFError, OverflowError) as exc:
+    except (KeyError, TypeError, AttributeError, csv.Error, zipfile.BadZipFile, EOFError,
+            OverflowError, zlib.error, RecursionError) as exc:
         raise ValueError("季度文件、日索引或时间表损坏") from exc
     items, receipts = [], []
     missing_files, excluded_dates = [], []
@@ -231,7 +233,7 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
                 # 原文含未来交易日，整份剔除并列明编号。其余原件损坏或身份冲突仍终止整批。
                 excluded_dates.append(key)
                 continue
-            except (ValueError, EOFError, gzip.BadGzipFile) as exc:
+            except (ValueError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
                 raise ValueError(f"原件校验失败（{key}）{exc}") from exc
             if source is None:
                 missing_files.append(key)
@@ -251,6 +253,7 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
     missing = sorted(records.keys() - clocks.keys())
     return {**saved, "status": "partial" if missing or missing_files else "ok",
             "start": start.isoformat(), "end": end.isoformat(), "quarters": len(quarters), "counts": dict(stats),
+            "transaction_source": "original" if filings_dir else "quarter",
             "purchase_candidates": len(records), "eligible_filings": len(items) if filings_dir else len(records),
             "missing_time": len(missing), "missing_examples": missing[:10],
             "missing_originals": len(missing_files), "missing_original_examples": missing_files[:10],

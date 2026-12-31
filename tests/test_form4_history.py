@@ -160,12 +160,30 @@ def test_verified_clock_preceding_acceptance(tmp_path, source):
     assert not radar._database().exists()
 
 
-def test_inconsistent_receipt_never_becomes_verified(tmp_path, source):
+@pytest.mark.parametrize("column,wrong", [
+    ("visible_at", "2000-01-01"), ("issuer", "0000000042"), ("outcome", "excluded"),
+])
+def test_inconsistent_receipt_never_becomes_verified(tmp_path, source, column, wrong):
     backfill_form4([source], DAY, DAY, index_dir=tmp_path)
     with closing(sqlite3.connect(radar._database())) as db, db:
-        db.execute("UPDATE form4_scans SET visible_at='2000-01-01'")
+        db.execute(f"UPDATE form4_scans SET {column}=?", (wrong,))
     with pytest.raises(ValueError, match="回执"):
         signals(DAY, DAY)
+
+
+@pytest.mark.parametrize("missing", ["row", "table"])
+def test_missing_receipt_cannot_promote_index_times(tmp_path, source, missing):
+    backfill_form4([source], DAY, DAY, index_dir=tmp_path)
+    # 旧研究库或损坏的回执都不能把索引证据变成已核实的首发时间。
+    with closing(sqlite3.connect(radar._database())) as db, db:
+        db.execute("DELETE FROM form4_scans" if missing == "row" else "DROP TABLE form4_scans")
+    assert signals(DAY, DAY) == ([], {"unverified": 2})
+    assert signals(DAY, DAY, allow_index_times=True) == ([], {"unverified": 2})
+    row, = radar.get_discovery_radar(as_of=INDEXED)["candidates"]
+    assert all("unverified_at" in t for t in row["evidence"])
+    assert backfill_form4([source], DAY, DAY, index_dir=tmp_path)["duplicate_filings"] == 2
+    assert not signals(DAY, DAY)[0]
+    assert signals(DAY, DAY, allow_index_times=True)[0]
 
 
 def test_backfill_cli_partial(tmp_path, source, monkeypatch, capfd):

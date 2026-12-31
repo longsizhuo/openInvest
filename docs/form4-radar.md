@@ -84,7 +84,7 @@ openinvest backtest-form4 --start 2025-01-01 --end 2025-03-31 --as-of 2025-07-01
   --sessions sessions.txt --prices prices.csv --caps caps.jsonl --benchmark IWM --details
 ```
 
-默认仅统计含已核实首次公开时刻的申报。本地下载时刻始终排除。选择用日索引回放时需显式传入 `--allow-index-times`。没有符合时间要求的申报时返回 `no_eligible_timestamps`。本地导入的 JSONL 和单份申报沿用调用者声明的时间依据。
+默认仅统计含已核实首次公开时刻的申报。本地下载时刻始终排除。选择用日索引回放时需显式传入 `--allow-index-times`。没有符合时间要求的申报时返回 `no_eligible_timestamps`。本地导入的 JSONL 和单份申报沿用调用者声明的时间依据。旧库中没有回执的记录在查询时显示为 `unverified_at`，两种回测均排除。核实来源后用对应的原始输入重新导入可补全回执。
 
 - `sessions.txt` 每行一个交易日，格式为 `YYYY-MM-DD`。使用独立、完整、排序且去重的交易日历，覆盖整个信号和结算区间。需自行核对节假日和临时休市，不能用个股有报价的日期代替。
 - `prices.csv` 需提供同一复权口径的美元收盘价，含拆股及现金分红调整，首行为 `date,issuer_cik,symbol,adj_close_usd`。基准行的发行人编号留空，个股行按 CIK 和信号时的股票代码匹配。提供完整历史价格便于改变窗口。应预先核对更名、证券类别、退市及公司行动。

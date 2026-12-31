@@ -136,7 +136,7 @@ def _primary_xml(body: str, declared: str) -> str:
                 or text.count("</DOCUMENT>") != 1):
             raise ValueError("EDGAR 文档类型或边界异常")
         # 授权书在部分申报里以 EX-24.TXT 或 EX-24.HTM 标注，扩展名不改变文档类型。
-        if kinds[0] == "GRAPHIC" or re.fullmatch(r"EX-[0-9]+(?:\.[0-9]+)?(?:\.(?:TXT|HTML?))?", kinds[0], re.I):
+        if kinds[0] == "GRAPHIC" or re.fullmatch(r"EX-[0-9]+(?:\.[0-9]+)?(?:\.(?:TXT|HTML?|POA))?", kinds[0], re.I):
             continue
         if kinds[0] != "4" or primary is not None:
             raise ValueError("只接受唯一的原始 Form 4 主文档")
@@ -251,25 +251,25 @@ def import_form4(path: Path) -> dict:
 
 
 def _store(records: Iterable[tuple[str, list[tuple]]], *, receipt: tuple | None = None,
-           receipts: Iterable[tuple] = ()) -> dict:
+           receipts: Iterable[tuple] | None = None) -> dict:
     """整批事务导入。重放同一申报不累加，同编号内容冲突时回滚并报告行号。"""
     db = _database()
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     db.touch(mode=0o600, exist_ok=True)
     inserted = skipped = duplicate = 0
-    audits = [receipt] if receipt is not None else list(receipts)
+    declared = receipt is None and receipts is None
+    audits = [receipt] if receipt is not None else list(receipts or ())
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("""CREATE TABLE IF NOT EXISTS discovery_candidates (
             accession TEXT NOT NULL, seq INTEGER NOT NULL, filed_at TEXT NOT NULL,
             traded TEXT NOT NULL, issuer TEXT NOT NULL, symbol TEXT NOT NULL,
             buyer TEXT NOT NULL, amount TEXT NOT NULL, PRIMARY KEY(accession, seq))""")
         conn.execute("CREATE INDEX IF NOT EXISTS filing_time ON discovery_candidates(filed_at)")
-        if audits:
-            conn.execute("""CREATE TABLE IF NOT EXISTS form4_scans (
-                accession TEXT PRIMARY KEY, filing_day TEXT NOT NULL, issuer TEXT NOT NULL,
-                visible_at TEXT NOT NULL, basis TEXT NOT NULL, accepted_at TEXT NOT NULL,
-                outcome TEXT NOT NULL)""")
-            conn.execute("CREATE INDEX IF NOT EXISTS form4_visibility ON form4_scans(basis, visible_at)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS form4_scans (
+            accession TEXT PRIMARY KEY, filing_day TEXT NOT NULL, issuer TEXT NOT NULL,
+            visible_at TEXT NOT NULL, basis TEXT NOT NULL, accepted_at TEXT NOT NULL,
+            outcome TEXT NOT NULL)""")
+        conn.execute("CREATE INDEX IF NOT EXISTS form4_visibility ON form4_scans(basis, visible_at)")
         conn.execute("BEGIN IMMEDIATE")
         for line_no, (accession, rows) in enumerate(records, 1):
             previous = conn.execute(
@@ -282,14 +282,20 @@ def _store(records: Iterable[tuple[str, list[tuple]]], *, receipt: tuple | None 
             elif not rows:
                 skipped += 1
             else:
+                if conn.execute("SELECT 1 FROM form4_scans WHERE accession=?", (accession,)).fetchone():
+                    raise ValueError("已有回执未记录有效买入，不能用相同编号追加交易")
                 conn.executemany("INSERT INTO discovery_candidates VALUES (?,?,?,?,?,?,?,?)", rows)
                 inserted += 1
+            if declared and rows:
+                # 手工导入显式声明的公开时刻也要留证。重复导入不改写已有的观测或索引时间依据。
+                conn.execute("INSERT OR IGNORE INTO form4_scans VALUES (?,?,?,?,?,?,?)",
+                             (accession, "", rows[0][4], rows[0][2], "verified", "", "eligible"))
         for audit in audits:
             # 交易及其时间依据必须一起提交。同编号不允许改写时间依据或覆盖不同的采集结论。
             previous = conn.execute(
-                "SELECT issuer,visible_at,basis,outcome FROM form4_scans WHERE accession=?", (audit[0],)
+                "SELECT * FROM form4_scans WHERE accession=?", (audit[0],)
             ).fetchone()
-            if previous and previous != (audit[2], audit[3], audit[4], audit[6]):
+            if previous and previous != audit:
                 raise ValueError("历史回执和已有记录冲突，请在独立数据目录复核")
             conn.execute("INSERT OR IGNORE INTO form4_scans VALUES (?,?,?,?,?,?,?)", audit)
     return {"status": "ok", "inserted_filings": inserted, "duplicate_filings": duplicate, "skipped_filings": skipped}
@@ -304,26 +310,27 @@ def _candidates(conn: sqlite3.Connection, end: datetime, window_days: int, min_s
     bounds = (start.isoformat(timespec="microseconds"), end.astimezone(UTC).isoformat(timespec="microseconds"))
     scanned = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='form4_scans'").fetchone()
     join = "LEFT JOIN form4_scans s USING(accession)" if scanned else ""
-    fields = "s.basis,s.visible_at" if scanned else "NULL,NULL"
+    fields = "s.basis,s.visible_at,s.issuer,s.outcome" if scanned else "NULL,NULL,NULL,NULL"
     groups = {}
-    for accession, issuer, symbol, buyer, amount, filed, basis, visible in conn.execute(
+    for accession, issuer, symbol, buyer, amount, filed, basis, visible, receipt_issuer, outcome in conn.execute(
         f"""SELECT d.accession,d.issuer,d.symbol,d.buyer,d.amount,d.filed_at,{fields}
             FROM discovery_candidates d {join} WHERE d.filed_at BETWEEN ? AND ? AND d.traded BETWEEN ? AND ?
             ORDER BY d.filed_at, d.accession, d.seq""",
         (*bounds, first.isoformat(), day.isoformat()),
     ):
-        # 无采集回执的旧记录来自明确传入 filed_at 的单份导入或 JSONL。
-        if basis is not None and (basis not in {"verified", "observed", "indexed"} or visible != filed):
+        # 回执丢失时无法分辨旧版手工导入和索引记录，不得将其自动升级为已核实的公开时间。
+        if basis is not None and (basis not in {"verified", "observed", "indexed"} or visible != filed
+                                  or receipt_issuer != issuer or outcome != "eligible"):
             raise ValueError("申报和可见时间回执不一致，请检查研究库")
-        clock = basis or "verified"
-        if (clock == "observed" and not include_observed) or (clock == "indexed" and not include_indexed):
+        clock = basis or "unverified"
+        if (clock in {"observed", "unverified"} and not include_observed) or (clock == "indexed" and not include_indexed):
             continue
         group = groups.setdefault(issuer, {"buyers": set(), "amount": Decimal(0), "evidence": {}})
         group["buyers"].add(buyer)
         group["amount"] += Decimal(amount)
         group["symbol"] = symbol
         group["evidence"][accession] = {
-            {"observed": "observed_at", "indexed": "indexed_at"}.get(clock, "filed_at"): filed,
+            {"observed": "observed_at", "indexed": "indexed_at", "unverified": "unverified_at"}.get(clock, "filed_at"): filed,
             "url": f"https://www.sec.gov/Archives/edgar/data/{int(issuer)}/{accession.replace('-', '')}/{accession}-index.html",
         }
     candidates = []

@@ -237,7 +237,7 @@ def test_invalid_or_future_transaction_date(value):
         radar._parse(filing(date=value, filed_at=AT))
 
 
-@pytest.mark.parametrize("attachment", ["EX-24", "EX-24.1", "EX-24.TXT", "EX-24.HTM", "GRAPHIC"])
+@pytest.mark.parametrize("attachment", ["EX-24", "EX-24.1", "EX-24.TXT", "EX-24.HTM", "EX-24.POA", "GRAPHIC"])
 def test_attachment_is_not_an_extra_purchase(attachment, archive, tmp_path):
     # 真实申报可能带授权书和图片。即使附件里出现另一段 XML，也只能计算主文档。
     extra = f"<DOCUMENT>\n<TYPE>{attachment}\n<TEXT>\n<XML>{filing(7)['xml']}</XML>\n</TEXT>\n</DOCUMENT>"
@@ -261,6 +261,25 @@ def test_replay_of_results_in_a_new_index_keeps_original_time(archive, tmp_path)
     stats = scan.scan_form4("2025-12-24", index=archive["index"], filings_dir=tmp_path, as_of=AT)["collection"]
     assert stats["earlier_filing_dates"] == stats["already_processed"] == 1
     assert not stats["failed"] and not stats["remaining"]
+
+
+def test_late_index_preserves_original_filing_day(archive, tmp_path):
+    delayed = "Last Data Received: Dec 24, 2025\n" + HEADER + entry(1)
+    archive["index"].write_text(delayed, encoding="utf8")
+    scan.scan_form4("2025-12-24", index=archive["index"], filings_dir=tmp_path, as_of=AT)
+    with sqlite3.connect(radar._database()) as db:
+        assert db.execute("SELECT filing_day FROM form4_scans").fetchone() == (DAY,)
+
+
+def test_manual_import_cannot_append_to_excluded_filing(archive, tmp_path):
+    scan.scan_form4(DAY, **archive)
+    # 索引已经核对该编号为行权，后续手工导入不能把它改为买入。
+    path = tmp_path / (accession(3) + ".txt")
+    path.write_text(body(3), encoding="utf8")
+    with pytest.raises(ValueError, match="已有回执"):
+        radar.import_edgar_form4(AT, path=path)
+    with sqlite3.connect(radar._database()) as db:
+        assert not db.execute("SELECT 1 FROM discovery_candidates WHERE accession=?", (accession(3),)).fetchone()
 
 
 def test_first_seen_without_external_times_never_claims_verified_filing(monkeypatch, archive):

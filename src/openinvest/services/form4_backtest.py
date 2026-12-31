@@ -97,7 +97,7 @@ def signals(start: date, end: date, *, allow_index_times: bool = False, min_scor
         last = datetime.combine(end, time.max, radar.EASTERN)
         interval = [d.astimezone(UTC).isoformat(timespec="microseconds") for d in (first, last)]
         join = "LEFT JOIN form4_scans s USING(accession)" if "form4_scans" in tables else ""
-        clock = "COALESCE(s.basis,'verified')" if join else "'verified'"
+        clock = "COALESCE(s.basis,'unverified')" if join else "'unverified'"
         coverage = dict(conn.execute(
             f"""SELECT {clock}, COUNT(DISTINCT accession) FROM discovery_candidates {join}
                 WHERE filed_at BETWEEN ? AND ? GROUP BY 1""", interval,

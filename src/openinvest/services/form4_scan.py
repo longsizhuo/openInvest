@@ -161,7 +161,7 @@ def _prefetch(entries: dict, pending: list[str], directory: Path | None):
                 jobs.append((key, pool.submit(_download, key, entries[key].ids)))
 
 
-def _collect(entries: dict, day: date, directory: Path | None, times: dict, limit: int | None) -> dict:
+def _collect(entries: dict, directory: Path | None, times: dict, limit: int | None) -> dict:
     done = _processed(entries, times)
     # 一份申报出现两个以上不同 CIK 时，不属于单一发行人和单一申报人的筛选范围。
     joint = {key for key, entry in entries.items() if len(entry.ids) > 2}
@@ -187,7 +187,8 @@ def _collect(entries: dict, day: date, directory: Path | None, times: dict, limi
             _, rows, accepted, issuer = radar._edgar_record(
                 payload, visible, None, indexed=(item.filed, accession, ids),
             )
-            receipt = (accession, day.isoformat(), issuer, visible.isoformat(timespec="microseconds"),
+            # 补发索引日期可能更晚，回执必须保留文件头里核对过的原始申报日。
+            receipt = (accession, item.filed.isoformat(), issuer, visible.isoformat(timespec="microseconds"),
                        basis, accepted.astimezone(UTC).isoformat(), "eligible" if rows else "excluded")
             saved = radar._store([(accession, rows)], receipt=receipt)
         except sec.SecArchiveError as exc:
@@ -245,7 +246,7 @@ def scan_form4(day: str, *, index: Path | None = None, filings_dir: Path | None 
     entries, stats = parse_master(data, session_day)
     times = _verified_times(filed_times, entries)
     cap_report = {"inserted": market.import_caps(caps)} if caps is not None else {}
-    stats.update(_collect(entries, session_day, filings_dir, times, limit))
+    stats.update(_collect(entries, filings_dir, times, limit))
     if refresh_caps and "stopped_on" not in stats:
         cap_report = market.refresh_caps(radar.get_discovery_radar()["candidates"])
     filtered = radar.get_discovery_radar(as_of=as_of, min_cap_usd=min_cap_usd, max_cap_usd=max_cap_usd)
