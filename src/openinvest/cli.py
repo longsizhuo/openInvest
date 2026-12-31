@@ -721,7 +721,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("theme", help='例如 "800G optical transceiver" 或 "900MHz spectrum"')
     p.add_argument("--exclude-watchlist", action=argparse.BooleanOptionalAction, default=True,
-                   help="排除当前持仓与策略关注标的（默认）")
+                   help="实时查询默认排除当前持仓与关注标的。历史查询不读取当前账本，结果注明未过滤。")
     p.add_argument("--max-candidates", type=int, default=10, help="候选上限（1–25）")
     p.add_argument("--as-of", help="美东公告日（YYYY-MM-DD，含当日）或带时区的 ISO 时间戳（仅已结束的美东公告日）")
     p.add_argument("--json", action="store_true", dest=argparse.SUPPRESS, help="输出 JSON（默认）")

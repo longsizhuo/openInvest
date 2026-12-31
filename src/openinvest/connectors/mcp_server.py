@@ -661,7 +661,10 @@ def radar_brief(
 @_ledger_errors
 def discover_supply_chain(
     theme: Annotated[str, Field(min_length=1, max_length=200, description="Supply-chain theme to search in SEC filings.")],
-    exclude_watchlist: Annotated[bool, Field(strict=True)] = True,
+    exclude_watchlist: Annotated[bool, Field(
+        strict=True, description="Filter current holdings and targets for live searches only. "
+        "Historical searches return unfiltered candidates and report unavailable_as_of if requested."
+    )] = True,
     max_candidates: Annotated[int, Field(strict=True, ge=1, le=25)] = 10,
     as_of: Annotated[Optional[str], Field(
         description="Eastern filing date (inclusive) or ISO timestamp with a time zone (completed Eastern filing days)."
