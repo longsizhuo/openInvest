@@ -70,7 +70,8 @@ def import_holdings(
         raise HTTPException(status_code=502, detail=f"LLM 解析失败: {e}")
 
     summary = commit_parsed(pm, parsed) if body.commit else None
-    return HoldingsImportResponse(parsed=parsed, committed=body.commit, summary=summary)
+    committed = summary is not None and summary.get("status") != "validation_failed"
+    return HoldingsImportResponse(parsed=parsed, committed=committed, summary=summary)
 
 
 @router.post("/api/holdings", response_model=HoldingV2, tags=["holdings_write"])

@@ -267,7 +267,7 @@ def test_v1_portfolio_writes_refused_until_doctor_command_converts(tmp_path, mon
 
 
 def test_init_names_fund_it_could_not_convert(tmp_path, fake_llm, monkeypatch):
-    """2026-10-10 复现：两个净值源都挂时 init 仍写入 0 份基金，但 note / next_step 必须点名，不能只说 parsed via LLM。"""
+    """无有效净值时保留待核信息，拒绝写入零份额基金。"""
     monkeypatch.setitem(_LLM_REPLY, "value", {"cash": {}, "holdings": [
         {"symbol": "FUND:123456", "kind": "fund", "units": 0, "avg_cost": 0,
          "market_value": 10000, "pnl": 500, "display_name": "Demo Fund"}]})
@@ -279,10 +279,47 @@ def test_init_names_fund_it_could_not_convert(tmp_path, fake_llm, monkeypatch):
     assert out.returncode == 0, out.stderr
     r = _json(out)
     assert "fund not converted: FUND:123456" in r["holdings_parse_note"]
-    assert r["next_step"].startswith("**1 只场外基金没换算成份额")
+    assert r["next_step"].startswith("**1 只持仓被拒")
+    assert r["holdings_count"] == 0 and not r["user_review_required"]
+    assert "FUND:123456" in r["rejected_holdings"]
+    assert "delete_holding" not in r["holdings_parse_note"]
     assert r["parsed_holdings_for_user_review"]["warnings"]
     pm = PortfolioManager(MemoryStore(tmp_path / "memory"))
-    assert [(h["symbol"], h["units"]) for h in pm.holdings] == [("FUND:123456", 0.0)]
+    assert list(pm.holdings) == []
+
+
+def test_init_amount_only_stock_does_not_reserve_symbol(tmp_path):
+    payload = {"profile": {"name": "T", "holdings_v2": {
+        "cash": {"CNY": 850}, "holdings": [
+            {"symbol": "510300", "kind": "etf", "market_value": 10000},
+            {"symbol": "ABC", "kind": "equity", "units": 0},
+            {"symbol": "ABC", "kind": "equity", "units": 0.25},
+        ]}}, "env": {}}
+    response = _json(_run_init(tmp_path, payload))
+    assert response["holdings_count"] == 1 and response["user_review_required"]
+    assert set(response["rejected_holdings"]) == {"510300.SS", "ABC"}
+    pm = PortfolioManager(MemoryStore(tmp_path / "memory"))
+    assert [(h["symbol"], h["units"]) for h in pm.holdings] == [("ABC", 0.25)]
+    assert pm.cash_amount("CNY") == 850
+
+
+def test_force_invalid_retry_preserves_cash_and_accepts_later_units(tmp_path):
+    initial = {"profile": {"name": "T", "current_assets": {"cash_cny": 910}}, "env": {}}
+    assert _run_init(tmp_path, initial).returncode == 0
+    store = MemoryStore(tmp_path / "memory")
+    before = store.path_of("portfolio").read_bytes()
+    row = {"symbol": "510300", "kind": "etf", "market_value": 10000}
+    payload = {"profile": {"name": "T", "holdings_v2": {"holdings": [row]}}, "env": {}}
+    failed = _json(_run_init(tmp_path, payload, "--force"))
+    assert failed["holdings_count"] == 0 and "510300.SS" in failed["rejected_holdings"]
+    assert "overwritten" not in failed["holdings_parse_note"]
+    assert store.path_of("portfolio").read_bytes() == before
+    row.update(units=25, avg_cost=400)
+    corrected = _json(_run_init(tmp_path, payload, "--force"))
+    assert corrected["holdings_count"] == 1
+    pm = PortfolioManager(store)
+    assert pm.cash_amount("CNY") == 910
+    assert [(h["symbol"], h["units"]) for h in pm.holdings] == [("510300.SS", 25)]
 
 
 def test_parse_without_cash_keeps_current_assets_cash(tmp_path, fake_llm, monkeypatch):

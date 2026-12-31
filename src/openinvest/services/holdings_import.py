@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
@@ -35,7 +36,7 @@ _HOLDINGS_PARSE_SYSTEM_PROMPT = """你是金融数据解析助手。把用户的
     {
       "symbol": "<yfinance ticker>",
       "kind": "<stock|etf|fund|metal|crypto|bond|other>",
-      "units": <number>,
+      "units": <positive number or null>,
       "unit_label": "<股|份|克|个|盎司>",
       "avg_cost": <number>,
       "market_value": <number, optional>,
@@ -58,7 +59,7 @@ Symbol 映射规则：
   黄金按用户给的币种 / 单位**原样输出**（GC=F 入账要求 CNY/克；USD/盎司会被拒并提示用户按 CNY/克补录），**不要自行换算汇率**，没给单位就留空
 - 中国场外公募基金: FUND:<六位基金代码>（例如 123456 → FUND:123456），kind=fund；
   绝对不要追加 .SS/.SZ。用户只给“持有金额/持仓收益”而没给份额和成本时，
-  原样输出 market_value 和 pnl，units/avg_cost 先填 0，后端会按最新单位净值换算。
+  原样输出 market_value 和 pnl，units 填 null，avg_cost 填 0，后端会按最新单位净值换算。
   pnl 只取“持有收益/持仓收益”（相对当前持有成本），不要用“累计收益”（含已赎回和分红）。
 - 货币基金/余额宝/朝朝宝/银行理财: 不放 holdings，并入 cash
 
@@ -69,7 +70,8 @@ Symbol 映射规则：
 数值规则：
 - 用户没说均价 → avg_cost: 0
 - 用户没说渠道 → channel: "未指定"
-- 缺字段就用合理默认，不要抛错
+- 没有提供实际持有数量时，units 填 null，保留原始金额。不要将金额当数量，不要猜测数量
+- 场外基金仅可由后端用已取得的有效净值换算。观察名单、尚未确认的基金订单不作为持仓导入
 
 输入可能是自然语言，也可能是 CSV / 表格粘贴 —— 都按上面规则解析。
 只输出 JSON 对象本身。"""
@@ -167,7 +169,13 @@ def parse_holdings(content: str, *, allow_llm_origin: Optional[str] = None) -> D
     if not api_key:
         raise ValueError("未配置 LLM_API_KEY / DEEPSEEK_API_KEY，无法解析持仓文本")
     require_holdings_consent(base_url, allow_llm_origin)
-    return _parse_holdings_with_llm(content, api_key=api_key, base_url=base_url, model=model)
+    parsed = _parse_holdings_with_llm(content, api_key=api_key, base_url=base_url, model=model)
+    # Preview must identify unbookable rows even without an initialized ledger.
+    _, rejected = importable_holdings(parsed.get("holdings") or [])
+    parsed.pop("rejected_holdings", None)
+    if rejected:
+        parsed["rejected_holdings"] = rejected
+    return parsed
 
 
 _KIND_MAP = {"stock": "equity"}  # parser 出 "stock"，HoldingV2 schema 要 "equity"
@@ -177,21 +185,65 @@ _VALID_KINDS = {"equity", "etf", "metal", "crypto", "bond", "fund", "other"}
 def _first_number(h: Dict[str, Any], *keys: str) -> float:
     for key in keys:
         value = h.get(key)
-        if value is None or value == "":
+        if value is None or value == "" or isinstance(value, bool):
             continue
         try:
-            return float(value)
-        except (TypeError, ValueError):
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
             continue
+        if math.isfinite(number):
+            return number
     return 0.0
+
+
+def _positive_units(value: Any) -> float:
+    """Validate actual positions at import only. Tracking and pending orders have separate rules."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError("expected positive units")
+    try:
+        units = float(value)
+    except (ValueError, OverflowError):
+        raise ValueError("expected positive units") from None
+    if not math.isfinite(units) or units <= 0:
+        raise ValueError("expected positive units")
+    return units
+
+
+def _fund_amount_only(value: Any) -> bool:
+    """A missing quantity or a zero placeholder, never a negative or malformed quantity."""
+    if value is None or value == "":
+        return True
+    if isinstance(value, bool):
+        return False
+    try:
+        return float(value) == 0
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def importable_holdings(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Keep valid rows independent, including a later correction of a rejected row."""
+    valid, rejected = [], {}
+    for index, row in enumerate(rows, 1):
+        if not str(row.get("symbol") or "").strip():
+            rejected[f"row {index}"] = "缺少标的代码，未入账。"
+            continue
+        try:
+            units = _positive_units(row.get("units"))
+        except ValueError:
+            symbol = canonical_symbol(str(row.get("symbol") or ""), row.get("kind"))
+            key = symbol if symbol and symbol not in rejected else f"row {index}"
+            rejected[key] = "持仓数量缺失或无效，未入账。请补充大于 0 的实际股数、份额或克数，金额不能代替数量。"
+            continue
+        valid.append({**row, "units": units})
+    return valid, rejected
 
 
 def enrich_fund_holdings(parsed: Dict[str, Any]) -> Dict[str, Any]:
     """规范化场外基金 symbol，并由“持有金额 + P&L + 最新净值”反推份额/均价。
 
-    只改变 ``kind=fund`` 的条目。净值源失败时保留 0 份，绝不编造份额；每只没换算成的
-    基金在 ``warnings`` 里点名（init / import / POST /api/holdings/import 都原样带出），
-    agent 才会告诉用户，而不是默默入账一只市值 0 的基金。
+    只改变 ``kind=fund`` 的条目。净值源失败时保留原始输入供用户核对，
+    在 ``warnings`` 中点名该基金，未换算成功的行不能入账。
     """
     from openinvest.utils.eastmoney_fund import (
         canonical_fund_symbol,
@@ -213,16 +265,17 @@ def enrich_fund_holdings(parsed: Dict[str, Any]) -> Dict[str, Any]:
         h["cost_currency"] = "CNY"
         h["unit_label"] = str(h.get("unit_label") or "份")
 
-        units = _first_number(h, "units")
-        avg_cost = _first_number(h, "avg_cost")
         market_value = _first_number(
             h, "market_value", "current_value", "holding_amount", "market_value_cny",
         )
         pnl = _first_number(h, "pnl", "pnl_cny", "holding_pnl")
-        if units <= 0 and market_value > 0:
+        # Only the documented missing/zero placeholder can be inferred from a fund NAV.
+        if _fund_amount_only(h.get("units")) and market_value > 0:
             snap = fetch_fund_nav(h["symbol"])
-            if snap is not None and snap.nav > 0:
+            units = 0.0
+            if snap is not None and not snap.is_stale and math.isfinite(snap.nav) and snap.nav > 0:
                 units = market_value / snap.nav
+            if math.isfinite(units) and round(units, 6) > 0:
                 cost_basis = market_value - pnl
                 avg_cost = cost_basis / units if cost_basis > 0 else 0.0
                 h["units"] = round(units, 6)
@@ -235,10 +288,7 @@ def enrich_fund_holdings(parsed: Dict[str, Any]) -> Dict[str, Any]:
                 sym = h["symbol"]
                 warnings.append(
                     f"fund not converted: {sym}（{h.get('display_name') or sym}）持有金额 "
-                    f"{market_value:,.2f} CNY 没换算成份额——最新净值取不到（lsjz 和 pingzhongdata 都失败），"
-                    "units=0，入账后市值显示 0。告诉用户；问基金 App 里的持有份额和成本价，"
-                    f"已入账的先 `run.sh delete_holding --symbol {sym} --force`，再 `run.sh buy --symbol {sym} "
-                    "--kind fund --unit-label 份 --units <份额> --price <成本价> --existing-position` 重录（都不动现金）"
+                    f"{market_value:,.2f} CNY 没有换算出有效份额，未入账。请核对基金 App 的实际份额和成本价后重新导入。"
                 )
         enriched.append(h)
     out["holdings"] = enriched
@@ -261,7 +311,7 @@ def _normalize_holding(h: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "symbol": sym,
         "kind": kind,
-        "units": float(h.get("units") or 0),
+        "units": _positive_units(h.get("units")),
         "unit_label": str(h.get("unit_label") or ("份" if kind == "fund" else "股")),
         "avg_cost": float(h.get("avg_cost") or 0),
         "cost_currency": str(h.get("cost_currency") or "CNY").upper(),
@@ -276,23 +326,27 @@ def _apply_gold_booking(holding: Dict[str, Any]) -> None:
                                 None, existing=True) or {})
 
 
-def _plan_import(portfolio: Any, parsed: Dict[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any]]:
+def _plan_import(portfolio: Any, parsed: Dict[str, Any], rejected: Dict[str, str]) -> tuple[Dict[str, Any], Dict[str, Any]]:
     from openinvest.utils.eastmoney_fund import canonical_fund_symbol
 
     holdings = list(portfolio.get("holdings") or [])
-    existing = {str(h.get("symbol")) for h in holdings}
-    existing_funds = {canonical_fund_symbol(str(h.get("symbol") or "")) for h in holdings
+    existing = {str(h.get("symbol")): h for h in holdings}
+    existing_funds = {canonical_fund_symbol(str(h.get("symbol") or "")): h for h in holdings
                       if h.get("kind") == "fund"}
     additions: List[Dict[str, Any]] = []
     skipped: List[str] = []
-    rejected: Dict[str, str] = {}
+    zero_conflicts: List[str] = []
     for row in parsed.get("holdings") or []:
         norm = _normalize_holding(row)
         symbol = norm["symbol"]
         if not symbol:
             continue
-        if symbol in existing_funds or resolve_symbol(symbol, holdings, norm["kind"]) in existing:
+        previous = existing_funds.get(symbol) or existing.get(resolve_symbol(symbol, holdings, norm["kind"]))
+        if previous is not None:
             skipped.append(symbol)
+            # An old zero can also be a watch or an unsettled order. Never overwrite it.
+            if previous.get("units") == 0:
+                zero_conflicts.append(symbol)
             continue
         try:
             _apply_gold_booking(norm)
@@ -300,7 +354,7 @@ def _plan_import(portfolio: Any, parsed: Dict[str, Any]) -> tuple[Dict[str, Any]
             rejected[symbol] = str(exc)
             continue
         holdings.append(norm)
-        existing.add(symbol)
+        existing[symbol] = norm
         additions.append(norm)
 
     cash = dict(portfolio.get("cash") or {})
@@ -311,10 +365,13 @@ def _plan_import(portfolio: Any, parsed: Dict[str, Any]) -> tuple[Dict[str, Any]
         if float(cash.get(c, 0) or 0) > 0:
             cash_skipped[c] = float(amt or 0)
         else:
-            cash[c] = round(float(amt or 0), 2)
+            amount = round(float(amt or 0), 2)
+            if amount == 0 and (rejected or zero_conflicts):
+                continue
+            cash[c] = amount
             cash_set[c] = cash[c]
 
-    return {"holdings": holdings, "cash": cash}, {
+    summary: Dict[str, Any] = {
         "added_holdings": [h["symbol"] for h in additions],
         "added_rows": [{k: h[k] for k in ("symbol", "kind", "units", "avg_cost", "cost_currency")}
                        for h in additions],
@@ -323,6 +380,15 @@ def _plan_import(portfolio: Any, parsed: Dict[str, Any]) -> tuple[Dict[str, Any]
         "cash_set": cash_set,
         "cash_skipped": cash_skipped,
     }
+    if zero_conflicts:
+        summary["skipped_zero_units"] = zero_conflicts
+    if (rejected or zero_conflicts) and not additions and not cash_set:
+        summary["status"] = "validation_failed"
+    return {"holdings": holdings, "cash": cash}, summary
+
+
+class _NothingToBook(Exception):
+    """Abort the locked transaction so a failed import doesn't consume its retry key."""
 
 
 def commit_parsed(
@@ -333,14 +399,24 @@ def commit_parsed(
     Existing holdings and positive cash balances are preserved. Legacy CLI and REST callers
     still receive gold row rejections and can commit the remaining rows.
     """
+    rows, rejected = importable_holdings(parsed.get("holdings") or [])
+    parsed = {**parsed, "holdings": rows}
+    # Reject an amount-only batch before opening a write transaction or consuming a retry key.
+    if not rows and rejected and not parsed.get("cash"):
+        _, summary = _plan_import({}, parsed, rejected)
+        return summary
     if dry_run:
-        _, summary = _plan_import(pm.portfolio, parsed)
+        _, summary = _plan_import(pm.portfolio, parsed, rejected)
         return summary
     transaction = pm._ledger_tx(idempotency_key) if idempotency_key else pm.with_portfolio_tx()
     try:
         with transaction as portfolio:
-            updates, summary = _plan_import(portfolio, parsed)
+            updates, summary = _plan_import(portfolio, parsed, rejected)
+            if summary.get("status") == "validation_failed":
+                raise _NothingToBook
             portfolio.update(**updates)
+    except _NothingToBook:
+        return summary
     except _DuplicateKey:
         return _duplicate(idempotency_key)
     pm._reload()
@@ -363,7 +439,12 @@ class _ImportRow(BaseModel):
     channel: str | None = None
     display_name: str | None = None
 
-    @field_validator("units", "avg_cost", mode="before")
+    @field_validator("units", mode="before")
+    @classmethod
+    def _check_units(cls, value: Any) -> float:
+        return _positive_units(value)
+
+    @field_validator("avg_cost", mode="before")
     @classmethod
     def _check_number(cls, value: Any) -> Any:
         if isinstance(value, bool):

@@ -60,6 +60,7 @@ def cmd_doctor(_: argparse.Namespace) -> None:
 from openinvest.services.holdings_import import (  # noqa: E402
     _HOLDINGS_PARSE_SYSTEM_PROMPT,
     _parse_holdings_with_llm,
+    importable_holdings,
     require_holdings_consent,
     holdings_origin,
 )
@@ -82,8 +83,7 @@ def _write_v2_portfolio(
     fresh=True：portfolio.md 不是要保护的真实数据（init 前不存在，或 --force 时仍是 init 兜底），
     由 cmd_init 判定，见 _untouched_init_fallback。fresh 只跳过拒绝，不跳过备份。
 
-    返回 ``rejected_holdings: {symbol: 原因}``：黄金（GC=F）必须 CNY/克（同 buy / import 的
-    gold_booking），不合规的行不写、不影响其他行，也不让 init 整体失败（#501）。
+    返回 ``rejected_holdings: {symbol: 原因}``。缺失有效数量或黄金计价不合规的行不写入。
     """
     store = MemoryStore()
     # 先备份（不论 fresh 与否）：任何覆盖/拒绝前现有 portfolio.md 都留一份，事故可恢复
@@ -112,7 +112,7 @@ def _write_v2_portfolio(
         "cash": {k: float(v) for k, v in cash.items() if v},
         "holdings": [],
     }
-    rejected: Dict[str, str] = {}
+    holdings, rejected = importable_holdings(holdings)
     for h in holdings:
         sym = canonical_symbol(str(h.get("symbol") or ""), h.get("kind"))   # A 股裸码补 .SS / .SZ
         if not sym:
@@ -120,7 +120,7 @@ def _write_v2_portfolio(
         row = {
             "symbol": sym,
             "kind": str(h.get("kind") or "other"),
-            "units": float(h.get("units", 0) or 0),
+            "units": h["units"],
             "unit_label": str(h.get("unit_label") or ""),
             "avg_cost": float(h.get("avg_cost", 0) or 0),
             "cost_currency": str(h.get("cost_currency") or "CNY").upper(),
@@ -131,9 +131,16 @@ def _write_v2_portfolio(
             # 没给单位按克（同 buy 的默认单位语义、同 import 的 normalizer 默认值）；给了 oz / 盎司才拒
             row.update(gold_booking(sym, row["cost_currency"], row["unit_label"] or "克", None, existing=True) or {})
         except ValueError as e:
-            rejected[sym] = str(e)   # existing=True：示例是 --existing-position，照抄不扣现金
+            rejected[sym if sym not in rejected else f"row {len(rejected) + 1}"] = str(e)
             continue
         portfolio_data["holdings"].append(row)
+
+    if rejected and not portfolio_data["holdings"] and not any(portfolio_data["cash"].values()):
+        return rejected  # An invalid retry must not erase the previous cash-only ledger.
+    if fresh and current_path.exists() and portfolio_data["holdings"]:
+        # A corrected position can be supplied on its own after cash was booked by init.
+        previous_cash = (store.read("portfolio") or {}).get("cash") or {}
+        portfolio_data["cash"] = {**previous_cash, **portfolio_data["cash"]}
 
     body_lines = ["# 当前持仓", ""]
     body_lines.append("## 现金")
@@ -363,6 +370,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     holdings_parse_note: str = ""
     _v2_write_error = ""
     _v2_written = False
+    _holdings_count = 0
     _parse_failed = False
     _rejected: Dict[str, str] = {}
 
@@ -421,20 +429,21 @@ def cmd_init(args: argparse.Namespace) -> None:
 
     if holdings_v2 and (holdings_v2.get("cash") or holdings_v2.get("holdings")):
         try:
-            _rejected = _write_v2_portfolio(
-                holdings_v2.get("cash", {}) or {},
-                holdings_v2.get("holdings", []) or [],
-                fresh=_portfolio_fresh,
-            )
-            _v2_written = True
-            holdings_parse_note = (holdings_parse_note or "v2 written") + "; portfolio.md overwritten with v2 schema"
+            rows = holdings_v2.get("holdings") or []
+            cash = holdings_v2.get("cash") or {}
+            _rejected = _write_v2_portfolio(cash, rows, fresh=_portfolio_fresh)
+            _holdings_count = len(rows) - len(_rejected)
+            _v2_written = bool(_holdings_count or not _rejected or any(float(v or 0) for v in cash.values()))
+            if _v2_written:
+                holdings_parse_note = (holdings_parse_note or "v2 written") + "; portfolio.md overwritten with v2 schema"
+            else:
+                holdings_parse_note = (holdings_parse_note + "; " if holdings_parse_note else "") + "portfolio unchanged"
         except Exception as exc:  # noqa: BLE001 不阻塞
             _v2_write_error = str(exc)
             holdings_parse_note += f"; v2 write failed: {exc!s}"
-    # 写失败时 parsed holdings 只是预览，不能让 agent 当成已入账读给用户确认
-    _holdings_written = len(holdings_v2.get("holdings") or []) > len(_rejected) and not _v2_write_error   # 被拒的不算写入
-    # 场外基金净值源全挂 → 0 份入账；点名写进 note，否则 agent 只看到 "parsed via LLM"
-    _fund_warnings = list(holdings_v2.get("warnings") or []) if _holdings_written else []
+    # 未能换算份额时，即使所有持仓被拒，也应提示用户核对。
+    _holdings_written = _holdings_count > 0
+    _fund_warnings = list(holdings_v2.get("warnings") or []) if _v2_written or _rejected else []
     if _fund_warnings:
         holdings_parse_note += "; " + "; ".join(_fund_warnings)
     _holdings_desc_given_no_key = (
@@ -527,12 +536,6 @@ def cmd_init(args: argparse.Namespace) -> None:
             f"字段给他听，连同{_cash_text}）。" + _fix + "；别重跑 `init --force`（持仓已存在，会被拒绝）。"
             "确认无误后，调 `run.sh status` 验证持仓显示正确。"
         )
-        if _fund_warnings:
-            next_step_text = (
-                f"**{len(_fund_warnings)} 只场外基金没换算成份额，按 0 份入账、市值显示 0**"
-                "（holdings_parse_note 里 `fund not converted` 逐只点名 + 补救命令）。先告诉用户这一点。"
-                + next_step_text
-            )
     elif final_checks_status == "completed_full":
         # 完整 onboarding 完成
         next_step_text = (
@@ -567,7 +570,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         "migrate_stderr": result.stderr[-500:] if result.stderr else "",
         "migrate_returncode": result.returncode,
         "holdings_parse_note": holdings_parse_note or "no holdings_description provided",
-        "holdings_count": len((holdings_v2 or {}).get("holdings", [])) - len(_rejected),   # 实际写入的行数
+        "holdings_count": _holdings_count,
         "parsed_holdings_for_user_review": (
             # 把 LLM 解析出来的 holdings 原样回放给 agent，让 agent 把它读给用户确认
             # 一遍："我理解你持有：A 3000 股 4.2 元、B 5 万现金。对吗？"——避免

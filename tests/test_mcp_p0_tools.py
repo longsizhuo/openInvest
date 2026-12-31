@@ -476,6 +476,50 @@ def test_import_previews_and_applies_new_holdings_without_overwriting(rpc):
     assert store.read_history() == []
 
 
+@pytest.mark.parametrize("input_rows", [
+    {"rows": [{"symbol": "GOOD", "units": 0.125}, {"symbol": "BAD", "units": 0}]},
+    {"csv_text": "symbol,units\nGOOD,0.125\nBAD,0.00\n"},
+])
+def test_import_zero_units_rejects_batch_and_allows_correction(input_rows):
+    store = _ledger(cash={"CNY": 91})
+    original = store.path_of("portfolio").read_bytes()
+    for dry_run in (True, False):
+        failed = tools.import_holdings(**input_rows, dry_run=dry_run, idempotency_key="qty-test")
+        assert failed["status"] == "validation_failed" and not failed["committed"]
+        assert failed["errors"][0]["row"] == 2 and failed["errors"][0]["field"] == "units"
+        assert store.path_of("portfolio").read_bytes() == original
+    ok = tools.import_holdings(rows=[{"symbol": "BAD", "units": 2}], dry_run=False, idempotency_key="qty-test")
+    assert ok["committed"] and ok["added_holdings"] == ["BAD"]
+    assert PortfolioManager().cash_amount("CNY") == 91
+
+
+def test_import_reports_existing_zero_without_overwriting_or_consuming_key():
+    store = _ledger(_holding("510300", kind="etf", units=0), cash={"CNY": 123})
+    original = store.path_of("portfolio").read_bytes()
+    for dry_run in (True, False):
+        result = tools.import_holdings(rows=[{"symbol": "510300.SS", "units": 25}],
+                                       dry_run=dry_run, idempotency_key="retry-after-conflict")
+        assert result["status"] == "validation_failed" and not result["committed"]
+        assert result["skipped_zero_units"] == ["510300.SS"]
+        assert store.path_of("portfolio").read_bytes() == original
+    assert store.read_history() == []
+
+
+def test_import_preserves_watch_and_unsettled_fund_order(monkeypatch):
+    from openinvest.utils import eastmoney_fund
+
+    monkeypatch.setattr(eastmoney_fund, "fetch_fund_profile", lambda *a, **kw: {"基金类型": "混合型-偏股"})
+    store = _ledger(_holding("AAA", units=0, is_tracking_only=True), cash={"CNY": 900})
+    pm = PortfolioManager(store)
+    pending = pm.place_fund_order("123456", 500, "CNY", order_ts="2026-01-05T10:00:00")
+    assert pending["status"] == "ok" and pm.cash_amount("CNY") == 400
+    raw, history = store.path_of("portfolio").read_bytes(), store.read_history()
+    result = tools.import_holdings(rows=[{"symbol": "AAA", "units": 4},
+                                         {"symbol": "FUND:123456", "units": 25}], dry_run=False)
+    assert not result["committed"] and result["skipped_zero_units"] == ["AAA", "FUND:123456"]
+    assert store.path_of("portfolio").read_bytes() == raw and store.read_history() == history
+
+
 def test_import_literal_csv_reuses_kind_and_gold_booking():
     _ledger()
     text = '\ufeffSymbol,units,avg_cost,cost_currency,unit_label,display_name\r\ngc=f,2,900,cny,g,"Gold, retail"\r\n'

@@ -86,3 +86,54 @@ def test_init_denies_before_writes_even_with_existing_key(tmp_path, monkeypatch,
     assert "--allow-llm-origin" in capfd.readouterr().out
     assert (tmp_path / ".env").read_text() == original
     assert not (tmp_path / "user_profile.json").exists()
+
+
+
+def _amount_only(monkeypatch):
+    monkeypatch.setattr(llm, "get_llm_config_safe",
+                        lambda: ("fixture", "https://example.invalid/v1", "test", "test"))
+    monkeypatch.setattr(service, "_parse_holdings_with_llm", lambda text, **unused: {
+        "cash": {}, "holdings": [{"symbol": "510300", "kind": "etf", "market_value": 10000}],
+    })
+
+
+@pytest.mark.parametrize("commit", [False, True])
+def test_web_amount_only_does_not_claim_commit(monkeypatch, commit):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from openinvest.connectors.web_api.routers import holdings_write
+
+    _amount_only(monkeypatch)
+    app = FastAPI()
+    app.include_router(holdings_write.router)
+    # No ledger method may be called for an unbookable holdings-only batch.
+    app.dependency_overrides[holdings_write.get_pm] = lambda: object()
+    result = TestClient(app).post("/api/holdings/import", json={
+        "content": "synthetic", "commit": commit, "allow_llm_origin": "https://example.invalid",
+    })
+    assert result.status_code == 200
+    reply = result.json()
+    assert not reply["committed"]
+    assert "510300.SS" in reply["parsed"]["rejected_holdings"]
+    if commit:
+        assert reply["summary"]["added_rows"] == []
+        assert reply["summary"]["rejected_holdings"] == reply["parsed"]["rejected_holdings"]
+
+
+@pytest.mark.parametrize("commit", [False, True])
+def test_cli_amount_only_does_not_claim_commit(monkeypatch, capfd, commit):
+    from openinvest.skill_cmds import portfolio_cmds
+
+    _amount_only(monkeypatch)
+    monkeypatch.setattr(portfolio_cmds, "_resolve_pm", lambda: object())
+    argv = ["import", "--text", "sample", "--allow-llm-origin", "https://example.invalid"]
+    if commit:
+        argv.append("--commit")
+    args = build_parser().parse_args(argv)
+    args.func(args)
+    result = json.loads(capfd.readouterr().out)
+    assert not result["committed"]
+    assert "510300.SS" in result["parsed"]["rejected_holdings"]
+    if commit:
+        assert result["status"] == "validation_failed"
+        assert result["summary"]["added_rows"] == []

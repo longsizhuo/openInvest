@@ -222,7 +222,10 @@ def cmd_import_holdings(args: argparse.Namespace) -> None:
     out = {"status": "ok", "parsed": parsed, "committed": False}
     if args.commit:
         out["summary"] = commit_parsed(_resolve_pm(), parsed)
-        out["committed"] = True
+        if out["summary"].get("status") == "validation_failed":
+            out["status"] = "validation_failed"
+        else:
+            out["committed"] = True
     _print_json(out)
 
 
