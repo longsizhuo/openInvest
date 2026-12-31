@@ -6,6 +6,8 @@ jobs/price_sentinel（判触发）和 services/skill_views（status 显示距离
 """
 from __future__ import annotations
 
+from datetime import timedelta, timezone
+from decimal import Decimal
 import logging
 import math
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -15,6 +17,7 @@ from openinvest.calc.price_alerts import evaluate
 log = logging.getLogger(__name__)
 
 _DAY_RULES = ("day_drop_pct", "day_rise_pct")
+_COST_RULE = "drawdown_from_cost_pct"
 
 
 def fetch_quote(symbol: str, holding: Optional[Dict[str, Any]] = None):
@@ -25,6 +28,66 @@ def fetch_quote(symbol: str, holding: Optional[Dict[str, Any]] = None):
 
     h = holding or {"symbol": symbol}
     return get_quote({**h, "proxy_kind": "gold_cny_per_gram"} if holding and _is_gold_gram(h) else h)
+
+
+def _bank_user_alert_quote(store, symbol, alerts, now):
+    """Use one approved bank posting, and the approved previous session for day rules."""
+    from openinvest.services.review_plans import load_approved_native_bank_quote
+    from openinvest.utils.market_observation import utc_time
+    from openinvest.utils.quotes import QuoteSnapshot
+
+    raw = load_approved_native_bank_quote(store, symbol, now=now)
+    stamp = utc_time(raw["observed_at"])
+    session = stamp.astimezone(timezone(timedelta(hours=8))).date()
+    midpoint = float((Decimal(str(raw["bid"])) + Decimal(str(raw["ask"]))) / 2)
+    extra = {"day_change_source_qualified": False}
+    tape_id = None
+    if any(alerts.get(rule) is not None for rule in _DAY_RULES):
+        from openinvest.core.runner.loaders import load_committee_history
+
+        tape = load_committee_history(symbol, "5d", store, fetch=None, as_of=now, include_live_quote=False)
+        if not tape.empty:
+            prior = tape[tape.index.date < session]
+            if not prior.empty:
+                extra = {"day_change_pct": (midpoint / float(prior["Close"].iloc[-1]) - 1) * 100,
+                         "day_change_source_qualified": True}
+                tape_id = tape.attrs["native_bank_tape_id"]
+    source = {"symbol": symbol, "provider_symbol": symbol, "currency": "CNY", "quote_fresh": True,
+              "quote_asof": raw["observed_at"], "received_at": raw["received_at"]}
+    quote = QuoteSnapshot(symbol=symbol, price=midpoint, currency="CNY", unit="g", extra=extra,
+                          last_updated=session.isoformat(), price_basis="native_bank_bid_ask_midpoint",
+                          observed_at=raw["observed_at"], is_reference=False, source_observation=source)
+    return quote, raw, tape_id
+
+
+def evaluate_bank_alerts(store, alerts, holding, *, cost_qualification=None, ledger_domain=None, now=None):
+    """Return bank alert results and their public input posting, separate from portfolio marks."""
+    from openinvest.calc.position_scenarios import canonical_unit
+    from openinvest.services.ledger_evidence import valuation_unit_mapping
+    from openinvest.services.review_plans import _BANK_GOLD_SYMBOL
+    from openinvest.utils.market_observation import observation_now
+
+    from openinvest.services.review_plans import NativeBankQuoteUnavailable
+
+    symbol = _BANK_GOLD_SYMBOL
+    try:
+        quote, raw, tape_id = _bank_user_alert_quote(store, symbol, alerts, now or observation_now())
+    except (FileNotFoundError, NativeBankQuoteUnavailable):
+        results = evaluate_symbol(symbol, alerts, holding, price=None, extra={"day_change_source_qualified": False})
+        return None, None, None, results
+
+    price_rules = {key: value for key, value in alerts.items() if key != _COST_RULE}
+    results = evaluate_symbol(symbol, price_rules, holding, price=quote.price,
+                              extra=quote.extra, last_updated=quote.last_updated)
+    if alerts.get(_COST_RULE) is not None:
+        native_cost = (holding and ledger_domain in ("client_reported", "broker_live")
+                       and str(holding.get("symbol") or "").upper() == symbol
+                       and canonical_unit(holding.get("unit_label")) == "g"
+                       and valuation_unit_mapping(holding)[0])
+        results += evaluate_symbol(symbol, {_COST_RULE: alerts[_COST_RULE]}, holding, price=raw["bid"],
+                                   cost_qualification=cost_qualification if native_cost else None,
+                                   native_quote_qualified=True, quote_currency=quote.currency)
+    return quote, raw, tape_id, results
 
 
 def _day_change(

@@ -111,7 +111,7 @@ def admit(
     return admitted, {"last": last, "runs": runs + [iso] * len(admitted)}
 
 
-def reserve_analysis(store, candidates, *, now, revisions=(),reservation_key=None):
+def reserve_analysis(store, candidates, *, now, revisions=(), reservation_key=None, reclaimable=False):
     """One cost budget for news and price observations; denial is deferral."""
     from openinvest.core.config import load_config
     cfg=load_config(_force_reload=True).event
@@ -124,9 +124,47 @@ def reserve_analysis(store, candidates, *, now, revisions=(),reservation_key=Non
                              revisions=set(revisions))
         if reservation_key and admitted:
             requests[reservation_key]={"admitted":admitted,"reserved_at":now.isoformat()}
+            if reclaimable:
+                previous = current.get("last") if isinstance(current, dict) else None
+                previous = previous if isinstance(previous, dict) else {}
+                requests[reservation_key]["previous_last"] = {symbol: previous.get(symbol) for symbol in admitted}
+                for symbol in admitted:
+                    state["last"][symbol]["reservation_key"] = reservation_key
         if requests:state["requests"]=requests
         return state,admitted
     return store.state_update(_STATE_NAME,reserve)
+
+
+def release_unsubmitted_analysis(store, reservation_key):
+    """Release an explicitly reclaimable ticket after proving no task was submitted."""
+    def release(current):
+        if not isinstance(current, dict):
+            return current, False
+        requests = dict(current.get("requests", {}))
+        request = requests.get(reservation_key)
+        if not isinstance(request, dict) or "previous_last" not in request:
+            return current, False
+        admitted = request["admitted"]
+        stamp = datetime.fromisoformat(request["reserved_at"]).isoformat(timespec="seconds")
+        runs = list(current.get("runs", []))
+        if runs.count(stamp) < len(admitted):
+            return current, False
+        for _ in admitted:
+            runs.remove(stamp)
+        last = dict(current.get("last", {}))
+        del requests[reservation_key]
+        for symbol in admitted:
+            latest = last.get(symbol)
+            if isinstance(latest, dict) and latest.get("reservation_key") == reservation_key:
+                previous = request["previous_last"].get(symbol)
+                owner = previous.get("reservation_key") if isinstance(previous, dict) else None
+                if previous is None or (owner is not None and owner not in requests):
+                    last.pop(symbol, None)
+                else:
+                    last[symbol] = previous
+        return {**current, "requests": requests, "last": last, "runs": runs}, True
+
+    return store.state_update(_STATE_NAME, release)
 
 
 def analysis_budget_status(store, candidates, *, now, revisions=()):
@@ -176,7 +214,8 @@ def _target_symbols() -> List[str]:
     except Exception as e:
         log.warning(f"PortfolioManager 不可用，事件触发不跑委员会: {e}")
         return []
-    return [a.get("symbol") for a in (pm.strategy.get("target_assets") or []) if a.get("symbol")]
+    from openinvest.services.analysis_targets import eligible_assets
+    return [a["symbol"] for a in eligible_assets(pm.store, pm.strategy) if a.get("symbol")]
 
 
 def _holdings_snapshot(symbols: List[str]) -> Dict[str, Dict[str, Any]]:
@@ -229,7 +268,8 @@ def _holdings_snapshot(symbols: List[str]) -> Dict[str, Dict[str, Any]]:
     return snap
 
 
-def _trigger_committee(symbols: List[str], event_ids: List[str]) -> Optional[str]:
+def _trigger_committee(symbols: List[str], event_ids: List[str], *,
+                       source_request_id: Optional[str] = None) -> Optional[str]:
     """触发委员会重跑，返回 task_id。
 
     backend 模式：调本机 web_api /api/committee/run（走 run_committee_session，后端调模型）。
@@ -240,6 +280,8 @@ def _trigger_committee(symbols: List[str], event_ids: List[str]) -> Optional[str
         return None
     from openinvest.utils.llm import reasoning_by_agent
     if reasoning_by_agent():
+        if source_request_id is not None:
+            return f"queued:{source_request_id}"
         from openinvest.services.agent_queue import enqueue_committee
         return enqueue_committee(symbols, event_ids,
                                  reason=f"event_ids={','.join(event_ids[:4])}")
@@ -249,23 +291,31 @@ def _trigger_committee(symbols: List[str], event_ids: List[str]) -> Optional[str
     # hub 开了 INVEST_API_TOKEN 时 loopback 也要带（#106 起 token 全域强制）
     _tok = os.getenv("INVEST_API_TOKEN", "").strip()
     headers = {"Authorization": f"Bearer {_tok}"} if _tok else {}
+    body = {
+        "symbols": symbols,
+        "max_debate_rounds": load_config().event.max_rounds,
+        "note": f"triggered by event_trigger event_ids={','.join(event_ids[:4])}",
+        "event_ids": event_ids,
+    }
+    if source_request_id is not None:
+        body["source_request_id"] = source_request_id
     try:
-        r = requests.post(
-            f"{base.rstrip('/')}/api/committee/run",
-            headers=headers,
-            json={
-                "symbols": symbols,
-                "max_debate_rounds": load_config().event.max_rounds,
-                "note": f"triggered by event_trigger event_ids={','.join(event_ids[:4])}",
-                "event_ids": event_ids,
-            },
-            timeout=10,
+        response = requests.post(
+            f"{base.rstrip('/')}/api/committee/run", headers=headers, json=body, timeout=10
         )
-        r.raise_for_status()
-        return r.json().get("task_id")
-    except Exception as e:
-        log.warning(f"trigger committee 失败: {type(e).__name__}: {e}")
+        response.raise_for_status()
+    except (requests.Timeout, requests.ConnectionError, requests.HTTPError) as error:
+        log.warning(
+            "committee dispatch unconfirmed",
+            extra={"operation": "committee_dispatch", "error_type": type(error).__name__,
+                   "source_request_id": source_request_id},
+        )
         return None
+
+    task_id = response.json()["task_id"]
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("committee response requires a nonempty task_id")
+    return task_id
 
 
 # ---------- 主流程 ----------
@@ -303,16 +353,32 @@ def trigger_for_new_events(
         watched = _watched_symbols()
     # A reference may affect several watched instruments. Its quote is not an
     # executable quote for those instruments; only its information is routed.
-    from openinvest.services.symbol_map import proxy_symbols_for
+    from openinvest.services.symbol_map import news_symbols_for
     canonical={}
     for symbol in watched:
-        for reference in proxy_symbols_for(symbol):
+        for reference in news_symbols_for(symbol):
             canonical.setdefault(reference.lower(),set()).add(symbol)
 
     triggerable: List[Dict[str, Any]] = []
     sev_by_sym: Dict[str, int] = {}  # 本批每个命中 symbol 的最高 severity（越级 / 额度排序用）
     revisions=set()
+    from openinvest.core.memory_store import MemoryStore
+    from openinvest.services.analysis_targets import record_candidates
+    from openinvest.services.notification_outbox import NotificationOutbox
+    ms = None if dry_run else MemoryStore()
+    now = datetime.now(timezone.utc)
+    targets = set(() if dry_run else _target_symbols() if targets is None else targets)
+    candidate_box = None
     for ev in new_events:
+        if not dry_run and is_triggerable(ev, canonical.keys(), "low"):
+            if candidate_box is None:
+                candidate_box = NotificationOutbox(ms)
+            subjects = set(ev.get("affected_symbols") or []) | set((ev.get("revision_previous") or {}).get("affected_symbols") or [])
+            affected_assets = {s for subject in subjects for s in canonical.get(subject.lower(), [])}
+            severity_ok = is_triggerable(ev, canonical.keys(), cfg.min_severity)
+            statuses = {s: ("unauthorized" if not cfg.enabled or s not in targets else
+                            "authorized" if severity_ok else "below_severity") for s in affected_assets}
+            record_candidates(candidate_box, ev, statuses, now=now, recall_days=cfg.rag_window_days)
         if not is_triggerable(ev, canonical.keys(), cfg.min_severity):
             continue
         route_symbols=list(dict.fromkeys((ev.get("affected_symbols") or [])+(ev.get("revision_previous") or {}).get("affected_symbols",[])))
@@ -332,24 +398,29 @@ def trigger_for_new_events(
     if not triggerable or dry_run:
         return out
 
-    # 只在持仓、不在 target_assets 的标的：session 会拒跑 → 不占冷却/额度、不 POST（报警照发）
-    targets = set(_target_symbols() if targets is None else targets)
-    runnable = [s for s in affected if s in targets]
+    # Only watched assets or explicitly authorized and verified holdings can spend analysis budget.
+    runnable = [s for s in affected if s in targets and cfg.enabled]
+    for event in triggerable:
+        symbols = sorted({c for subject in event["affected_symbols"] for c in canonical.get(subject.lower(), [])})
+        authorized = [s for s in symbols if s in runnable]
+        event["analysis_candidate"] = {"symbols":symbols,"authorized_symbols":authorized,
+                                       "eligibility":"authorized" if authorized else "observation_only"}
     if set(affected) - targets:
-        log.info(f"[event_trigger] 不在 target_assets，不跑委员会: {sorted(set(affected) - targets)}")
+        log.info("Observation-only symbols outside automatic analysis scope: %s", sorted(set(affected) - targets))
 
-    from openinvest.core.memory_store import MemoryStore
-    from openinvest.services.notification_outbox import NotificationOutbox
     from openinvest.services.analysis_dispatch import dispatch_followups
-    ms=MemoryStore();now=datetime.now(timezone.utc)
     risk=any(e.get("stance")=="risk" or (e.get("revision_previous") or {}).get("stance")=="risk" for e in triggerable)
     # Persist every cause before analysis or network delivery. A consumed cost
     # budget leaves a durable pending request, rather than discarding the event.
     spec={"symbols":runnable,"event_ids":[e["event_id"] for e in triggerable],
           "severity_by_symbol":sev_by_sym,"revisions":sorted(revisions),
           "event_symbols":{e["event_id"]:sorted({c for s in e["affected_symbols"] for c in canonical.get(s.lower(),set())}) for e in triggerable}}
+    high_opportunity = any(
+        e.get("stance") == "opportunity" and e.get("severity") == "high" and e.get("_version_id")
+        for e in triggerable)
+    options = {"opportunity_review": True} if high_opportunity else {}
     receipt=send_event_alert_receipt(triggerable,risk_alert=risk,store=ms,now=now,
-                                     followup=spec if runnable else None)
+                                     followup=spec if runnable else None, **options)
     out["notification_id"]=receipt["notification_id"]
     results=dispatch_followups(NotificationOutbox(ms),now=now,only_id=receipt["notification_id"],event_store=store)
     if results:

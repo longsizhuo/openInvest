@@ -654,38 +654,7 @@ def get_path_profile(
                 "uncond_windows": ov_u,
             }
 
-    sw = shape_window
-    cols = [f"fwd_{sw}", f"min_{sw}", f"tmin_{sw}", f"max_{sw}", f"tmax_{sw}",
-            f"persist_{sw}", f"wdays_{sw}", "atr_pct"]
-    if all(c in sub.columns for c in cols):
-        s = sub.dropna(subset=cols)
-        if not s.empty:
-            end = s[f"fwd_{sw}"] * 100
-            dip = s[f"min_{sw}"] * 100
-            pop = s[f"max_{sw}"] * 100
-            dipped = dip <= -s["atr_pct"]   # 回踩 ≥1×当日ATR = 给过显著低吸点
-            popped = pop >= s["atr_pct"]    # 冲高 ≥1×当日ATR = 给过显著高卖点
-            up = end > 0
-            n = len(s)
-            out["shape"] = {
-                "probability_event":"historical_joint_path_shape",
-                "window": sw,
-                "n": n,
-                "effective_n": max(1, n // int(sw.rstrip("d"))),
-                # 四类完备：up 支按 dipped 拆，¬up 支按 popped 拆
-                "pct_dip_then_up": round(float((dipped & up).mean()), 4),
-                "pct_up_no_dip": round(float((~dipped & up).mean()), 4),
-                "pct_pop_then_down": round(float((popped & ~up).mean()), 4),
-                "pct_down_no_pop": round(float((~popped & ~up).mean()), 4),
-                "dip_median_pct": round(float(dip.median()), 2),
-                "dip_p25_pct": round(float(dip.quantile(0.25)), 2),
-                "days_to_trough_median": int(s[f"tmin_{sw}"].median()),
-                "pop_median_pct": round(float(pop.median()), 2),
-                "pop_p75_pct": round(float(pop.quantile(0.75)), 2),
-                "days_to_peak_median": int(s[f"tmax_{sw}"].median()),
-                "regime_persist_median_days": int(s[f"persist_{sw}"].median()),
-                "window_median_days": int(s[f"wdays_{sw}"].median()),
-            }
+    out["shape"] = summarize_path_shape(sub, shape_window)
     import hashlib,importlib
     from openinvest.core.config import load_config
     algorithm=hashlib.sha256(Path(__file__).read_bytes())

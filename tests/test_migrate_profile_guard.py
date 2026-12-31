@@ -54,6 +54,24 @@ def test_first_time_migration_succeeds(_isolated_root):
     assert store.read("portfolio") is not None
 
 
+def test_first_time_migration_only_describes_imported_preferences_and_limits(_isolated_root):
+    from openinvest import migrate_profile as mp
+    from openinvest.core.memory_store import MemoryStore
+
+    _write_profile(mp.PROFILE_PATH, risk_tolerance="Conservative", investment_strategy={
+        "target_allocation_stock": 0.4, "target_allocation_cash": 0.6,
+        "max_single_invest_cny": 2400,
+    })
+    mp.main()
+    store = MemoryStore(root=_isolated_root / "memory")
+    strategy, user = store.read("strategy"), store.read("user")
+    assert strategy.get("max_single_invest_cny") == 2400
+    assert "¥2,400" in strategy.body and "40%" in strategy.body and "60%" in strategy.body
+    assert user.get("risk_tolerance") == "Conservative" and "Conservative" in user.body
+    assert "macro_score" not in strategy.body and "RSI" not in strategy.body
+    assert "单次最多" not in user.body
+
+
 def test_rerun_without_force_refuses_and_preserves_data(_isolated_root):
     """已经跑过一次（memory/*.md 已存在）→ 再跑必须拒绝，现有数据原样保留。"""
     from openinvest import migrate_profile as mp

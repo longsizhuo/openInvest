@@ -10,8 +10,7 @@
 
 Auto offset 推断：
 - 每次用户在 NapCat 报当日实际买入克价 → 反算 offset_pct 写回 strategy.md
-- 这样不用手动维护各家银行（浙商 / 工行 / 招行 / 建行 / 华安 ETF 等）的点差，
-  系统自动学习用户实际渠道的溢价
+- 报价仅作为当次校准样本，用于更新该渠道估值的配置偏移
 """
 from __future__ import annotations
 
@@ -27,8 +26,14 @@ import math
 from openinvest.calc.gold import (  # noqa: F401
     GOLD_OZ_PER_GRAM,
     GoldPriceSnapshot as _GoldPriceSnapshot,
+    format_gold_report,
 )
 from openinvest.utils.market_observation import history_observation, provider_metadata, observation_now
+
+
+# Yahoo chart values can reflect a single-precision representation of the
+# regular-market metadata value. Allow that rounding, not a new market tick.
+GOLD_QUOTE_REL_TOL = 1e-7
 
 
 @dataclass
@@ -39,16 +44,18 @@ class GoldPriceSnapshot(_GoldPriceSnapshot):
     source_observation: dict = field(default_factory=dict)
 
 
-def format_gold_report(snap):
-    """A futures/FX calculation is neither a London spot nor a bank quotation."""
-    return (f"--- GOLD PRICE REFERENCE ---\n"
-        f"COMEX 黄金期货参考 (GC=F): {snap.gold_usd_per_oz:.2f} USD/oz\n"
-        f"USD/CNY参考: {snap.usdcny_rate:.4f}\n"
-        f"期货×汇率换算参考: ¥{snap.spot_cny_per_gram:.2f}/g\n"
-        f"渠道点差估算 (offset {snap.offset_pct:.2%}): ¥{snap.bank_cny_per_gram:.2f}/g\n"
-        f"期货asof: {getattr(snap,'gold_asof',None) or 'unknown'}; "
-        f"汇率asof: {getattr(snap,'fx_asof',None) or 'unknown'}\n"
-        "非银行牌价或成交报价；换月、渠道点差及两腿不同步的影响未独立核验。")
+def _bind_reported_leg(source, metadata, *, symbol, quote_unit, bar_price):
+    reported = metadata.get("regularMarketPrice")
+    # Date agreement alone cannot bind the latest Close to the provider's quote clock.
+    try:
+        price = float(reported) if type(reported) in (int, float) else None
+    except OverflowError:
+        price = None
+    witnessed = (price is not None and 0 < price < math.inf
+                 and math.isclose(price, bar_price, rel_tol=GOLD_QUOTE_REL_TOL))
+    return {**source, "symbol": symbol, "quote_unit": quote_unit, "price": bar_price,
+            "provider_quote_price": price if witnessed else None,
+            "latest_price_observed": witnessed and source["quote_fresh"]}
 
 
 def _get_db_fallback_snapshot(offset_pct: float) -> Optional[GoldPriceSnapshot]:
@@ -109,8 +116,8 @@ def _cache_bars(store, symbol: str, df) -> None:
 def get_gold_snapshot(offset_pct: float = 0.015) -> Optional[GoldPriceSnapshot]:
     """取得期货/汇率参考，保留各腿时间；不能把换算值当银行报价。
 
-    offset_pct: 银行积存金/纸黄金渠道点差（默认 1.5%，由 strategy.md 的 auto
-                推断值覆盖；用 /gold_offset 命令报当日实际买入克价让系统学习）
+    offset_pct: 渠道估值的配置偏移（默认 1.5%，可由 strategy.md 的推断值覆盖）。
+                /gold_offset 接受用户提供的一次买入克价作为校准样本。
 
     数据通路（audit algo M7 加了 DB 兜底）：
     1. 主：yfinance GC=F + USDCNY=X 实时 → 按 bar 日期写 DB cache → 返回 fresh snapshot
@@ -139,6 +146,8 @@ def get_gold_snapshot(offset_pct: float = 0.015) -> Optional[GoldPriceSnapshot]:
         gold_source = history_observation(gold_df, metadata=gold_meta, now=observed_at,received_at=gold_received_at)
         fx_source = history_observation(usdcny_df, metadata=fx_meta,
                                         price_basis='fx_rate', now=observed_at,received_at=fx_received_at)
+        gold_source = _bind_reported_leg(gold_source, gold_meta, symbol="GC=F", quote_unit="USD/oz", bar_price=gold_usd)
+        fx_source = _bind_reported_leg(fx_source, fx_meta, symbol="USDCNY=X", quote_unit="CNY/USD", bar_price=usdcny)
     except Exception as e:
         print(f"⚠️ 黄金 yfinance 拉取失败 ({e})，尝试 DB 兜底")
         return _get_db_fallback_snapshot(offset_pct)

@@ -20,6 +20,8 @@ import openinvest.jobs.daily_report as daily_report_mod
 @pytest.fixture
 def mock_pm(monkeypatch):
     """Stub PortfolioManager 让 run() 进到价格采集 + abort 决策阶段"""
+    import pandas as pd
+    monkeypatch.setattr(daily_report_mod, "get_history_data", lambda *_: pd.DataFrame())
     fake_pm = MagicMock()
     fake_pm.strategy = {
         "target_assets": [
@@ -154,3 +156,72 @@ def test_abort_path_has_no_full_report_even_when_requested(mock_pm, monkeypatch)
 
     assert result["status"] == "aborted"
     assert "full_report" not in result
+
+
+@pytest.mark.parametrize("source", ["completed", "no_end", "expired", "wrong_contract"])
+def test_gold_market_can_reach_daily_committee_without_a_gram_valuation(mock_pm, monkeypatch, source):
+    import pandas as pd
+    from datetime import timedelta
+    from openinvest.core import committee_runner
+    from openinvest.utils import market_observation
+    from tests.test_market_reference import frame, NOW
+
+    mock_pm.strategy["target_assets"] = [{"symbol": "GC=F", "display_name": "Gold"}]  # legacy target without kind
+    monkeypatch.setattr(daily_report_mod, "get_gold_snapshot", lambda **_: None)
+    monkeypatch.setattr(daily_report_mod, "_get_last_close", lambda *_: (None, None))
+    rows = frame(symbol="OTHER" if source=="wrong_contract" else "GC=F", closed=True)
+    if source=="no_end":
+        rows.attrs["source_observation"]["completion_ends"] = {}
+    now = NOW + timedelta(days=2) if source=="expired" else NOW
+    monkeypatch.setattr(market_observation, "observation_now", lambda: now)
+    monkeypatch.setattr(daily_report_mod, "get_history_data", lambda symbol, period: rows if symbol=="GC=F" else pd.DataFrame())
+    seen = {}
+    def summary(pm, total, prices, *args):
+        seen["valuation"] = dict(prices)
+        return "synthetic portfolio"
+    def run_session(**kwargs):
+        seen.update(kwargs)
+        raise StopAfterPreparation
+    class StopAfterPreparation(Exception):
+        pass
+    monkeypatch.setattr(daily_report_mod, "_portfolio_summary", summary)
+    monkeypatch.setattr("openinvest.utils.fx.total_portfolio_value", lambda *args, **kwargs: (0, {}))
+    monkeypatch.setattr(committee_runner, "run_committee_session", run_session)
+    if source == "completed":
+        with pytest.raises(StopAfterPreparation):
+            daily_report_mod.run(send_email=False)
+        assert seen["symbols"] == ["GC=F"] and "GC=F" not in seen["valuation"]
+        assert "人民币克价估值不可用" in seen["portfolio_summary_override"]
+    else:
+        result = daily_report_mod.run(send_email=False)
+        assert result["status"] == "aborted" and result["asset_freshness"]["GC=F"] == "missing"
+        assert seen == {}
+
+@pytest.mark.parametrize(("provider", "message"), [
+    ("derived_futures_fx", "期货与汇率未同时取得可核实时报价"),
+    ("cached_futures_fx", "采用最近缓存的期货和汇率"),
+])
+def test_legacy_gold_target_uses_only_gram_valuation_and_reports_its_source(mock_pm, monkeypatch, provider, message):
+    from types import SimpleNamespace
+    from openinvest.core import committee_runner
+
+    mock_pm.strategy["target_assets"] = [{"symbol": "GC=F"}]
+    snapshot = SimpleNamespace(bank_cny_per_gram=735.0, is_stale=True, source_observation={"provider":provider})
+    monkeypatch.setattr(daily_report_mod, "get_gold_snapshot", lambda **_: snapshot)
+    def get_close(symbol, label):
+        assert symbol != "GC=F", "Do not value a gram holding at its USD/oz futures close."
+        return 4.5, 0
+    monkeypatch.setattr(daily_report_mod, "_get_last_close", get_close)
+    def capture(pm, total, prices, gold_reference):
+        assert prices == {"GC=F": 735.0} and gold_reference is snapshot
+        return "synthetic"
+    monkeypatch.setattr(daily_report_mod, "_portfolio_summary", capture)
+    monkeypatch.setattr("openinvest.utils.fx.total_portfolio_value", lambda *args, **kwargs: (0, {}))
+    class Prepared(Exception):
+        pass
+    def run_session(**kwargs):
+        assert kwargs["symbols"] == ["GC=F"] and message in kwargs["portfolio_summary_override"]
+        raise Prepared
+    monkeypatch.setattr(committee_runner, "run_committee_session", run_session)
+    with pytest.raises(Prepared):
+        daily_report_mod.run(send_email=False)

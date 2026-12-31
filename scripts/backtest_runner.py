@@ -1,223 +1,315 @@
-"""backtest_runner.py — backtest workspace 隔离 wrapper
+"""Isolated CLI for historical committee, walk-forward and training runs.
 
-包装 scripts.backtest_committee，在 import 真实 invest 模块**之前** monkey-patch
-数据路径，让 backtest 写入独立目录（不污染真实 memory/）。
-
-跟 ~/investdemo/demo_server.py 同思路：通过运行时 patch 实现"代码同源、数据隔离"。
-
-用法:
-    python -m scripts.backtest_runner --workspace /tmp/bt --start 2024-01-01 \\
-        --end 2024-03-31 --assets NDQ.AX,GC=F,510300.SS,AAPL
-
-workspace 目录结构:
-    /tmp/bt/
-    ├── memory/                  ← MEMORY_ROOT 指向这
-    │   ├── user.md              ← 必须 seed 一份，否则 PortfolioManager 报错
-    │   ├── strategy.md
-    │   ├── portfolio.md
-    │   └── .backtest/<date>/<sym>.md   ← backtest verdict 产物
-    └── db/
-        ├── trades.db            ← TradesDB.DB_PATH 指向这
-        └── insights.db          ← InsightsDB.DEFAULT_DB_PATH 指向这
-
-真实 ~/projects-review/invest/memory/ 完全不动。
+The workspace must be empty or previously created by this runner. A reset
+preserves the previous workspace as a sibling. No production config is seeded.
 """
+
 from __future__ import annotations
 
 import argparse
-import shutil
+import json
+import os
 import sys
 from pathlib import Path
+from threading import RLock
+from uuid import uuid4
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-REAL_MEMORY = REPO_ROOT / "memory"
-
-# 默认 workspace 在仓库外，避免污染
+REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WORKSPACE = REPO_ROOT.parent / ".backtest_workspace"
+_MARKER = ".openinvest-backtest-v1"
+_BINDING = "OPENINVEST_BACKTEST_ROOT"
+_BOOT_LOCK = RLock()
+_PAPER_SEED = {
+    "portfolio.md": "---\nschema_version: 2\ncash:\n  CNY: 100000.00\nholdings: []\n---\n\n# Paper account\n",
+    "user.md": "---\nname: paper\n---\n",
+    "strategy.md": "---\nname: paper\n---\n",
+    "MEMORY.md": "---\nschema_version: 1\n---\n",
+    "portfolio_history.jsonl": "",
+}
+
+
+class WorkspaceError(ValueError):
+    """The prospective research data root is unsafe or has already been bound."""
+
+
+def _absolute(path: Path) -> Path:
+    path = Path(path).expanduser()
+    if ".." in path.parts:
+        raise WorkspaceError("Backtest paths must not contain '..'")
+    path = path.absolute()
+    if path != path.resolve():
+        raise WorkspaceError("Backtest paths must not traverse symlinks")
+    return path
+
+
+def _validate_tree(root: Path) -> None:
+    # An isolated path is not sufficient if its DB/WAL or a subfolder
+    # aliases live files. Check before writing, including before any reset.
+    if not root.is_dir() or root.is_symlink() or root.is_mount():
+        raise WorkspaceError("Expected an isolated backtest directory")
+    if hasattr(os, "getuid") and root.stat().st_uid != os.getuid():
+        raise WorkspaceError("Backtest workspace belongs to another user")
+    for directory, names, files in os.walk(root, onerror=_walk_error):
+        for name in names + files:
+            child = Path(directory) / name
+            if name.startswith(".env") or name in {".git", ".venv"} or child.is_symlink():
+                raise WorkspaceError("Unsafe file in backtest workspace")
+            if name in names:
+                if child.is_mount():
+                    raise WorkspaceError("Nested mount in backtest workspace")
+            elif not child.is_file() or child.stat().st_nlink != 1:
+                raise WorkspaceError("Unsafe link or special file in backtest workspace")
+
+
+def _walk_error(error):
+    raise error
+
+
+def _owned(root: Path) -> bool:
+    marker = root / _MARKER
+    return (
+        not marker.is_symlink()
+        and marker.is_file()
+        and marker.stat().st_nlink == 1
+        and marker.read_text(encoding="utf-8") == f"{root}\n"
+    )
+
+
+def _validate_location(root: Path) -> None:
+    protected = [REPO_ROOT, Path.home().resolve() / "openInvest"]
+    home = os.environ.get("INVEST_HOME")
+    if home and os.environ.get(_BINDING) != str(Path(home).expanduser().resolve()):
+        protected.append(Path(home).expanduser().resolve())
+    if (
+        root == root.parent
+        or Path.cwd().resolve().is_relative_to(root)
+        or any(root.is_relative_to(p) or p.is_relative_to(root) for p in protected)
+    ):
+        raise WorkspaceError("Workspace overlaps a protected repository, home or data path")
+
+
+def _check_imports(root: Path) -> None:
+    paths = {
+        "openinvest.paths": ("INVEST_ROOT", root),
+        "openinvest.core.memory_store": ("MEMORY_ROOT", root / "memory"),
+        "openinvest.db.market_store": ("DB_PATH", root / "db/market_data.db"),
+        "openinvest.db.trades_db": ("DB_PATH", root / "db/trades.db"),
+        "openinvest.db.insights_db": ("DEFAULT_DB_PATH", root / "db/insights.db"),
+    }
+    for module, (key, expected) in paths.items():
+        loaded = sys.modules.get(module)
+        if loaded and (
+            Path(getattr(loaded, key)).resolve() != expected
+            or Path(getattr(loaded, "INVEST_ROOT", root)).resolve() != root
+        ):
+            raise WorkspaceError(f"{module} already bound to another root; start a fresh process")
+    exchange = sys.modules.get("openinvest.utils.exchange_fee")
+    if exchange and Path(exchange._STORE._path).resolve() != root / "db/market_data.db":
+        raise WorkspaceError("A market connection is bound outside the workspace")
+
+
+def require_workspace() -> Path:
+    """Refuse an unscoped backtest before touching an application store."""
+    bound = os.environ.get(_BINDING)
+    if not bound or bound != os.environ.get("INVEST_HOME"):
+        raise WorkspaceError("Start via scripts.backtest_runner or prepare_workspace before app imports")
+    root = _absolute(Path(bound))
+    _validate_location(root)
+    if not _owned(root):
+        raise WorkspaceError("Missing or mismatched backtest workspace marker")
+    if os.environ.get("PYTHON_DOTENV_DISABLED") != "1":
+        raise WorkspaceError("Workspace may not load a production dotenv file")
+    for sub in ("memory", "db"):
+        child = root / sub
+        if child.is_symlink() or child.is_mount() or not child.is_dir():
+            raise WorkspaceError("Invalid workspace data directory")
+        _validate_tree(child)
+    if not all((root / "memory" / name).is_file() for name in _PAPER_SEED):
+        raise WorkspaceError("Incomplete backtest workspace")
+    _check_imports(root)
+    return root
+
+
+def prepare_workspace(workspace: Path, *, reset: bool = False) -> Path:
+    """Bind a fresh process before importing openinvest or creating any database."""
+    with _BOOT_LOCK:
+        return _prepare(Path(workspace), reset=reset)
+
+
+def _prepare(workspace: Path, *, reset: bool) -> Path:
+    root = _absolute(workspace)
+    _validate_location(root)
+    old = os.environ.get(_BINDING)
+    if old and old != str(root):
+        raise WorkspaceError("Select a different workspace in a fresh process")
+    _check_imports(root)
+    if root.exists():
+        if not root.is_dir() or (any(root.iterdir()) and not _owned(root)):
+            raise WorkspaceError("Refusing an unmarked, non-empty workspace")
+        _validate_tree(root)
+        if reset:
+            if old or "openinvest.paths" in sys.modules:
+                raise WorkspaceError("Cannot reset an active workspace")
+            if _owned(root):
+                saved = root.with_name(f"{root.name}.previous-{uuid4().hex}")
+                root.rename(saved)
+                print(f"Preserved previous workspace: {saved}")
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if not _owned(root):
+        with (root / _MARKER).open("x", encoding="utf-8") as file:
+            file.write(f"{root}\n")
+    # Publish the binding only after all seed writes have closed successfully.
+    (root / "db").mkdir(mode=0o700, exist_ok=True)
+    _seed_workspace_memory(root)
+    binding = dict(
+        PYTHON_DOTENV_DISABLED="1",
+        INVEST_EMBEDDED_SCHEDULER="0",
+        INVEST_HOME=str(root),
+        OPENINVEST_BACKTEST_ROOT=str(root),
+    )
+    previous = {key: os.environ.get(key) for key in binding}
+    try:
+        os.environ.update(binding)
+        return require_workspace()
+    except BaseException:
+        for key, value in previous.items():
+            if os.environ.get(key) != value:
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        raise
 
 
 def _setup_isolated_paths(workspace: Path) -> None:
-    """在 import invest 之前 patch 数据路径常量。
-
-    顺序很重要：每个模块的 path 常量在 import 时被读取一次，必须先 import 再
-    赋值（而不是 set env var 之类）。
-    """
-    workspace = workspace.resolve()
-    (workspace / "memory").mkdir(parents=True, exist_ok=True)
-    (workspace / "db").mkdir(parents=True, exist_ok=True)
-
-    # 安全检查：禁止 workspace 指向真实 memory/
-    if (workspace / "memory").resolve() == REAL_MEMORY.resolve():
-        raise SystemExit(
-            f"❌ workspace 不能指向真实 memory/，会污染你的持仓数据。"
-            f"传一个临时路径，如 --workspace /tmp/bt 或 ~/backtest_workspace。"
-        )
-
-    # 1. core.memory_store.MEMORY_ROOT
-    import openinvest.core.memory_store as _ms
-    _ms.MEMORY_ROOT = workspace / "memory"
-
-    # 2. db.trades_db.DB_PATH
-    import openinvest.db.trades_db as _trades
-    _trades.DB_PATH = str(workspace / "db" / "trades.db")
-
-    # 3. db.insights_db.DEFAULT_DB_PATH
-    import openinvest.db.insights_db as _insights
-    _insights.DEFAULT_DB_PATH = str(workspace / "db" / "insights.db")
-
-    # 注：market_data.db (yfinance 行情缓存) 故意**共享**真实 db/ —— 行情缓存
-    # 无所谓污染，且阶段 1 的 as_of_date 过滤已经防止 backtest 读到 T+ 数据。
-    # 这能让 backtest 跑得快得多（已有 yfinance 缓存可直接用）
-
-    print(f"✓ workspace 隔离已激活")
-    print(f"  MEMORY_ROOT: {_ms.MEMORY_ROOT}")
-    print(f"  trades DB:   {_trades.DB_PATH}")
-    print(f"  insights DB: {_insights.DEFAULT_DB_PATH}")
-    print(f"  market_data: <共享真实 db/market_data.db，as_of_date 保证安全>")
+    """Compatibility entry point for research scripts."""
+    prepare_workspace(workspace)
 
 
 def _seed_workspace_memory(workspace: Path) -> None:
-    """如果 workspace 还没 seed，从真实 memory/ 拷一份基本结构。
+    """Only deterministic paper state is needed. Never read a live profile."""
+    if _absolute(workspace) != workspace or os.environ.get(_BINDING) not in (None, "", str(workspace)):
+        raise WorkspaceError("Mismatched seed location")
+    _validate_location(workspace)
+    if not _owned(workspace):
+        raise WorkspaceError("Missing or mismatched backtest workspace marker")
+    _validate_tree(workspace)
+    _check_imports(workspace)
+    memory = workspace / "memory"
+    memory.mkdir(exist_ok=True, mode=0o700)
+    for name, content in _PAPER_SEED.items():
+        dest = memory / name
+        if dest.exists():
+            continue
+        created = None
+        try:
+            with dest.open("x", encoding="utf-8") as file:
+                created = os.fstat(file.fileno())
+                file.write(content)
+        except BaseException as exc:
+            # A failed flush can leave a truncated seed that a retry would skip.
+            if created is not None:
+                try:
+                    if os.path.samestat(created, dest.lstat()):
+                        dest.unlink()
+                except OSError as cleanup:
+                    exc.add_note(f"Could not remove incomplete seed {dest}: {cleanup}")
+            raise
 
-    只拷 user.md / strategy.md / portfolio.md（不拷历史、insights、流水）。
-    portfolio.md 改成"标准持仓"作为 baseline 起点（所有 backtest 共享同样
-    起始持仓，可比性更好）。
-    """
-    workspace_memory = workspace / "memory"
 
-    if (workspace_memory / "user.md").exists():
-        return  # 已 seed，不动
+def output_in_workspace(path: Path) -> Path:
+    root = require_workspace()
+    path = _absolute(path if path.is_absolute() else root / path)
+    if (
+        not path.is_relative_to(root)
+        or path == root
+        or path.name == _MARKER
+        or path.relative_to(root).parts[0] in {"memory", "db", "provider-cache"}
+        or any(part.startswith(".") for part in path.relative_to(root).parts)
+    ):
+        raise WorkspaceError("Backtest output must be inside its workspace")
+    if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+        raise WorkspaceError("Unsafe output path")
+    return path
 
-    print(f"📦 首次启动，seed workspace memory ←  {REAL_MEMORY}")
 
-    for fname in ["user.md", "strategy.md"]:
-        src = REAL_MEMORY / fname
-        if src.exists():
-            shutil.copy2(src, workspace_memory / fname)
-            print(f"  ✓ {fname}")
-
-    # portfolio.md 用"标准起点"：现金 ¥100,000 / 无持仓
-    # 这样 backtest 是从纯现金开始，每次 BUY/SELL 都是真实的资金动作
-    standard_portfolio = """---
-schema_version: 2
-cash:
-  CNY: 100000.00
-  AUD: 0.00
-  USD: 0.00
-holdings: []
-name: portfolio
-type: state
-updated: '2024-01-01T00:00:00+00:00'
----
-
-# Backtest 起始持仓（标准 baseline）
-
-现金 ¥100,000，无持仓。每次回测从这个起点开始 walk-forward。
-"""
-    (workspace_memory / "portfolio.md").write_text(standard_portfolio, encoding="utf-8")
-    print(f"  ✓ portfolio.md (¥100k baseline)")
-
-    # MEMORY.md 索引（防 MemoryStore 报错）
-    (workspace_memory / "MEMORY.md").write_text(
-        "# Backtest Memory Index\n\nworkspace 自动 seed。\n",
-        encoding="utf-8",
-    )
-    # portfolio_history 空文件
-    (workspace_memory / "portfolio_history.jsonl").write_text("", encoding="utf-8")
-    (workspace_memory / ".state").mkdir(exist_ok=True)
-    (workspace_memory / ".state" / "processed_emails.json").write_text("[]", encoding="utf-8")
+def training_summary(workspace: Path) -> dict:
+    """A holdout consumes only a prior, disjoint, managed study's read-only summary."""
+    source = _absolute(workspace)
+    target = require_workspace()
+    _validate_location(source)
+    if source.is_relative_to(target) or target.is_relative_to(source) or not _owned(source):
+        raise WorkspaceError("Training and holdout require disjoint managed workspaces")
+    _validate_tree(source)
+    return json.loads((source / "training_summary.json").read_text(encoding="utf-8"))
 
 
 def _warmup_market_data(symbols: list) -> None:
-    """**重要**：跑 backtest 前预热 yfinance → DB，让 cutoff 过滤后还有足够历史数据
-    可算 RSI/ATR 等技术指标。
+    root = require_workspace()
+    from openinvest.db.market_store import MarketStore
+    import yfinance as yf
 
-    问题背景：阶段 1 防穿越让 backtest 模式跳过 yfinance；如果 DB 里没历史，
-    cutoff 过滤后只剩极少数据，LLM 看到"RSI 缺失/最大回撤 0"等空数据 →
-    Macro/Quant/Risk 全输出 neutral → LLM 只能 HOLD → backtest 全是 0% 收益。
+    yf.set_tz_cache_location(str(root / "provider-cache"))
+    store = MarketStore()
+    try:
+        _populate_prices(store, symbols, yf.Ticker)
+    finally:
+        store.conn.close()
 
-    解法：先用 yfinance 把 2 年历史灌入共享 DB（market_data.db），backtest
-    跑时按 as_of_date 过滤即可。yfinance 给的是"截至现在的 2 年"数据，
-    backtest 不会"穿越"——cutoff 过滤会截断到 decision_date 之前。
-    """
-    # 用 10y：yfinance 默认 2y 只回到 today-2y，无法 backtest 早于此的日期。
-    # 10y 给所有 symbol 都覆盖回 2016+，配合 _apply_cutoff 安全过滤。
-    print("🔥 预热 market_data：拉 10y 历史给 backtest 用...")
+
+def _populate_prices(store, symbols, ticker_factory):
+    """Only called by the explicit preparation step; replay never downloads data."""
     import math
 
-    import yfinance as yf
-    from openinvest.db.market_store import MarketStore
-    store = MarketStore()
-    macro_symbols = ["^VIX", "^TNX", "USDCNY=X", "AUDCNY=X"]
-    all_syms = list(set(symbols + macro_symbols))
-    for sym in all_syms:
-        try:
-            ticker = yf.Ticker(sym)
-            df = ticker.history(period="10y")
-            if df.empty:
-                print(f"  ⚠ {sym}: yfinance 返回空")
+    for sym in sorted(set(symbols) | {"^VIX", "^TNX", "USDCNY=X", "AUDCNY=X", "HKDCNY=X"}):
+        frame = ticker_factory(sym).history(period="10y")
+        if frame.empty:
+            raise ValueError(f"No historical data for {sym}")
+        for idx, row in frame.iterrows():
+            close, high, low = (float(row.get(k, math.nan)) for k in ("Close", "High", "Low"))
+            if not all(math.isfinite(v) for v in (close, high, low)):
                 continue
-            written = 0
-            for idx, row in df.iterrows():
-                c, h, l = row.get("Close"), row.get("High"), row.get("Low")
-                # OHLC 缺失行跳过（yfinance 末行常 NaN）：写 NULL 会毁路径表
-                # （core.regime_probability 走 OHLC 滚动窗口，缺 high/low 算不出）。
-                if any(x is None or (isinstance(x, float) and math.isnan(x))
-                       for x in (c, h, l)):
-                    continue
-                v = row.get("Volume", 0.0)
-                # 非破坏式写全 OHLC：补 high/low/volume，不冲掉已有 close/source。
-                # 旧实现用 save_generic_price 只写 close（INSERT OR REPLACE）→ 把已有
-                # 行的 high/low 冲成 NULL，被预热资产（含黄金）路径表算不出（2026-06-23 修）。
-                store.backfill_ohlcv_row(
-                    sym, idx.strftime("%Y-%m-%d"),
-                    float(c), float(h), float(l),
-                    float(v) if v == v else 0.0,
-                )
-                written += 1
-            print(f"  ✓ {sym}: {written} 行入库（全 OHLC）")
-        except Exception as e:
-            print(f"  ❌ {sym}: {e}")
+            volume = float(row.get("Volume", 0))
+            store.backfill_ohlcv_row(
+                sym, idx.strftime("%Y-%m-%d"), close, high, low, volume if math.isfinite(volume) else 0.0
+            )
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--workspace", default=str(DEFAULT_WORKSPACE),
-                        help=f"backtest 数据目录，默认 {DEFAULT_WORKSPACE}")
-    parser.add_argument("--reset", action="store_true",
-                        help="清空 workspace 后重新 seed（小心！会丢失已跑的 backtest 产物）")
-    parser.add_argument("--skip-warmup", action="store_true",
-                        help="跳过 yfinance 预热（DB 已有历史时用）")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE)
+    parser.add_argument("--reset", action="store_true", help="Archive an owned workspace, then start fresh")
+    warmup = parser.add_mutually_exclusive_group()
+    warmup.add_argument("--skip-warmup", action="store_true", help="Use only the workspace's prepared quotes")
+    warmup.add_argument("--warmup", action="store_true", help="Fetch a final snapshot for exploratory use")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--walk-forward", action="store_true")
+    mode.add_argument("--rl-train", action="store_true")
+    mode.add_argument("--init-only", action="store_true")
     args, rest = parser.parse_known_args()
+    if args.warmup and "--exploratory" not in rest:
+        parser.error("--warmup cannot establish strict historical availability; use --exploratory")
+    root = prepare_workspace(args.workspace, reset=args.reset)
+    if args.init_only:
+        print(f"Initialized isolated workspace: {root}")
+        return
+    if args.warmup:
+        options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        options.add_argument("--assets", default="NDQ.AX,GC=F")
+        symbol_csv = options.parse_known_args(rest)[0].assets
+        _warmup_market_data([s.strip() for s in symbol_csv.split(",") if s.strip()])
+    if args.walk_forward:
+        from scripts.run_walk_forward import main as run
 
-    workspace = Path(args.workspace)
-    if args.reset and workspace.exists():
-        print(f"⚠️ --reset：清空 {workspace}")
-        shutil.rmtree(workspace)
+        rest.extend(["--workspace", str(root)])
+    elif args.rl_train:
+        from scripts.rl_train import main as run
 
-    # 1. monkey-patch 数据路径
-    _setup_isolated_paths(workspace)
-
-    # 2. seed 初始持仓
-    _seed_workspace_memory(workspace)
-
-    # 3. 预热 market_data DB —— 解决 LLM "数据缺失" 全 HOLD 问题
-    if not args.skip_warmup:
-        # 从 rest 里解析 --assets，确定预热哪些 symbol
-        import argparse as _ap
-        bt_parser = _ap.ArgumentParser(add_help=False)
-        bt_parser.add_argument("--assets", default="NDQ.AX,GC=F")
-        bt_args, _ = bt_parser.parse_known_args(rest)
-        asset_list = [s.strip() for s in bt_args.assets.split(",") if s.strip()]
-        _warmup_market_data(asset_list)
-
-    # 4. 转给 backtest_committee.main()
-    sys.argv = ["backtest_committee"] + rest
-    from scripts.backtest_committee import main as _bt_main
-    _bt_main()
-
-    print(f"\n📁 backtest 产物在 {workspace}/memory/.backtest/")
+        rest.extend(["--workspace", str(root)])
+    else:
+        from scripts.backtest_committee import main as run
+    sys.argv = [run.__module__, *rest]
+    run()
 
 
 if __name__ == "__main__":

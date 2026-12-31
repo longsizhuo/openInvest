@@ -25,9 +25,10 @@ def test_verdict_email_renders_verdict(monkeypatch):
     from openinvest.jobs import verdict_review
     monkeypatch.setattr(verdict_review, "load_confidence_lookup",
                         lambda: {"by_verdict": {"TRIM": {"n": 33, "rate": 0.6, "from": "default"}}})
+    decision_id = "9d10cf0fe61c4db79e07000000000001"
     by_asset = {
         "GC=F": {
-            "verdict": {"verdict": "TRIM", "confidence": 0.82,
+            "verdict": {"verdict": "TRIM", "confidence": 0.82, "decision_id": decision_id,
                         "dominant_view": "risk", "alloc_cny": -20000},
             "error": None,
         }
@@ -40,6 +41,7 @@ def test_verdict_email_renders_verdict(monkeypatch):
     assert "TRIM" in sink["subject"]
     body = sink["body"]
     assert "GC=F" in body and "TRIM" in body
+    assert f'explain_decision("{decision_id}")' in body
     # D10 P1：给同类决议查表，自报原数只小字留档
     assert "同类 TRIM 30 天后方向判对的比例 60%（n=33；默认表）（自报 0.82）" in body
     assert "confidence 0.82" not in body
@@ -74,8 +76,7 @@ def test_verdict_email_link_has_api_prefix(monkeypatch):
 
 
 def test_verdict_email_has_explain_decision_fallback(monkeypatch):
-    """localhost 默认链接在邮件/DM 里打不开——explain_decision 是零配置能用的路，
-    每个资产都要有，decision_id 格式必须是 <今天日期>/<symbol>（explain_decision 契约）。"""
+    """保留旧格式的当日通知链接，供唯一的历史建议回放。"""
     sink: dict = {}
     _patch_email(monkeypatch, sink)
     by_asset = {"GC=F": {"verdict": {"verdict": "ACCUMULATE", "confidence": 0.65,

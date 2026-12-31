@@ -288,29 +288,60 @@ def test_interrupted_run_with_finished_at_is_not_hung(db):
     assert not any(":hung:" in f["key"] for f in found)
 
 
-def test_email_failure_after_dm_delivered_does_not_repeat_dm(db, tmp_path, monkeypatch):
-    """DM 已送达、邮件抛错 → 不回滚 claim，下个小时不再重发 DM。"""
+@pytest.mark.parametrize(("failed_after_data", "email_state"), [(False, "failed"), (True, "unknown")])
+def test_email_failure_after_dm_delivered_does_not_repeat_dm(db, tmp_path, monkeypatch, failed_after_data, email_state):
+    from contextlib import contextmanager
+    import smtplib
+    from unittest.mock import Mock
+
+    from openinvest.core.config import set_config_override
+    from openinvest.services.notification_outbox import NotificationOutbox
+
     monkeypatch.setattr(runner, "_load_job_configs", lambda: [
         {"name": "event_watch", "schedule": EW_CRON, "timezone": "Asia/Shanghai", "enabled": True},
     ])
-    monkeypatch.setattr(runner, "_resolve_schedule", lambda name, s: s)
-    store = MemoryStore(root=tmp_path / "memory")
-    monkeypatch.setattr(job_watchdog, "MemoryStore", lambda: store)
-    dms = []
-    monkeypatch.setattr("openinvest.paths.INVEST_ROOT",tmp_path)
-    def delivery(channel,payload):
-        if channel=="discord":dms.append(payload["discord"]);return True
-        raise RuntimeError("synthetic smtp outage")
-    monkeypatch.setattr("openinvest.services.notification_outbox.send_channel",delivery)
+    monkeypatch.setattr("openinvest.core.memory_store.MEMORY_ROOT", tmp_path / "memory")
+    monkeypatch.setattr("openinvest.paths.INVEST_ROOT", tmp_path)
+    monkeypatch.setenv("EMAIL_SENDER", "sender@example.invalid")
+    monkeypatch.setenv("EMAIL_PASSWORD", "synthetic")
+    set_config_override({"event": {"email_enabled": True, "email_mode": "all"}})
 
-    def _boom(**kw):
-        raise RuntimeError("smtp down")
+    dms, connections = [], []
+    def accept_dm(message, *, notification_id):
+        dms.append(notification_id)
+        return {"accepted": True, "status": "accepted", "target": "synthetic"}
 
+    smtp_protocol = smtplib.SMTP
 
+    @contextmanager
+    def smtp(*args, **kwargs):
+        connections.append(args)
+        if not failed_after_data:
+            raise smtplib.SMTPConnectError(421, b"synthetic unavailable")
+        server = Mock(spec=smtp_protocol)
+        server.sendmail.side_effect = smtplib.SMTPServerDisconnected("synthetic DATA receipt lost")
+        yield server
+
+    monkeypatch.setattr("openinvest.services.discord_notify.send_discord_alert_receipt", accept_dm)
+    monkeypatch.setattr(smtplib, "SMTP", smtp)
     _seed_event_watch_until(db, _t("2026-07-30T17:30:00"))
     job_watchdog.run(now=_t("2026-07-30T19:07:00"))
     job_watchdog.run(now=_t("2026-07-30T20:07:00"))
-    assert len(dms) == 1
+    [ident] = dms
+    box = NotificationOutbox(MemoryStore())
+    receipt = box.receipt(ident)["channels"]
+    assert receipt["discord"]["status"] == "accepted"
+    assert receipt["email"]["status"] == email_state
+    assert len(connections) == 1
+
+    with box.connection() as conn:
+        (retry_at,) = conn.execute(
+            "SELECT retry_at FROM deliveries WHERE notification_id=? AND channel='email'", (ident,)
+        ).fetchone()
+    box.flush(only_id=ident, now=datetime.fromtimestamp(retry_at + 1).astimezone())
+    assert dms == [ident]
+    assert len(connections) == (1 if failed_after_data else 2)
+    assert box.receipt(ident)["channels"]["email"]["status"] == email_state
 
 
 def test_schedule_change_does_not_count_old_cron_misses_as_stale(db):
@@ -488,3 +519,48 @@ def test_shipped_ymls_flag_exactly_the_jobs_that_should_alert_on_failure():
     flagged = {n for n, c in cfgs.items() if c.get("alert_on_failure", False) is True}
     assert flagged == {"fund_confirm", "backup", "verdict_review", "price_sentinel", "learning_review", "notification_delivery"}
     assert all(isinstance(c.get("alert_on_failure", False), bool) for c in cfgs.values())
+
+
+def test_summary_does_not_cap_timeouts_or_confuse_them_with_decisions(db):
+    now = _t("2026-12-12T14:07:00")
+    jobs = [EW_JOB, ("notification_delivery", "* * * * *", "Asia/Shanghai")]
+    # Exactly on the *previous* boundary, outside this window.
+    _add(db, "event_watch", now - timedelta(days=1, seconds=5), secs=5, status="timeout")
+    for i in reversed(range(33)):
+        start = now - timedelta(minutes=30 * i + 1)
+        _add_err(db, "event_watch", start.astimezone(ZoneInfo("UTC")), "timeout", "PRIVATE_CONFIG")
+    for i in range(386):
+        _add(db, "notification_delivery", now - timedelta(minutes=386 - i),
+             status="timeout" if i < 129 else "success")
+    _add(db, "disabled", now - timedelta(minutes=1), status="timeout")
+    _add(db, "notification_delivery", now, status="timeout")  # completed after the cutoff
+    found = find_problems(db, jobs, now)
+    assert len(found) == 162
+    assert len({f["key"] for f in found}) == 162
+    stats = job_watchdog._summary_text(found + [
+        {"key": "news_source_error:PRIVATE_CONFIG:time"},
+        {"key": "agent_news_unfinished:time", "active_news": 9, "expired_news": 31},
+        {"key": "quality:reasoning_review:symbol:PRIVATE_CONFIG"},
+        {"key": "quality:ledger_sources:PRIVATE_CONFIG"},
+        *[{"key": f"quality:plan_parent:{i}"} for i in range(3)],
+    ])
+    assert "2 类任务共超时 162 次" in stats
+    assert "新闻监控 33/33，最近一次超时" in stats
+    assert "通知投递 129/386，最近一次成功" in stats
+    assert "新闻来源异常 1 项" in stats
+    assert "新闻待处理 9 条，另有 31 条已过期未处理" in stats
+    assert "未通过核验的分析 1 项" in stats and "历史计划异常记录 3 项" in stats
+    assert "账本来源或数量待核实 1 项" in stats
+    assert "PRIVATE_CONFIG" not in stats and "disabled" not in stats
+
+
+def test_timeout_summary_respects_completion_order_and_does_not_leak_job_names(db):
+    now = _t("2026-12-12T14:07:00")
+    _add(db, "PRIVATE_CUSTOM_JOB", now - timedelta(minutes=10), secs=600, status="timeout")
+    _add(db, "PRIVATE_CUSTOM_JOB", now - timedelta(minutes=5), status="success")
+    _add(db, "PRIVATE_CUSTOM_JOB", now, status="running")
+    summary = job_watchdog._summary_text(find_problems(
+        db, [("PRIVATE_CUSTOM_JOB", "* * * * *", "Asia/Shanghai")], now,
+    ))
+    assert "其他后台任务 1/2，最近一次超时" in summary
+    assert "PRIVATE_CUSTOM_JOB" not in summary

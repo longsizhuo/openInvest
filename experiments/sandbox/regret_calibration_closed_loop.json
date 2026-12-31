@@ -1,0 +1,186 @@
+{
+  "cohort": "closed-loop",
+  "holdout_start": "2025-01-01",
+  "coverage": {
+    "fit_transcripts": 66,
+    "fit_unobserved_market_date": 3,
+    "holdout_transcripts": 520,
+    "holdout_unobserved_market_date": 22,
+    "holdout_unscored_D20": 36,
+    "holdout_unscored_D60": 36,
+    "purged_D20": 6,
+    "purged_D60": 22
+  },
+  "fit_windows": {
+    "D20": 57,
+    "D60": 41
+  },
+  "fit_candidates": [
+    {
+      "rules": {
+        "supported_pullback": "HOLD",
+        "downside": "HOLD",
+        "unconfirmed": "HOLD"
+      },
+      "mean_utility_pp": -6.907349
+    },
+    {
+      "rules": {
+        "supported_pullback": "HOLD",
+        "downside": "TRIM",
+        "unconfirmed": "HOLD"
+      },
+      "mean_utility_pp": -6.907349
+    },
+    {
+      "rules": {
+        "supported_pullback": "ADD",
+        "downside": "HOLD",
+        "unconfirmed": "HOLD"
+      },
+      "mean_utility_pp": -6.859185
+    },
+    {
+      "rules": {
+        "supported_pullback": "ADD",
+        "downside": "TRIM",
+        "unconfirmed": "HOLD"
+      },
+      "mean_utility_pp": -6.859185
+    }
+  ],
+  "selected_rules": {
+    "supported_pullback": "ADD",
+    "downside": "HOLD",
+    "unconfirmed": "HOLD"
+  },
+  "training_examples": {
+    "unconfirmed": {
+      "evidence": {
+        "state": "unconfirmed",
+        "net_calendar_day_medians_pct": {
+          "20d": "-0.53725487114194523353000",
+          "60d": "0.2019467785232539347800"
+        },
+        "price_percentile": "0.996031746031746",
+        "price_vs_ma20": "at_or_above",
+        "price_vs_ma120": "at_or_above",
+        "defense_triggered": false
+      },
+      "verdict": "HOLD",
+      "regret_horizon": "60d",
+      "opportunity_cost_scenario": "one tranche, ADD minus HOLD at historical conditional median, net of modeled charges"
+    },
+    "supported_pullback": {
+      "evidence": {
+        "state": "supported_pullback",
+        "net_calendar_day_medians_pct": {
+          "20d": "1.041399556403182615600",
+          "60d": "3.43226569194903642100"
+        },
+        "price_percentile": "0.9742063492063492",
+        "price_vs_ma20": "below",
+        "price_vs_ma120": "at_or_above",
+        "defense_triggered": false
+      },
+      "verdict": "ADD",
+      "regret_horizon": "60d",
+      "opportunity_cost_scenario": "one tranche, ADD minus HOLD at historical conditional median, net of modeled charges"
+    }
+  },
+  "holdout": {
+    "D20": {
+      "n": 462,
+      "false_rallies": 47,
+      "short_loss_to_long_opportunities": 72,
+      "archived": {
+        "actions": {
+          "ADD": 181,
+          "HOLD": 275,
+          "TRIM": 6
+        },
+        "mean_utility_pp": -4.454884,
+        "mean_loss_5d_pp": 2.411002,
+        "mean_miss_xd_pp": 3.349304,
+        "adds_in_false_rallies": 18,
+        "adds_in_reversals": 31,
+        "old_holds_to_add_in_reversals": 0,
+        "false_rally_mean_loss_5d_pp": 1.738264
+      },
+      "all_hold": {
+        "actions": {
+          "HOLD": 462
+        },
+        "mean_utility_pp": -6.02801,
+        "mean_loss_5d_pp": 1.757944,
+        "mean_miss_xd_pp": 4.270066,
+        "adds_in_false_rallies": 0,
+        "adds_in_reversals": 0,
+        "old_holds_to_add_in_reversals": 0,
+        "false_rally_mean_loss_5d_pp": 1.170155
+      },
+      "compiled": {
+        "actions": {
+          "HOLD": 407,
+          "ADD": 55
+        },
+        "mean_utility_pp": -6.208093,
+        "mean_loss_5d_pp": 1.968698,
+        "mean_miss_xd_pp": 4.377131,
+        "adds_in_false_rallies": 10,
+        "adds_in_reversals": 2,
+        "old_holds_to_add_in_reversals": 0,
+        "false_rally_mean_loss_5d_pp": 1.405615
+      }
+    },
+    "D60": {
+      "n": 462,
+      "false_rallies": 36,
+      "short_loss_to_long_opportunities": 115,
+      "archived": {
+        "actions": {
+          "ADD": 182,
+          "HOLD": 274,
+          "TRIM": 6
+        },
+        "mean_utility_pp": -6.653272,
+        "mean_loss_5d_pp": 2.414124,
+        "mean_miss_xd_pp": 7.773914,
+        "adds_in_false_rallies": 8,
+        "adds_in_reversals": 48,
+        "old_holds_to_add_in_reversals": 0,
+        "false_rally_mean_loss_5d_pp": 1.238145
+      },
+      "all_hold": {
+        "actions": {
+          "HOLD": 462
+        },
+        "mean_utility_pp": -12.27466,
+        "mean_loss_5d_pp": 1.759218,
+        "mean_miss_xd_pp": 10.515443,
+        "adds_in_false_rallies": 0,
+        "adds_in_reversals": 0,
+        "old_holds_to_add_in_reversals": 0,
+        "false_rally_mean_loss_5d_pp": 1.010281
+      },
+      "compiled": {
+        "actions": {
+          "HOLD": 407,
+          "ADD": 55
+        },
+        "mean_utility_pp": -12.85158,
+        "mean_loss_5d_pp": 1.969972,
+        "mean_miss_xd_pp": 11.080196,
+        "adds_in_false_rallies": 18,
+        "adds_in_reversals": 3,
+        "old_holds_to_add_in_reversals": 1,
+        "false_rally_mean_loss_5d_pp": 1.561158
+      }
+    }
+  },
+  "acceptance": {
+    "recovers_old_hold_on_short_loss_to_long_opportunity": true,
+    "zero_adds_in_observed_false_rallies_at_each_horizon": false,
+    "accepted": false
+  }
+}

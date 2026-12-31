@@ -13,19 +13,23 @@
 - 起始 ¥100,000 CNY（标准 baseline，所有实验可比）
 - 多币种 cash dict（CNY/AUD/USD/...）
 - 多资产 holdings dict（symbol → units）
-- 每个 decision_date 执行 verdict 时按当日实际市价 + 实际汇率成交
+- 通用回测先登记意向，后续合格报价到达时才记账。旧版即时估算只供显式研究对照。
 - 每天 mark-to-market 得到 portfolio_value_cny 时序
 
 不做：
 - 杠杆 / 期权 / 卖空
-- 实际手续费（只算黄金 sell_fee_pct，股票忽略）
-- 滑点（按当日 close 价成交，无 bid/ask spread）
-- 这些简化让 backtest 是"理想化上限"，实盘会因摩擦成本略差
+- 实际渠道费用（模拟器只在黄金卖出时应用固定费用假设）
+- 滑点（按合格日线的价格模拟成交，无 bid/ask spread）
+- 成交、流动性、成本和数据源均为研究假设，模拟结果不能代表实盘
 """
 from __future__ import annotations
 
 import logging
+import math
+from bisect import bisect_right
+from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import date as Date
 from typing import Any, Dict, List, Optional, Tuple
 
 from openinvest.utils.exchange_fee import get_history_data
@@ -33,8 +37,37 @@ from openinvest.utils.fx import get_fx_rate
 
 log = logging.getLogger(__name__)
 
+GOLD_PAPER_SELL_FEE_FRACTION = 0.0038
+
+
+class PaperValuationUnavailable(ValueError):
+    """Required market evidence is missing for this valuation or benchmark."""
+
+
+def gold_paper_mark(usd_per_troy_oz: Optional[float], usd_cny: Optional[float]) -> Optional[float]:
+    """Research mark in CNY/troy oz, requiring both dated legs."""
+    if any(x is None or not math.isfinite(x) or x <= 0 for x in (usd_per_troy_oz, usd_cny)):
+        return None
+    mark = usd_per_troy_oz * usd_cny
+    return mark if math.isfinite(mark) and mark > 0 else None
+
+
+def _paper_units(symbol: str) -> Optional[dict]:
+    if symbol.upper() != "GC=F":
+        return None
+    return {"quantity_unit": "troy_oz", "price_unit": "CNY/troy_oz",
+            "quantity_basis": "simulated", "price_basis": "futures_close_times_usd_cny"}
+
 
 # ============ 数据类 ============
+
+@dataclass(frozen=True)
+class PaperFillQuote:
+    date: str
+    price: float
+    price_fx_to_cny: float
+    allocation_fx_to_cny: float
+
 
 @dataclass
 class Transaction:
@@ -48,6 +81,12 @@ class Transaction:
     cny_value: float            # 成交总额折 CNY（审计用）
     fx_rate: float              # 当时 cost_currency→CNY 汇率
     note: str = ""              # SKIP 时填原因
+    paper_basis: Optional[dict] = None
+    execution_date: Optional[str] = None
+
+    def __post_init__(self):
+        if self.paper_basis is None:
+            self.paper_basis = _paper_units(self.asset)
 
 
 @dataclass
@@ -73,7 +112,7 @@ ASSET_CURRENCY: Dict[str, str] = {
     "510050.SS": "CNY",
     "159949.SZ": "CNY",
     "0700.HK": "HKD",
-    # 黄金：cost_currency 已经是 CNY/克（GC=F 是 USD/oz 但 strategy 里换算成 CNY/g）
+    # Paper gold uses synthetic troy ounces valued in CNY.
     "GC=F": "CNY",
 }
 
@@ -106,19 +145,41 @@ class PaperTradeSimulator:
         self,
         start_date: str,
         initial_cash_cny: float = 100_000.0,
+        *,
+        require_fill: bool = False,
     ):
+        if Date.fromisoformat(start_date).isoformat() != start_date:
+            raise ValueError("expected canonical start date")
         self.start_date = start_date
+        self.require_fill = require_fill
+        if not math.isfinite(initial_cash_cny) or initial_cash_cny < 0:
+            raise ValueError("invalid starting capital")
         self.account = PaperAccount(
             cash={"CNY": initial_cash_cny, "AUD": 0.0, "USD": 0.0, "HKD": 0.0},
             holdings={},
             transactions=[],
             daily_values=[(start_date, initial_cash_cny)],
         )
+        self._dates = [start_date]
+        self._balances = [(dict(self.account.cash), {})]
+
+    def _save_balance(self, day: str) -> None:
+        """Preserve end-of-session balances, including foreign cash and partial fills."""
+        if day != self._dates[-1]:
+            self._dates.append(day)
+            self._balances.append(({}, {}))
+        self._balances[-1] = (dict(self.account.cash), deepcopy(self.account.holdings))
+
+    def skip(self, day: str, asset: str, reason: str) -> Transaction:
+        tx = Transaction(day, asset, "SKIP", 0, 0, "", 0, 0, reason)
+        self.account.transactions.append(tx)
+        return tx
 
     # ---------- 执行 verdict ----------
 
     def execute_verdict(
-        self, decision_date: str, asset: str, verdict: Dict[str, Any],
+        self, decision_date: str, asset: str, verdict: Dict[str, Any], *,
+        fill_quote: Optional[PaperFillQuote] = None,
     ) -> Transaction:
         """根据 verdict 模拟交易，返回 Transaction（含 SKIP 原因）
 
@@ -135,11 +196,29 @@ class PaperTradeSimulator:
         # qty_cny,方向由 direction 决定。⚠ 旧代码 `alloc_cny <= 0` 把负的减仓 alloc 全吞成
         # HOLD → SELL/TRIM 从不成交(回测里委员会"减仓"全是 no-op,曾被误判成"会 de-risk")。
         qty_cny = abs(float(verdict.get("alloc_cny", 0) or 0))
+        if not math.isfinite(qty_cny):
+            raise ValueError("non-finite allocation")
+        if self.require_fill and direction != "HOLD" and qty_cny and fill_quote is None:
+            raise ValueError("A walk-forward trade requires a later qualified fill")
+        fill_day = fill_quote.date if fill_quote else decision_date
+        if (Date.fromisoformat(decision_date).isoformat() != decision_date
+                or Date.fromisoformat(fill_day).isoformat() != fill_day or decision_date < self.start_date):
+            raise ValueError("invalid session date")
+        if direction != "HOLD" and qty_cny and fill_day < self._dates[-1]:
+            raise ValueError("Backdated trade would change a sealed balance")
         # 基准币种非 CNY 时 alloc_cny 存的是基准币种金额（verdict["alloc_currency"]），按当日汇率换回人民币
         _acur = str(verdict.get("alloc_currency") or "CNY").upper()
-        if _acur != "CNY" and qty_cny:
-            _r = get_fx_rate(_acur, "CNY", as_of_date=decision_date)
-            qty_cny *= _r if _r else 1.0
+        if fill_quote is not None and (fill_quote.date <= decision_date or
+                not all(not isinstance(x, bool) and math.isfinite(x) and x > 0 for x in
+                        (fill_quote.price, fill_quote.price_fx_to_cny, fill_quote.allocation_fx_to_cny))):
+            raise ValueError("Paper fill requires a later observation and positive finite price and FX")
+        if direction != "HOLD" and _acur != "CNY" and qty_cny:
+            rate = fill_quote.allocation_fx_to_cny if fill_quote else get_fx_rate(_acur, "CNY", as_of_date=decision_date)
+            if rate is None or not math.isfinite(rate) or rate <= 0:
+                tx = Transaction(decision_date, asset, "SKIP", 0, 0, _acur, 0, 0, "allocation FX unavailable")
+                self.account.transactions.append(tx)
+                return tx
+            qty_cny *= rate
 
         if direction == "HOLD" or qty_cny == 0:
             tx = Transaction(
@@ -151,10 +230,12 @@ class PaperTradeSimulator:
             return tx
 
         ccy = get_asset_currency(asset)
-        price = self._get_price(asset, decision_date)
-        fx = get_fx_rate(ccy, "CNY", as_of_date=decision_date) or self._fallback_fx(ccy)
+        price = fill_quote.price if fill_quote else self._get_price(asset, decision_date)
+        fx = fill_quote.price_fx_to_cny if fill_quote else get_fx_rate(ccy, "CNY", as_of_date=decision_date)
+        if fx is None or not math.isfinite(fx) or fx <= 0:
+            return self.skip(decision_date, asset, "execution FX unavailable")
 
-        if price is None or price <= 0:
+        if price is None or not math.isfinite(price) or price <= 0:
             tx = Transaction(
                 decision_date=decision_date, asset=asset, action="SKIP",
                 units=0, price=0, cost_currency=ccy, cny_value=0, fx_rate=fx,
@@ -164,9 +245,9 @@ class PaperTradeSimulator:
             return tx
 
         if direction in ("BUY", "ACCUMULATE"):
-            return self._execute_buy(decision_date, asset, qty_cny, price, ccy, fx)
+            tx = self._execute_buy(decision_date, asset, qty_cny, price, ccy, fx)
         elif direction in ("SELL", "TRIM"):
-            return self._execute_sell(decision_date, asset, qty_cny, price, ccy, fx)
+            tx = self._execute_sell(decision_date, asset, qty_cny, price, ccy, fx)
         else:
             # 未知 verdict，当 HOLD
             tx = Transaction(
@@ -176,6 +257,12 @@ class PaperTradeSimulator:
             )
             self.account.transactions.append(tx)
             return tx
+
+        if tx.action in ("BUY", "SELL"):
+            if fill_quote:
+                tx.execution_date = fill_quote.date
+            self._save_balance(fill_day)
+        return tx
 
     def _execute_buy(self, date, asset, alloc_cny, price, ccy, fx):
         """alloc_cny 等值的 ccy 现金 → 持仓"""
@@ -188,11 +275,16 @@ class PaperTradeSimulator:
             shortfall_ccy = need_ccy - available_ccy
             shortfall_cny = shortfall_ccy * fx
             cny_cash = self.account.cash.get("CNY", 0)
-            if cny_cash >= shortfall_cny:
-                # 模拟换汇（无手续费简化）
-                self.account.cash["CNY"] = cny_cash - shortfall_cny
-                self.account.cash[ccy] = available_ccy + shortfall_ccy
-                available_ccy = need_ccy
+            # Repeated fractional allocations can leave a sub-nanoyuan
+            # residue. Cap both legs at the actual cash, never round it up.
+            if cny_cash >= shortfall_cny or (
+                cny_cash > 0 and math.isclose(cny_cash, shortfall_cny, rel_tol=0, abs_tol=1e-9)
+            ):
+                spent = min(cny_cash, shortfall_cny)
+                bought = shortfall_ccy if spent == shortfall_cny else spent / fx
+                self.account.cash["CNY"] = cny_cash - spent
+                available_ccy += bought
+                self.account.cash[ccy] = available_ccy
 
         if available_ccy < need_ccy:
             # 还是不够，按可用现金买
@@ -245,8 +337,7 @@ class PaperTradeSimulator:
         actual_units = min(want_units, h["units"])
 
         gross_ccy = actual_units * price
-        # 黄金的 sell_fee_pct = 0.38%；其他暂忽略
-        fee_ccy = gross_ccy * 0.0038 if asset.upper() == "GC=F" else 0
+        fee_ccy = gross_ccy * GOLD_PAPER_SELL_FEE_FRACTION if asset.upper() == "GC=F" else 0
         net_ccy = gross_ccy - fee_ccy
 
         # 更新现金 + 持仓
@@ -267,27 +358,39 @@ class PaperTradeSimulator:
 
     # ---------- mark-to-market ----------
 
-    def mark_to_market(self, date: str) -> float:
-        """计算 date 当日账户总市值（CNY）"""
+    def mark_to_market(self, date: str, *, prices=None, rates=None) -> float:
+        """Value the balances that actually existed on date, never the final portfolio."""
+        index = bisect_right(self._dates, date) - 1
+        if index < 0:
+            raise ValueError("valuation precedes account inception")
+        if date >= self._dates[-1]:
+            cash, holdings = self.account.cash, self.account.holdings
+        else:
+            cash, holdings = self._balances[index]
+
+        def rate(ccy):
+            value = rates.get(ccy) if rates is not None else get_fx_rate(ccy, "CNY", as_of_date=date)
+            if value is None or not math.isfinite(value) or value <= 0:
+                raise PaperValuationUnavailable(f"Missing FX for {ccy} on {date}")
+            return value
+
         # cash 部分
         total_cny = 0.0
-        for ccy, amt in self.account.cash.items():
+        for ccy, amt in cash.items():
             if amt == 0:
                 continue
-            fx = get_fx_rate(ccy, "CNY", as_of_date=date) or self._fallback_fx(ccy)
-            total_cny += amt * fx
+            total_cny += amt * rate(ccy)
 
         # holdings 部分
-        for sym, h in self.account.holdings.items():
+        for sym, h in holdings.items():
             if h["units"] <= 0:
                 continue
-            price = self._get_price(sym, date)
-            if price is None:
-                # 拉不到价：用 avg_cost 兜底
-                price = h["avg_cost"]
+            price = prices.get(sym) if prices is not None else self._get_price(sym, date)
+            if price is None or not math.isfinite(price) or price <= 0:
+                missing = "gold price or USD/CNY" if sym.upper() == "GC=F" else "price or FX"
+                raise PaperValuationUnavailable(f"Cannot value paper {sym} on {date}: missing {missing}")
             ccy = h["ccy"]
-            fx = get_fx_rate(ccy, "CNY", as_of_date=date) or self._fallback_fx(ccy)
-            total_cny += h["units"] * price * fx
+            total_cny += h["units"] * price * rate(ccy)
 
         return round(total_cny, 2)
 
@@ -297,7 +400,7 @@ class PaperTradeSimulator:
         """date 当日 close（用 as_of_date 防穿越）。
 
         黄金代理特例：GC=F 原生报价是 USD/oz，但本模拟器把它的计价币种标为
-        CNY（按积存金 CNY/克 口径记账，见 ASSET_CURRENCY）——必须补 USDCNY 腿，
+        CNY（纸面数量沿用金衡盎司，模拟单价为 CNY/金衡盎司）——必须补 USDCNY 腿，
         否则买/卖/估值全程 fx=1，窗口收益漏掉人民币汇率漂移，系统性偏置黄金腿
         （与 jobs/verdict_review._window_return 的 GC=F×USDCNY 口径对齐，
         issue #179 P1-A①）。oz→克的常数因子在收益比值里消掉，无需换算。
@@ -310,37 +413,40 @@ class PaperTradeSimulator:
         except Exception:  # noqa: BLE001
             return None
         if symbol.upper() == "GC=F":
-            fx = get_fx_rate("USD", "CNY", as_of_date=date)
-            if fx is None:
-                fx = self._fallback_fx("USD")
-                # 固定 7.1 兜底会重新引入本修复要消除的汇率误差——留痕供事后复盘
-                log.warning(
-                    "GC=F USDCNY 腿 %s 拉不到汇率，回落固定 %.1f（2024 均值）", date, fx
-                )
-            price *= fx
+            return gold_paper_mark(price, get_fx_rate("USD", "CNY", as_of_date=date))
         return price
 
-    @staticmethod
-    def _fallback_fx(ccy: str) -> float:
-        """汇率拉不到的兜底（按 2024 中间均值）"""
-        return {"CNY": 1.0, "USD": 7.1, "AUD": 4.7, "HKD": 0.91}.get(ccy.upper(), 1.0)
-
     # ---------- 序列化 ----------
+
+    def serialized_holdings(self) -> Dict[str, Dict[str, Any]]:
+        holdings = {}
+        for sym, h in self.account.holdings.items():
+            row = {key: h[key] for key in ("units", "avg_cost", "ccy")}
+            basis = _paper_units(sym)
+            if basis:
+                row["paper_basis"] = basis
+            holdings[sym] = row
+        return holdings
 
     def serialize(self) -> Dict[str, Any]:
         """JSON-friendly 输出，给 strategy_metrics + render 用"""
         return {
             "start_date": self.start_date,
-            "final_cash": dict(self.account.cash),
-            "final_holdings": {
-                sym: {"units": h["units"], "avg_cost": h["avg_cost"], "ccy": h["ccy"]}
-                for sym, h in self.account.holdings.items()
+            "gold_simulation_assumptions": {
+                "sell_fee_fraction": GOLD_PAPER_SELL_FEE_FRACTION,
+                "bank_spread_modeled": False,
+                "observed_bank_fills": False,
+                "missing_gold_or_fx_leg": "unavailable",
             },
+            "final_cash": dict(self.account.cash),
+            "final_holdings": self.serialized_holdings(),
             "transactions": [
                 {
                     "decision_date": t.decision_date, "asset": t.asset, "action": t.action,
+                    **({"execution_date": t.execution_date} if t.execution_date else {}),
                     "units": t.units, "price": t.price, "cost_currency": t.cost_currency,
                     "cny_value": t.cny_value, "fx_rate": t.fx_rate, "note": t.note,
+                    **({"paper_basis": dict(t.paper_basis)} if t.paper_basis else {}),
                 }
                 for t in self.account.transactions
             ],

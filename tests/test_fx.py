@@ -250,6 +250,16 @@ def test_total_value_excludes_listed_symbols_and_flags_cost_fallback(monkeypatch
     assert fx.total_portfolio_value_cny is fx.total_portfolio_value
 
 
+def test_total_value_keeps_both_fx_gaps_when_cash_and_ticker_match():
+    pm = _CashPM({"CNY": 100.0, "USD": 10.0}, [
+        {"symbol": "USD", "units": 2.0, "avg_cost": 40.0, "cost_currency": "USD"},
+    ])
+    total, status = fx.total_portfolio_value(pm, {"USD": 50.0}, rate_override={})
+    assert total == 100.0
+    assert status == {"CNY": "ok", "cash:USD": "missing_fx", "USD": "missing_fx"}
+    assert fx.unvalued(status) == ["USD", "cash:USD"]
+
+
 def test_dry_powder_upper_cases_skips_zero_and_honors_override(monkeypatch):
     asked = []
     monkeypatch.setattr(fx, "get_fx_rate",

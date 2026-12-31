@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -29,7 +30,7 @@ from openinvest.utils.symbols import safe_symbol
 
 # 纯本地命令：远端模式下照常本地跑。live_prices / correlate 不碰 memory/；
 # maintenance 是 operator 清理本机数据目录（不实例化 MemoryStore，目录不存在就报 0、不创建）
-LOCAL_WHITELIST = {"live_prices", "correlate", "maintenance"}
+LOCAL_WHITELIST = {"live_prices", "correlate", "maintenance", "research_bundle", "research-cache"}
 
 # 远端禁用命令 → (error, hint)
 DISABLED = {
@@ -52,10 +53,10 @@ _POLL_INTERVAL_S = 2
 _POLL_MAX_S = 20 * 60   # 与 hub SSE 上限对齐（20 min）
 
 
-def _print_json(obj: Any) -> None:
+def _print_json(obj: Any, *, ascii_only: bool = False) -> None:
     """与 scripts/skill.py._print_json 同款：直写原始 stdout"""
     real_stdout = getattr(sys, "__stdout__", sys.stdout)
-    real_stdout.write(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
+    real_stdout.write(json.dumps(obj, ensure_ascii=ascii_only, indent=2, default=str))
     real_stdout.write("\n")
     real_stdout.flush()
 
@@ -107,8 +108,7 @@ def _request(
 ) -> requests.Response:
     """发请求 + 统一错误映射。基础设施错误（连不上/401/5xx）直接 _die 退出；
     业务 4xx 交给 caller 处理（400 detail 多数映射回 CLI 的 status=error）。
-    idempotency_key：动钱 POST 传入；网络失败 / 5xx（= 不知道 hub 记没记）时回显在 error JSON
-    里，agent 重试带同一个 key，hub 只入账一次（ADR-016）。"""
+    此处的 idempotency_key 供决策反馈接口使用。四个账本写命令只走 _post_ledger。"""
     base = _api_base()
     url = f"{base}{path}"
     try:
@@ -187,6 +187,57 @@ def _h_strategy(_: argparse.Namespace) -> None:
     _print_response_or_die(_request("GET", "/api/skill/strategy"))
 
 
+def _reject_remote_research_ref(args: argparse.Namespace, tool: str) -> None:
+    if getattr(args, "research_bundle_ref", None) is not None:
+        _die({"status": "error", "error": f"旧版 REST 的 {tool} 不支持 --research-bundle-ref",
+              "hint": f"在缓存研究包的实例运行 CLI，或将该引用传给该实例的 MCP {tool} 工具。"})
+
+
+def _h_user_action_plan(args: argparse.Namespace) -> None:
+    _reject_remote_research_ref(args, "user_action_plan")
+    _print_response_or_die(_request("GET", "/api/user_action_plan", timeout=120))
+
+
+def _h_user_alpha_scoreboard(args: argparse.Namespace) -> None:
+    _print_response_or_die(_request("GET", "/api/user_alpha_scoreboard", params={
+        "days": args.days, "window_days": args.window_days,
+    }))
+
+
+def _h_record_execution(args: argparse.Namespace) -> None:
+    _print_response_or_die(_request("POST", "/api/decisions/execution", json_body={
+        "decision_id": args.decision_id, "executed": not args.rejected, "reason": args.reason,
+        "trade_ids": args.trade_ids, "reported_fills": args.reported_fills, "fill_status": args.fill_status, "context_id": args.context_id,
+        "plan_ref": args.plan_ref, "idempotency_key": args.idempotency_key,
+    }, idempotency_key=args.idempotency_key))
+
+
+def _h_record_feedback(args: argparse.Namespace) -> None:
+    _print_response_or_die(_request("POST", "/api/decisions/feedback", json_body={
+        "decision_id": args.decision_id, "feedback_status": args.feedback_status, "reason": args.reason,
+        "display_confirmed": args.display_confirmed, "context_id": args.context_id,
+        "plan_ref": args.plan_ref, "idempotency_key": args.idempotency_key,
+    }, idempotency_key=args.idempotency_key))
+
+
+def _h_set_allocations(args: argparse.Namespace) -> None:
+    from openinvest.skill_cmds.strategy_cmds import allocation_changes
+    try:
+        body = allocation_changes(args)
+    except (OSError, ValueError) as exc:
+        _die({"status": "error", "error": str(exc)})
+    if body["action_plan_policy"] is not None:
+        body["action_plan_policy"] = body["action_plan_policy"].model_dump()
+    _print_response_or_die(_request("PUT", "/api/strategy/allocations", json_body=body))
+
+
+def _h_confirm_position_limits(args: argparse.Namespace) -> None:
+    _print_response_or_die(_request("PUT", "/api/position_limits", json_body={
+        "symbol": args.symbol, "held_units": args.held_units, "sellable_units": args.sellable_units,
+        "currency": args.currency, "lot_size": args.lot_size, "kind": args.kind, "observed_at": args.observed_at.isoformat(),
+    }))
+
+
 def _h_history(args: argparse.Namespace) -> None:
     _print_response_or_die(_request("GET", "/api/skill/history", params={"n": args.n}))
 
@@ -221,24 +272,137 @@ def _h_doctor(_: argparse.Namespace) -> None:
     _print_json(out)
 
 
-def _idem_key(args: argparse.Namespace) -> str:
-    """动钱命令的幂等键：--idempotency-key 显式给了就复用（重试同一笔），否则本次调用生成
-    一个 uuid4。hub 端同 key 只入账一次（ADR-016）；网络失败时 _request 把 key 回显给 agent。"""
-    return getattr(args, "idempotency_key", None) or str(uuid.uuid4())
+# PortfolioManager 的成功回执。拒绝混用操作字段或夹带未知调试信息。
+_LEDGER_RESULT_FIELDS = {
+    "deposit": {"currency", "amount_deposited", "new_balance", "cny_total"},
+    "withdraw": {"currency", "amount_withdrawn", "new_balance", "cny_total"},
+    "buy": {"symbol", "units_added", "price", "currency", "cost_cny_estimate", "action",
+            "funding_source", "warning", "note"},
+    "sell": {"symbol", "units_sold", "price", "remaining_units", "proceeds_cny_estimate"},
+}
+
+
+def _receipt_fields(pairs: list[tuple[str, Any]]) -> Dict[str, Any]:
+    """拒绝同名字段，避免后一个 status 或金额覆盖前一个。"""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field in ledger receipt")
+    return fields
+
+
+def _matches_ledger_receipt(command: str, sent: Dict[str, Any], reply: Any) -> bool:
+    """只核对本接口实际回传的字段。duplicate 仅表示键已存在，不证明请求参数相同。"""
+    if not isinstance(reply, dict) or "error" in reply or "detail" in reply:
+        return False
+    key = sent["idempotency_key"]
+    if reply.get("status") == "duplicate":
+        return reply.get("idempotency_key") == key
+    if reply.get("status") != "ok" or reply.get("idempotency_key", key) != key:
+        return False
+    if reply.keys() - {"status", "idempotency_key"} - _LEDGER_RESULT_FIELDS[command]:
+        return False
+
+    def number(field: str) -> bool:
+        value = reply.get(field)
+        return type(value) is int or (isinstance(value, float) and math.isfinite(value))
+
+    for name in ("cny_total", "cost_cny_estimate", "proceeds_cny_estimate"):
+        if name in reply and not number(name):
+            return False
+    for name in ("action", "funding_source", "warning", "note"):
+        if name in reply and (not isinstance(reply[name], str) or not reply[name].isprintable()):
+            return False
+    if command in ("deposit", "withdraw"):
+        amount = "amount_deposited" if command == "deposit" else "amount_withdrawn"
+        return (
+            reply.get("currency") == sent["currency"].upper()
+            and number(amount) and reply[amount] == sent["amount"]
+            and number("new_balance")
+        )
+
+    from openinvest.services.symbol_map import canonical_symbol
+
+    units = "units_added" if command == "buy" else "units_sold"
+    symbol = reply.get("symbol")
+    if not isinstance(symbol, str) or not symbol.strip() or not symbol.isprintable():
+        return False
+    kind = sent.get("kind")
+    if canonical_symbol(symbol, kind) != canonical_symbol(sent["symbol"], kind):
+        return False
+    if not (number(units) and reply[units] == sent["units"] and number("price") and reply["price"] == sent["price"]):
+        return False
+    # PortfolioManager 的两个估算字段都直接回传原币浮点乘积，仅现金余额舍入到分。
+    # 兼容省略这些字段的精简回执。回传时按同一乘法核对，不换汇、不舍入。
+    estimate = "cost_cny_estimate" if command == "buy" else "proceeds_cny_estimate"
+    if estimate in reply and reply[estimate] != sent["units"] * sent["price"]:
+        return False
+    if command == "sell":
+        return number("remaining_units") and reply["remaining_units"] >= 0
+    # /api/skill/buy 没有资金来源参数，固定使用 PortfolioManager.buy 的默认扣款方式。
+    if "funding_source" in reply and reply["funding_source"] != "cash_deduct":
+        return False
+    currency = reply.get("currency")
+    return (
+        isinstance(currency, str) and currency.isalpha()
+        and currency == sent.get("currency", currency).upper()
+    )
+
+
+def _post_ledger(args: argparse.Namespace, body: Dict[str, Any]) -> None:
+    """账本 POST 只发一次。普通 HTTP 错误处理会回显响应正文，不适用于账本诊断。"""
+    path = f"/api/skill/{args.cmd}"
+    key = getattr(args, "idempotency_key", None) or str(uuid.uuid4())
+    body["idempotency_key"] = key
+    try:
+        response = requests.request(
+            "POST", _api_base() + path, json=body, headers=_headers(), timeout=30,
+            allow_redirects=False,  # 307/308 会带原请求体再次 POST
+        )
+    except (requests.exceptions.RequestException, ValueError):
+        # 传输或 Location 解析异常可能含 URL、凭据和正文。离开异常上下文再输出。
+        response = None
+    code = response.status_code if response is not None else None
+
+    # JSON 的默认非 ASCII 输出不会转义 DEL / C1、双向控制符或 Unicode 行分隔符。
+    ascii_only = not (key.isascii() and key.isprintable())
+    if response is not None and code == 200:
+        try:
+            reply = json.loads(response.content, object_pairs_hook=_receipt_fields)
+        except (ValueError, RecursionError):
+            reply = None
+        if _matches_ledger_receipt(args.cmd, body, reply):
+            if reply["status"] == "duplicate":
+                # 旧 hub 的自由文本可能建议换键重发。只能确认该键已存在。
+                reply = {"status": "duplicate", "idempotency_key": key}
+            _print_json(reply, ascii_only=ascii_only)
+            return
+
+    # 不保存载荷或其指纹。原键只放在结构化字段里，禁止插入提示或拼成可执行命令。
+    rejection = None
+    if code in (401, 403, 404, 422):
+        rejection = f"hub 拒绝请求（HTTP {code}）。"
+    elif code == 400:
+        # 路由把整个写入过程中的 ValueError 都转为 400。只确认本地可证的参数错误。
+        if args.cmd in ("buy", "sell"):
+            if body["units"] <= 0 or body["price"] <= 0:
+                rejection = "units / price 必须 > 0"
+        elif body["amount"] <= 0:
+            rejection = "amount 必须 > 0"
+    _print_json({
+        "status": "error", "error": rejection or "账本写入结果不确定。",
+        "write_outcome": "rejected" if rejection else "unknown", "retryable": False,
+        "http_status": code, "idempotency_key": key, "request": {"method": "POST", "path": path},
+        "hint": "请保留原键和原请求，核对同一账本，勿自动重发。此版 hub 仅保留最近 500 个键，不比对参数。",
+    }, ascii_only=ascii_only)
+    sys.exit(1)
 
 
 def _h_deposit(args: argparse.Namespace) -> None:
-    key = _idem_key(args)
-    _print_response_or_die(_request("POST", "/api/skill/deposit", json_body={
-        "currency": args.currency, "amount": float(args.amount), "idempotency_key": key,
-    }, idempotency_key=key))
+    _post_ledger(args, {"currency": args.currency, "amount": float(args.amount)})
 
 
 def _h_withdraw(args: argparse.Namespace) -> None:
-    key = _idem_key(args)
-    _print_response_or_die(_request("POST", "/api/skill/withdraw", json_body={
-        "currency": args.currency, "amount": float(args.amount), "idempotency_key": key,
-    }, idempotency_key=key))
+    _post_ledger(args, {"currency": args.currency, "amount": float(args.amount)})
 
 
 def _h_buy(args: argparse.Namespace) -> None:
@@ -250,24 +414,21 @@ def _h_buy(args: argparse.Namespace) -> None:
             "hint": "在 hub 机器上跑 `run.sh buy ... --existing-position`，"
                     "或用 remote MCP 的 `record_existing_position` 工具。",
         })
-    key = _idem_key(args)
     body = {
         "symbol": args.symbol, "units": float(args.units), "price": float(args.price),
-        "kind": args.kind, "unit_label": args.unit_label, "idempotency_key": key,
+        "kind": args.kind, "unit_label": args.unit_label,
     }
     # 不写 --currency 就不带这个键（不发 null）：新 hub 按持仓币种记；还没升级的 hub
     # 回落到它自己的默认 CNY，至少不会因为 null 校验失败而 422
     if args.currency:
         body["currency"] = args.currency
-    _print_response_or_die(_request("POST", "/api/skill/buy", json_body=body, idempotency_key=key))
+    _post_ledger(args, body)
 
 
 def _h_sell(args: argparse.Namespace) -> None:
-    key = _idem_key(args)
-    _print_response_or_die(_request("POST", "/api/skill/sell", json_body={
+    _post_ledger(args, {
         "symbol": args.symbol, "units": float(args.units), "price": float(args.price),
-        "idempotency_key": key,
-    }, idempotency_key=key))
+    })
 
 
 def _h_delete_holding(args: argparse.Namespace) -> None:
@@ -277,6 +438,7 @@ def _h_delete_holding(args: argparse.Namespace) -> None:
 
 
 def _h_prepare_committee(args: argparse.Namespace) -> None:
+    _reject_remote_research_ref(args, "prepare_committee")
     # prepare 在 hub 拉 2y 行情 + 事实块，秒级到几十秒
     _print_response_or_die(_request(
         "POST", "/api/committee/prepare",
@@ -320,6 +482,9 @@ def _h_explain_decision(args: argparse.Namespace) -> None:
     该端点不带 path snapshot（web API 不再新增端点）→ path_snapshot 恒为 None；
     要 snapshot 用 hub 的 remote MCP explain_decision。"""
     from openinvest.core.decision_ledger import parse_committee_text, parse_decision_id
+    if "/" not in args.decision_id:
+        _die({"status": "error", "error": "The legacy REST hub only serves day/symbol transcripts.",
+              "hint": "Use explain_decision on the hub's remote MCP for a decision UUID."})
     try:
         date, symbol = parse_decision_id(args.decision_id)
     except ValueError as e:
@@ -359,6 +524,7 @@ def _h_run_committee(args: argparse.Namespace) -> None:
 
     LLM key 只在 hub 的 .env；进度打 stderr，最终 JSON 打 stdout。
     """
+    _reject_remote_research_ref(args, "run_committee")
     symbol = args.symbol
     safe_sym = safe_symbol(symbol)
 
@@ -370,19 +536,25 @@ def _h_run_committee(args: argparse.Namespace) -> None:
             timeout=15, ok_404=True,
         )
         if r.status_code == 200:
-            from openinvest.capabilities.committee.i18n import bilingual
-            _print_json({
-                "status": "cached",
-                "reason": bilingual(
-                    "今天已经跑过这个资产了；用 --force 重跑",
-                    "This asset already ran today; pass --force to rerun.",
-                ),
-                "transcript_path": f"(hub) memory/.committee/{today}/{safe_sym}.md",
-                "transcript_md": r.json().get("content", ""),
-                # 与 fresh 路径 / 本地 CLI 同款；旧 hub 没这个字段 → None
-                "confidence_lookup": r.json().get("confidence_lookup"),
-            })
-            return
+            from openinvest.core.decision_ledger import parse_input_health
+
+            body = r.json()
+            text = body.get("content", "")
+            health = parse_input_health(text)
+            if "## Input Health" not in text or (health and health.get("research_view") is None):
+                from openinvest.capabilities.committee.i18n import bilingual
+                _print_json({
+                    "status": "cached",
+                    "reason": bilingual(
+                        "今天已经跑过这个资产了；用 --force 重跑",
+                        "This asset already ran today; pass --force to rerun.",
+                    ),
+                    "transcript_path": f"(hub) memory/.committee/{today}/{safe_sym}.md",
+                    "transcript_md": text,
+                    # 与 fresh 路径 / 本地 CLI 同款；旧 hub 没这个字段 → None
+                    "confidence_lookup": body.get("confidence_lookup"),
+                })
+                return
 
     # 触发
     r = _request("POST", "/api/committee/run", json_body={
@@ -483,6 +655,12 @@ def _h_run_committee(args: argparse.Namespace) -> None:
 _HANDLERS: Dict[str, Callable[[argparse.Namespace], None]] = {
     "status": _h_status,
     "strategy": _h_strategy,
+    "user_action_plan": _h_user_action_plan,
+    "user_alpha_scoreboard": _h_user_alpha_scoreboard,
+    "record_execution": _h_record_execution,
+    "record_feedback": _h_record_feedback,
+    "confirm_position_limits": _h_confirm_position_limits,
+    "set_allocations": _h_set_allocations,
     "history": _h_history,
     "what_if": _h_what_if,
     "doctor": _h_doctor,

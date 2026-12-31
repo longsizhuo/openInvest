@@ -95,13 +95,14 @@ def test_read_not_found(tmp_path, monkeypatch):
 
 
 def test_read_corrupt_json(tmp_path, monkeypatch):
-    """status.json 损坏时 read 返回 None（不抛异常）"""
+    """A corrupt task record must not look like a task that was never created."""
     monkeypatch.setattr(sb, "_COMMITTEE_DIR", tmp_path / ".committee")
     task_dir = tmp_path / ".committee" / "corrupt-task"
     task_dir.mkdir(parents=True)
     (task_dir / "status.json").write_text("{ invalid json <<<", encoding="utf-8")
 
-    assert sb.read_committee_status("corrupt-task") is None
+    with pytest.raises(json.JSONDecodeError):
+        sb.read_committee_status("corrupt-task")
 
 
 def test_write_is_atomic(tmp_path, monkeypatch):

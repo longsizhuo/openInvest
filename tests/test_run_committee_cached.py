@@ -126,14 +126,16 @@ def test_persist_roundtrip_cio_memo_verbatim(mem_root):
                              macro_view="MACRO risk_on", quant_view="QUANT bullish",
                              risk_view="SIGNAL: ok\nMARKET_RISK: ordinary\nLIQUIDITY: available", cio_memo=_MEMO)
     verdict = {"verdict": "ACCUMULATE", "confidence": 0.7, "dominant_view": "quant", "alloc_cny": 800,"reasoning_review":{"status":"passed","origin":"synthetic_unit_fixture"}}
-    persist._persist(report, verdict, debate_meta={"max_rounds": 2, "final_round": 2, "converged": True})
+    health = persist._persist(report, verdict, debate_meta={"max_rounds": 2, "final_round": 2, "converged": True})
     md = mem_root / ".committee" / datetime.now().strftime("%Y-%m-%d") / "TESTSYM.md"
     got = parse_committee_text(md.read_text(encoding="utf-8"))
+    assert got["input_health"] == health
     assert got["cio_memo"] == _MEMO
     assert got["verdict"] == "ACCUMULATE" and got["input_health"]["schema"] == 1   # 别的块没被吞
 
 
-def test_coordinator_roundtrip_cio_memo_verbatim(mem_root):
+@pytest.mark.parametrize("with_research", [False, True])
+def test_coordinator_roundtrip_cio_memo_verbatim(mem_root, research_publication, with_research):
     """同上，走 Coordinator 落盘（save_committee_transcript 的 `### CIO` 版式，后面还有 QUANT / RISK 小节）。"""
     from pathlib import Path
 
@@ -142,11 +144,22 @@ def test_coordinator_roundtrip_cio_memo_verbatim(mem_root):
            "=== RISK_R1 ===\nSIGNAL: concerned\nSTRENGTH: 5\nMARKET_RISK: elevated\nLIQUIDITY: available\n\n"
            f"=== CIO ===\n{_MEMO}\n\n"
            "=== QUANT ===\nSIGNAL: bullish\n\n=== RISK ===\nSIGNAL: concerned\n")
-    saved = save_committee_transcript("TESTSYM", raw, provider="hermes", context_id=context_id("TESTSYM"))["saved"]
+    facts = {}
+    if with_research:
+        from openinvest.core.committee.evidence import research_for_symbol
+        from openinvest.core.decision_evidence import utc_now
+        from openinvest.services.research_bundle import resolve_research_view
+
+        ref = research_publication(mem_root.parent, expires_at="2025-05-01T00:00:00Z")
+        facts["research_view"] = research_for_symbol(resolve_research_view(ref, utc_now(), "advice", root=mem_root.parent), "TESTSYM")
+    ident = context_id("TESTSYM", **facts)
+    saved = save_committee_transcript("TESTSYM", raw, provider="hermes", context_id=ident)["saved"]
     text = Path(saved).read_text(encoding="utf-8")
     assert "### QUANT\n" in text and "### RISK\n" in text      # CIO 后面确有别的小节
     got = parse_committee_text(text)
     assert got["cio_memo"] == _MEMO
+    assert got["input_health"]["context_id"] == ident
+    assert got["input_health"].get("research_view") == facts.get("research_view")
     assert "SIGNAL: bullish" not in got["cio_memo"]              # 没吞后面的小节
 
 
@@ -176,6 +189,9 @@ def test_cli_cached_run_committee_works_without_llm_key(monkeypatch, capfd, tmp_
     cc.cmd_run_committee(argparse.Namespace(symbol="AAPL", force=False, max_rounds=1))
     out = json.loads(capfd.readouterr().out)
     assert out["status"] == "cached" and "Input Health" in out["transcript_md"]
+    health = parse_committee_text(out["transcript_md"])["input_health"]
+    assert (out["decision_id"], out["context_id"]) == (health["decision_id"], health["context_id"])
+    assert out["transcript_path"].endswith(f"/.evidence/transcripts/{health['decision_id']}.md")
     assert len(reads)==1, "Return the same validated text snapshot; do not reread mutable latest"
 
 
@@ -207,6 +223,8 @@ def test_mcp_cached_run_committee_carries_memo_and_input_health(monkeypatch, tmp
     out = out.get("result", out)
     assert out["cached"] is True and out["verdict"] == "ACCUMULATE"
     assert out["input_health"]["rewritten"] == ["single_invest_cap"]
+    assert (out["decision_id"], out["context_id"]) == (
+        out["input_health"]["decision_id"], out["input_health"]["context_id"])
     assert out["cio_memo"].startswith("VERDICT: ACCUMULATE") and "钳制" in out["cio_memo"]
 
 
@@ -236,7 +254,7 @@ def test_mcp_failed_transcript_is_not_served_as_cache(monkeypatch, tmp_path):
         calls.append(kw)
         p = tmp_path / "memory" / ".committee" / datetime.now().strftime("%Y-%m-%d") / "AAPL.md"
         p.write_text(PERSIST_MD, encoding="utf-8")   # 重跑成功落盘
-        return {"asset_committees": {"AAPL": {"verdict": {"verdict": "ACCUMULATE", "confidence": 0.7}}}}
+        return {"asset_committees": {"AAPL": {"verdict": {"verdict": "ACCUMULATE", "confidence": 0.7, "decision_id": "a" * 32, "context_id": "b" * 32}}}}
 
     monkeypatch.setattr("openinvest.core.committee_runner.run_committee_session", fake_session)
     res = _call_mcp({"symbol": "AAPL"})
@@ -267,7 +285,7 @@ def test_mcp_degraded_transcript_is_retried_after_source_recovery(monkeypatch, t
     calls=[]
     def recovered(**kw):
         calls.append(kw);path.write_text(PERSIST_MD)
-        return {"asset_committees":{"AAPL":{"verdict":{"verdict":"ACCUMULATE","confidence":.7,"alloc_cny":0,"reasoning_review":{"status":"passed","origin":"synthetic_fixture"}}}}}
+        return {"asset_committees":{"AAPL":{"verdict":{"verdict":"ACCUMULATE","decision_id":"a"*32,"context_id":"b"*32,"confidence":.7,"alloc_cny":0,"reasoning_review":{"status":"passed","origin":"synthetic_fixture"}}}}}
     monkeypatch.setattr("openinvest.core.committee_runner.run_committee_session",recovered)
     res=_call_mcp({"symbol":"AAPL"})
     out=res.structuredContent;out=out.get("result",out)
@@ -279,14 +297,25 @@ def test_mcp_fresh_degraded_returns_verdict_with_flag(monkeypatch, tmp_path):
     monkeypatch.setattr("openinvest.jobs.verdict_review.load_confidence_lookup", lambda: {})
 
     def fake_session(**kw):
-        p.write_text(DEGRADED_MD, encoding="utf-8")
-        return {"asset_committees": {"AAPL": {"verdict": {"verdict": "ACCUMULATE", "confidence": 0.7}}}}
+        # A same-day concurrent run publishes a healthy latest transcript.
+        p.write_text(PERSIST_MD, encoding="utf-8")
+        return {"asset_committees": {"AAPL": {
+            "verdict": {"verdict": "ACCUMULATE", "confidence": 0.7, "decision_id": "a" * 32, "context_id": "b" * 32},
+            "input_health": {"worker_unavailable": ["risk"]},
+        }}}
 
     monkeypatch.setattr("openinvest.core.committee_runner.run_committee_session", fake_session)
     res = _call_mcp({"symbol": "AAPL", "force": True})
     out = res.structuredContent
     out = out.get("result", out)
     assert not res.isError and out["verdict"]["verdict"] == "ACCUMULATE" and "risk" in out["degraded"]
+
+
+def test_private_mcp_rejects_a_verdict_returned_without_its_identity(monkeypatch):
+    monkeypatch.setattr("openinvest.core.committee_runner.run_committee_session",
+                        lambda **kw: {"asset_committees": {"AAPL": {"verdict": {"verdict": "HOLD"}}}})
+    result = _call_mcp({"symbol": "AAPL", "force": True})
+    assert result.isError and "decision_id" in result.content[0].text
 
 
 def _cli_env(monkeypatch, tmp_path, text):
@@ -303,6 +332,23 @@ def _cli_env(monkeypatch, tmp_path, text):
     md.parent.mkdir(parents=True)
     md.write_text(bind_cached_transcript(tmp_path/"memory", "AAPL", text), encoding="utf-8")
     return cc, md
+
+
+def test_cli_fresh_identity_survives_a_later_run(monkeypatch, capfd, tmp_path):
+    cc, md = _cli_env(monkeypatch, tmp_path, PERSIST_MD)
+    first = parse_committee_text(md.read_text())["input_health"]
+    verdict = {"verdict": "ACCUMULATE", "confidence": .7, "alloc_cny": 100,
+               "reasoning_review": {"status": "passed"}, "decision_id": first["decision_id"],
+               "context_id": first["context_id"]}
+    # The day file now belongs to a different, degraded run.
+    md.write_text(bind_cached_transcript(tmp_path / "memory", "AAPL", DEGRADED_MD))
+    monkeypatch.setattr("openinvest.core.committee_runner.run_committee_session",
+                        lambda **kw: {"asset_committees": {"AAPL": {"verdict": verdict, "input_health": first}}})
+    cc.cmd_run_committee(argparse.Namespace(symbol="AAPL", force=True, max_rounds=1))
+    out = json.loads(capfd.readouterr().out)
+    assert out["decision_id"] == first["decision_id"] and out["context_id"] == first["context_id"]
+    assert out["transcript_path"].endswith(f"/.evidence/transcripts/{first['decision_id']}.md")
+    assert "degraded" not in out
 
 
 def test_cli_unclear_cache_reruns_and_fresh_unclear_exits_1(monkeypatch, capfd, tmp_path):

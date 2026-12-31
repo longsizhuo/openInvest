@@ -166,7 +166,14 @@ def test_llm_telemetry_appends_under_sidecar_lock(tmp_path, monkeypatch):
     assert _leftover_locks(tmp_path) == []
 
 
+def _seed_recommendation():
+    day = MemoryStore().root / ".committee" / "2026-10-18"
+    day.mkdir(parents=True)
+    (day / "GC_F.md").write_text("**Symbol**: GC=F\n**Verdict**: BUY (confidence 0.80)\n")
+
+
 def test_record_execution_idempotent_under_concurrency_and_leaves_no_lock(tmp_path):
+    _seed_recommendation()
     p = tmp_path / ".dreams" / "executions.jsonl"
     ts = [threading.Thread(target=record_execution, args=("2026-10-18/GC=F", True),
                            kwargs={"reason": "r", "path": p}) for _ in range(12)]
@@ -184,6 +191,7 @@ def test_record_execution_still_excludes_old_version_process_flocking_data_file(
     否则混跑期间 ADR-016 的幂等闸在新旧进程之间不互斥 → 重复记账。"""
     import time
 
+    _seed_recommendation()
     p = tmp_path / ".dreams" / "executions.jsonl"
     p.parent.mkdir(parents=True)
     old = open(p, "a+", encoding="utf-8")        # "旧进程"：直接 flock 数据文件

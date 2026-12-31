@@ -61,22 +61,25 @@ automatically calls DeepSeek to parse it into the v2 schema.
 
 Once you have the answers:
 
-```bash
-echo '{
-  "profile": {
-    "name": "<Q1>",
-    "risk_tolerance": "<Q2>",
-    "last_run_date": "<today YYYY-MM-DD>",
-    "holdings_description": "<Q3 user's answer, pasted here verbatim>",
-    "current_assets": {"cash_cny": <CNY cash from Q3>, "aud_cash": <AUD cash from Q3>},
-    "investment_strategy": {
-      "target_allocation_stock": 0.7,
-      "target_allocation_cash": 0.3,
-      "max_single_invest_cny": 10000
-    }
-  }
-}' | <skill-dir>/scripts/run.sh init --from-stdin
+Prefer `profile.holdings_v2` for structured cash and positions without model parsing.
+Use a JSON serializer and a private file with owner-only permissions. Never paste
+user answers into a shell command. Delete the temporary file after use.
+
+```json
+{"profile":{"name":"Example","risk_tolerance":"Balanced","holdings_v2":{"cash":{"CNY":500},"holdings":[]}}}
 ```
+
+```bash
+<skill-dir>/scripts/run.sh init --from-stdin < "/absolute/path/to/private-onboarding.json"
+```
+
+If the user prefers `holdings_description`, the configured model service receives
+the entire text, including quantities, costs and cash. The CLI reports the destination
+before writing or sending when approval is missing. Show the user the origin and
+request permission for this transfer. Only after explicit approval, add
+`--allow-llm-origin ORIGIN` to this invocation. Never store approval in the profile.
+A configured key alone gives no permission to send holdings.
+
 
 Always copy the cash the user mentioned in Q3 into `current_assets.cash_cny` / `aud_cash` (0 only
 if they really have none): without a key, or when the parse fails, that is the only cash recorded.

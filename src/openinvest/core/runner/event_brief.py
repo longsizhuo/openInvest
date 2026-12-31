@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 # 格式化纯核已迁 event_format（ADR-026）——导回保持历史导出面
-from openinvest.core.runner.event_format import format_event_brief  # noqa: F401
+from openinvest.core.runner.event_format import EventBrief, _source_clock, format_event_brief  # noqa: F401
 
 import logging
 import os
 from openinvest.core.evidence_eligibility import EvidenceIntegrityError
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 log = logging.getLogger(__name__)
@@ -48,6 +48,48 @@ def _check_as_of(as_of: Optional[datetime]) -> None:
         raise ValueError(f"as_of 必须是带时区的 datetime，收到 {as_of!r}")
 
 
+def _read_trigger_event(store, event_id):
+    snapshot = getattr(store, "get_event_with_sources", None)
+    current = snapshot(event_id) if callable(snapshot) else store.get_event(event_id)
+    if not current:
+        return None
+    event = dict(current)
+    if "sources" not in event:
+        event["sources"] = store.get_sources(event_id)
+    event["_trigger_required"] = True
+    return event
+
+
+def _pending_trigger_events(symbol, store, *, already_read=(), strict=False):
+    """Fetch only this asset's outstanding causes, retaining exact event versions."""
+    from openinvest.services.agent_queue import pending_committee_items
+    from openinvest.services.symbol_map import news_symbols_for
+
+    root = getattr(store, "data_root", None)
+    if root is None:
+        return []
+    matching_symbols = news_symbols_for(symbol) if strict else frozenset()
+    seen = set(already_read)
+    result = []
+    for group in pending_committee_items(memory_root=root / "memory"):
+        if group["symbol"].upper() != symbol.upper():
+            continue
+        for event_id in group["event_ids"]:
+            if event_id in seen:
+                continue
+            seen.add(event_id)
+            event = _read_trigger_event(store, event_id)
+            if event is None:
+                if strict:
+                    raise EvidenceIntegrityError("DATA_UNTRUSTED: pending event no longer qualified or unavailable")
+                continue
+            affected = {value.upper() for value in event.get("affected_symbols", [])}
+            if strict and affected and not affected & matching_symbols:
+                continue
+            result.append(event)
+    return result
+
+
 def _recall_events(symbol: str, *, as_of: Optional[datetime] = None) -> List[Dict[str, Any]]:
     """事件 RAG 召回（原始事件列表）。flag 关 / store 缺 / 召回失败 → []，不阻断 committee。
 
@@ -67,29 +109,18 @@ def _recall_events(symbol: str, *, as_of: Optional[datetime] = None) -> List[Dic
         # embed_query：hash provider 返回 None → 不精排、按时间倒序（hash 精排 = 随机挑，2026-10-08）
         q_embed = embed_query(symbol) if store.vec_loaded else None
         # issue #26: 召回时把用户标的扩展为代理集合（NDQ.AX 也命中 ^NDX 指数事件）
-        from openinvest.services.symbol_map import proxy_symbols_for
+        from openinvest.services.symbol_map import news_symbols_for
         events = store.recall(
             symbol,
             time_window_days=cfg.event.rag_window_days,
             min_severity=cfg.event.rag_min_severity,
             top_k=cfg.event.rag_top_k,
             query_embedding=q_embed,
-            aliases=sorted(proxy_symbols_for(symbol)),
+            aliases=sorted(news_symbols_for(symbol)),
             as_of=as_of,
         )
         if as_of is None:
-            from openinvest.services.agent_queue import pending_committee_items
-            pending = pending_committee_items(memory_root=store.data_root / "memory")
-            requested=[]
-            for group in pending:
-                if group["symbol"] != symbol:
-                    continue
-                for eid in group["event_ids"]:
-                    event=store.get_event(eid)
-                    if event:
-                        event["sources"]=store.get_sources(eid)
-                        event["_trigger_required"]=True
-                        requested.append(event)
+            requested = _pending_trigger_events(symbol, store)
             seen=set()
             events=[event for event in requested+events if not (event["event_id"] in seen or seen.add(event["event_id"]))]
         return events
@@ -114,10 +145,58 @@ def _with_source_quality(brief,*,store=None):
     except EvidenceIntegrityError:raise
     except Exception as exc:raise EvidenceIntegrityError("DATA_UNTRUSTED: source verification state unavailable") from exc
     if not isinstance(state,dict):return brief
-    from openinvest.core.runner.event_format import EventBrief
     note=(f"[SOURCE_QUALITY] {state['current_unqualified_events']} 条近期事件未通过来源用途核验，未作为当前来源事实使用；"
           "这不是没有新闻或风险正常的证据。\n\n") if state.get("current_unqualified_events") else ""
-    return EventBrief(note+str(brief),getattr(brief,"event_versions",{}),state)
+    return EventBrief(note+str(brief), getattr(brief,"event_versions",{}), state,
+                      getattr(brief, "release_reports", ()), getattr(brief, "finbert_reports", ()))
+
+
+def build_event_brief(events, *, as_of=None):
+    """Score one qualified, timestamped publisher source per event before rendering."""
+    from openinvest.core.config import load_config
+
+    if not events or not load_config().event.finbert_enabled:
+        return format_event_brief(events)
+    from openinvest.services.finbert_sentiment import NewsText, score_news
+
+    cutoff = as_of if as_of is not None else datetime.now(timezone.utc)
+    reports = []
+    texts = []
+    for event in events:
+        observed = _source_clock(event.get("revision_observed_at"))
+        version = event.get("_version_id")
+        if (observed == "unknown" or not event.get("affected_symbols") or not event.get("event_id")
+                or type(version) is not int or version <= 0 or event.get("event_type") in ("price_action", "price_alert")):
+            continue
+        version_at = datetime.fromisoformat(observed)
+        candidates = []
+        for source in event.get("sources", ()):
+            evidence = source.get("reporting_evidence") or {}
+            if (evidence.get("allowed") is not True or not evidence.get("source_id")
+                    or source["src_name"].split(":")[0] in ("ddgs", "searxng")):
+                continue
+            title, summary = source.get("title") or "", source.get("snippet") or ""
+            published = _source_clock(source.get("published_at"))
+            acquired = _source_clock(evidence.get("acquired_at") or source.get("fetched_at"))
+            if "unknown" in (published, acquired) or not (title.strip() or summary.strip()):
+                continue
+            pub_at, acq_at = datetime.fromisoformat(published), datetime.fromisoformat(acquired)
+            available_at = max(acq_at, version_at)
+            if pub_at <= acq_at and available_at <= cutoff:
+                candidates.append((pub_at, acq_at, evidence["source_id"], title, summary))
+        if not candidates:
+            continue
+        published, acquired, source_id, title, summary = min(candidates)
+        available = max(acquired, version_at)
+        texts.append(NewsText(title, summary, published, available))
+        reports.append({"event_id": event["event_id"], "event_version": version,
+                        "affected_symbols": event["affected_symbols"], "source_id": source_id,
+                        "published_at": published.isoformat(), "available_at": available.isoformat()})
+    predictions = score_news(texts, as_of=cutoff)
+    return format_event_brief(events, finbert_by_event={
+        report["event_id"]: {**report, **prediction.as_dict()}
+        for report, prediction in zip(reports, predictions, strict=True) if prediction is not None
+    })
 
 
 def _resolve_event_brief(
@@ -130,7 +209,7 @@ def _resolve_event_brief(
     2. env INVEST_EVENT_RAG_ENABLED 显式设 false → 返回 ""
     3. EventStore.recall(symbol) → format_event_brief
 
-    任何异常都降级为 ""，不阻断 committee。
+    召回失败降级为空 brief。已启用的本地情绪模型加载失败时向调用方报错。
 
     as_of（issue #196）：透传 EventStore.recall(as_of=)，回测 as-of-D 只召回 D 时刻
     已入库的事件（created_at 口径）。None = 生产现行为。
@@ -143,14 +222,8 @@ def _resolve_event_brief(
     _check_as_of(as_of)
     if override is not None:
         return override
-    try:
-        brief=format_event_brief(_recall_events(symbol, as_of=as_of))
-        return _with_source_quality(brief) if as_of is None else brief
-    except EvidenceIntegrityError:
-        raise
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"event brief 格式化失败 {symbol}: {type(e).__name__}: {e}")
-        return ""
+    brief = build_event_brief(_recall_events(symbol, as_of=as_of), as_of=as_of)
+    return _with_source_quality(brief) if as_of is None else brief
 
 
 def resolve_event_brief_multi(
@@ -196,14 +269,8 @@ def resolve_event_brief_multi(
             raise
         except Exception as e:  # noqa: BLE001
             log.warning(f"resolve_event_brief_multi: {sym} 召回失败（已跳过）: {type(e).__name__}: {e}")
-    try:
-        brief=format_event_brief(events)
-        return _with_source_quality(brief) if as_of is None else brief
-    except EvidenceIntegrityError:
-        raise
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"resolve_event_brief_multi: 格式化失败（退化为空）: {type(e).__name__}: {e}")
-        return ""
+    brief = build_event_brief(events, as_of=as_of)
+    return _with_source_quality(brief) if as_of is None else brief
 
 # 注：_EVENT_STORE_SINGLETON 是模块级可变单例，刻意不放进 __all__——
 # 否则 façade 的 `import *` 会带出一个 import 时的 None 快照（不跟踪真单例），

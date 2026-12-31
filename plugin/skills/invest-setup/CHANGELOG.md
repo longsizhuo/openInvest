@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.7.1](https://github.com/longsizhuo/openInvest/compare/invest-setup-skill-v0.7.0...invest-setup-skill-v0.7.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **import:** require model origin approval before sending holdings ([#686](https://github.com/longsizhuo/openInvest/issues/686)) ([0b69d7f](https://github.com/longsizhuo/openInvest/commit/0b69d7fa381670d1399e9eea2a26b6b2b11051d9))
+
+## [0.7.0](https://github.com/longsizhuo/openInvest/compare/invest-setup-skill-v0.6.0...invest-setup-skill-v0.7.0) (2026-12-07)
+
+
+### Features
+
+* **plugin:** share MCP workflows with remote-first onboarding ([2a1e7a2](https://github.com/longsizhuo/openInvest/commit/2a1e7a2cd56367497dd223447c1de42fb16d327f))
+
+
+### Bug Fixes
+
+* **plugin:** isolate Hermes digest environment and require cron opt-in ([95a516d](https://github.com/longsizhuo/openInvest/commit/95a516deb294a67ff60942eb1768edbb105020db))
+* **setup:** distinguish bundled local binding from user deployment choice ([8dc68eb](https://github.com/longsizhuo/openInvest/commit/8dc68ebfd897dac15169d69631d5ece561bc734d))
+
 ## [0.6.0](https://github.com/longsizhuo/openInvest/compare/invest-setup-skill-v0.5.4...invest-setup-skill-v0.6.0) (2026-10-27)
 
 

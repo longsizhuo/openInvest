@@ -14,7 +14,8 @@ import pytest
 @pytest.fixture
 def _isolated_market_db(monkeypatch, tmp_path):
     import openinvest.db.market_store as ms
-    monkeypatch.setattr(ms, "DB_PATH", str(tmp_path / "market_data.db"))
+    from tests.backtest_workspace import bind_workspace
+    bind_workspace(monkeypatch, tmp_path)
     return ms
 
 

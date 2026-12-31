@@ -48,7 +48,8 @@ def _to_http(fn, *args, **kwargs) -> StrategyWriteResponse:
 def put_allocations(body: AllocationsRequest = Body(...)) -> StrategyWriteResponse:
     """改资产配置目标（stock/cash 比例）。两者之和必须 ≈ 1（schema 强约束）"""
     return _to_http(
-        svc.set_allocations, body.target_allocation_stock, body.target_allocation_cash
+        svc.set_allocations, body.target_allocation_stock, body.target_allocation_cash,
+        target_pcts=body.target_pcts, alerts=body.alerts, action_plan_policy=body.action_plan_policy,
     )
 
 
@@ -81,5 +82,5 @@ def update_target_asset(
     tags=["strategy_write"],
 )
 def delete_target_asset(symbol: str) -> StrategyWriteResponse:
-    """删除 target_asset。schema 要求至少剩 1 个，否则 400"""
+    """删除 target_asset（允许删到空列表，方便全清仓或重构配置）"""
     return _to_http(svc.remove_target_asset, symbol)

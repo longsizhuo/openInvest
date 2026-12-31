@@ -62,6 +62,16 @@ For each input item, return a JSON object with these EXACT fields:
 - affected_symbols: yfinance tickers actually moved by this event (e.g. ["NVDA", "NDQ.AX"]). May be empty.
 - ts: ISO 8601 timestamp from the input's "published" field; if missing, copy "fetched_at"
 
+- release_comparison: optional, ONLY if the source reports both an actual release and pre-release consensus.
+  Use {"symbol": affected ticker, "headline": {"metric", "actual", "reference", "quote"}}. Supported metrics
+  are eps, revenue, operating_margin, inflation_rate, policy_rate and unemployment_rate. For issuer data
+  use the reporting issuer's own ticker, never its ETF, peers or supplier. For macro use an affected ticker.
+  Copy actual and consensus amounts verbatim WITH explicit matching units (e.g. "$1.05" and "$1.00").
+  Copy one exact headline/snippet excerpt containing BOTH amounts. If explicitly reported, include a second
+  "guidance" pair using eps, revenue or operating_margin, with new and prior issuer guidance for the same
+  fiscal period/metric/basis. Never substitute a reported result, analyst estimate, range endpoint,
+  or prior-year result for prior guidance. Omit any comparison with ambiguous roles, units or fiscal periods.
+
 Rules:
 - A "risk" event creates probable downside for the listed symbols; "opportunity" creates upside.
 - "neutral" means routine reporting (e.g. analyst restate, generic market summary). Use it liberally — most news is neutral.
@@ -85,6 +95,16 @@ Return STRICT JSON: an object with one key "events" whose value is the list. No 
 """
 
 
+_FATAL_PROVIDER_HTTP_STATUSES = frozenset({401, 402, 403})
+
+
+def _provider_http_status(exc: BaseException) -> Optional[int]:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status if isinstance(status, int) and 100 <= status <= 599 else None
+
+
 def normalize(
     items: List[RawNewsItem],
     *,
@@ -94,6 +114,7 @@ def normalize(
     skip_embedding: bool = False,
     stats: Optional[Dict[str, int]] = None,
     reuse_store=None,
+    authorize_source_use=None,
 ) -> List[NormalizedEvent]:
     """批量归一化。空 items 返回 []，缺 LLM key 返回 []。
 
@@ -114,6 +135,9 @@ def normalize(
             planned=reuse_store.normalization_input(item)
             if planned['status']=='reuse':
                 cached.append(NormalizedEvent(index,dict(planned['event']),raw_item=item,reused=True))
+            elif authorize_source_use and planned['status'] != 'normalize':
+                from openinvest.core.evidence_eligibility import EvidenceIntegrityError
+                raise EvidenceIntegrityError('scheduled_source_verification_required')
             else:
                 pending.append(item);indexes.append(index)
         items=pending
@@ -133,10 +157,13 @@ def normalize(
 
     results: List[NormalizedEvent] = list(cached)
     # 分批，每批 MAX_BATCH 条
-    for i in range(0, len(items), MAX_BATCH):
+    total_batches = -(-len(items) // MAX_BATCH)
+    for batch_idx, i in enumerate(range(0, len(items), MAX_BATCH)):
         batch = items[i:i + MAX_BATCH]
         if stats is not None:
             stats["batches"] += 1
+        if authorize_source_use:
+            authorize_source_use(batch)
         try:
             batch_events = _call_flash_batch(
                 batch,
@@ -144,11 +171,27 @@ def normalize(
                 model=model or _m,
                 api_key=api_key,
                 base_url=base_url or _bu,
+                provider=_p,
             )
         except Exception as e:
             log.warning(f"normalize batch starting idx={i} 失败: {type(e).__name__}: {e}")
             if stats is not None:
                 stats["failed_batches"] += 1
+            http_status = _provider_http_status(e)
+            if http_status in _FATAL_PROVIDER_HTTP_STATUSES:
+                remaining = total_batches - batch_idx - 1
+                if remaining > 0:
+                    log.warning(
+                        "normalize 命中致命 Provider 错误 HTTP %d，熔断跳过剩余 %d 批",
+                        http_status,
+                        remaining,
+                    )
+                    if stats is not None:
+                        stats["batches"] += remaining
+                        stats["failed_batches"] += remaining
+                if stats is not None:
+                    stats["aborted_fatal_status"] = http_status
+                break
             continue
 
         rejected_index=False
@@ -162,7 +205,22 @@ def normalize(
             ne.raw_idx=indexes[ne.raw_idx]
             raw = originals[ne.raw_idx] if 0 <= ne.raw_idx < len(originals) else None
             ne.raw_item = raw
+            comparison = ne.event.pop("release_comparison", None)
+            if comparison is not None:
+                from openinvest.calc.news_reaction import ReleaseComparison
+                try:
+                    parsed = ReleaseComparison.from_source(comparison, ne.event["affected_symbols"], raw.title, raw.snippet)
+                except ValueError as exc:
+                    # Preserve a qualified first-order risk even when the model
+                    # failed to extract an auditable second-order comparison.
+                    log.warning("Rejected release comparison at input %d: %s", ne.raw_idx, exc)
+                    if stats is not None:
+                        stats["rejected_release_comparisons"] = stats.get("rejected_release_comparisons", 0) + 1
+                else:
+                    ne.event["release_comparison"] = parsed.model_dump(exclude_none=True)
             if not skip_embedding:
+                if authorize_source_use:
+                    authorize_source_use([raw])
                 ne.embedding = embed_text(ne.event["one_line_claim"])
             results.append(ne)
         if rejected_index and stats is not None:stats['failed_batches']+=1
@@ -176,6 +234,7 @@ def _call_flash_batch(
     model: str,
     api_key: str,
     base_url: str,
+    provider: str = "openai",
 ) -> List[NormalizedEvent]:
     """单批调用 flash，返回 NormalizedEvent 列表（embedding 暂为空，由 normalize 加）"""
     from openai import OpenAI
@@ -198,17 +257,15 @@ def _call_flash_batch(
         f"<news_items>\n{json.dumps(payload_items, ensure_ascii=False)}\n</news_items>"
     )
 
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    from openinvest.utils.llm import get_thinking_disable_kwargs, openai_client_kwargs
+    client = OpenAI(**openai_client_kwargs(api_key, base_url))
     meta = TelemetryMeta(
         agent_role="event_normalizer",
-        provider="deepseek",
+        provider=provider,
         model=model,
     )
     t0 = time.time()
-    extra: Dict[str, Any] = {}
-    if "v4" in model:
-        # v4-flash 默认 thinking 模式且不兼容 response_format / 大 batch；关闭
-        extra["extra_body"] = {"thinking": {"type": "disabled"}}
+    extra: Dict[str, Any] = get_thinking_disable_kwargs(model)
     resp = client.chat.completions.create(
         model=model,
         messages=[
@@ -347,4 +404,6 @@ def _sanitize_event(raw: Dict[str, Any], *, offset: int) -> Optional[NormalizedE
         "entities": entities,
         "affected_symbols": affected,
     }
+    if raw.get("release_comparison") is not None:
+        event["release_comparison"] = raw["release_comparison"]
     return NormalizedEvent(raw_idx=idx, event=event)

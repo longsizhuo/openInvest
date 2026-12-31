@@ -148,6 +148,43 @@ def test_gemini_prompt_omits_empty_sections():
 # - 单资产失败不阻断其他资产
 # - event_brief 三选一优先级（override > event_ids > multi_recall）严格执行
 
+def test_before_model_guard_runs_at_asset_start_with_macro_override(monkeypatch, tmp_path):
+    from openinvest.core import memory_store
+    from openinvest.core.runner import session
+
+    root = tmp_path / "memory"
+    root.mkdir()
+    _seed_minimal_memory(root)
+    monkeypatch.setattr(memory_store, "MEMORY_ROOT", root)
+    fake_prices = pd.DataFrame({"Close": [100, 101, 102, 103, 104]},
+                               index=pd.date_range("2024-05-10", periods=5))
+    model_calls = []
+    prepared = []
+
+    def history(*args):
+        prepared.append(True)
+        return fake_prices
+
+    def prohibit_model():
+        assert prepared
+        raise ValueError("synthetic source deadline elapsed after history loading")
+
+    monkeypatch.setattr(session, "get_history_data", history)
+    monkeypatch.setattr(session, "build_probability_table_from_ohlc", lambda _: {})
+    monkeypatch.setattr(session, "load_prior_insights", lambda *args: "")
+    monkeypatch.setattr(session, "load_valuation_brief", lambda *args: "")
+    monkeypatch.setattr(session, "run_committee", lambda *args, **kwargs: model_calls.append("committee"))
+    monkeypatch.setattr(session, "run_macro_view", lambda *args, **kwargs: model_calls.append("macro"))
+
+    with pytest.raises(ValueError, match="source deadline elapsed after history loading"):
+        session.run_committee_session(
+            ["TEST.AX"], event_brief_override="", macro_view_override="supplied macro",
+            portfolio_summary_override="synthetic", sentiment_brief_override="",
+            on_asset_error="raise", before_model=prohibit_model,
+        )
+    assert model_calls == []
+
+
 def test_run_committee_session_passes_all_shared_inputs_to_run_committee(
     monkeypatch, tmp_path,
 ):
@@ -196,7 +233,9 @@ def test_run_committee_session_passes_all_shared_inputs_to_run_committee(
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
 
     from openinvest.core.committee_runner import run_committee_session
-    result = run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    result = run_committee_session(
+        symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy",
+    )
 
     assert captured, "run_committee 未被调用 — session dispatch 失败"
     kw = captured[0]
@@ -275,6 +314,17 @@ def test_run_committee_for_symbol_empty_history_returns_format_hint(monkeypatch,
     monkeypatch.setattr(ms, "MEMORY_ROOT", memory_dir)
     monkeypatch.setattr("openinvest.core.runner.session.is_advisory_mode", lambda: True)  # 跳过 target_assets 校验
     monkeypatch.setattr("openinvest.core.runner.session.get_history_data", lambda *a, **kw: pd.DataFrame())
+
+    # This is a successful fund lookup followed by empty quote history.
+    # A transport failure does not classify a bare code as another instrument.
+    from requests import Response
+    from openinvest.utils import eastmoney_fund
+
+    profile = Response()
+    profile.status_code = 200
+    profile.encoding = "utf-8"
+    profile._content = "<th>基金简称</th><td>测试基金</td>".encode()
+    monkeypatch.setattr(eastmoney_fund.requests, "get", lambda *args, **kwargs: profile)
 
     from openinvest.core.runner.session import run_committee_for_symbol
     result = run_committee_for_symbol("110011", max_debate_rounds=1)
@@ -429,7 +479,7 @@ def test_run_committee_session_event_as_of_reaches_multi_recall(
     D = datetime(2026, 5, 1, 6, 0, tzinfo=timezone.utc)
     from openinvest.core.committee_runner import run_committee_session
     result = run_committee_session(
-        symbols=["TEST.AX"], event_as_of=D, max_debate_rounds=1,
+        symbols=["TEST.AX"], event_as_of=D, max_debate_rounds=1, intel_mode_override="legacy",
     )
 
     assert captured == [D], f"event_as_of 没透传到 multi 召回: {captured!r}"
@@ -622,7 +672,9 @@ def test_run_committee_session_passes_sentiment_and_valuation_to_run_committee(
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
 
     from openinvest.core.committee_runner import run_committee_session
-    result = run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    result = run_committee_session(
+        symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy",
+    )
 
     assert captured, "run_committee 未被调用 — session dispatch 失败"
     kw = captured[0]
@@ -962,7 +1014,7 @@ def test_service_layer_computes_atr_defense_leg(monkeypatch, tmp_path):
     """突变比 2.5 ≥ 通用线 2.0 → run_committee 收到 atr_defense_on=True"""
     captured = _setup_session_mocks(monkeypatch, tmp_path, atr_spike_ratio=2.5)
     from openinvest.core.committee_runner import run_committee_session
-    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy")
     assert captured, "run_committee 未被调用"
     assert captured[0].get("atr_defense_on") is True, (
         "ATR 腿没接进 run_committee — 检查 run_committee_for_symbol 的 atr_defense_on 计算"
@@ -973,7 +1025,7 @@ def test_service_layer_atr_defense_off_when_calm(monkeypatch, tmp_path):
     """突变比 1.1 < 通用线 2.0 → atr_defense_on=False（防御不乱触发）"""
     captured = _setup_session_mocks(monkeypatch, tmp_path, atr_spike_ratio=1.1)
     from openinvest.core.committee_runner import run_committee_session
-    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy")
     assert captured, "run_committee 未被调用"
     assert captured[0].get("atr_defense_on") is False
 
@@ -1077,7 +1129,7 @@ def test_service_layer_appends_per_asset_event_stance(monkeypatch, tmp_path):
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
 
     from openinvest.core.committee_runner import run_committee_session
-    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy")
 
     assert captured, "run_committee 未被调用"
     sb = captured[0].get("sentiment_brief") or ""
@@ -1135,7 +1187,7 @@ def test_service_layer_no_per_asset_line_when_base_empty(monkeypatch, tmp_path):
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
 
     from openinvest.core.committee_runner import run_committee_session
-    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy")
 
     assert captured
     assert (captured[0].get("sentiment_brief") or "") == "", (
@@ -1193,7 +1245,9 @@ def test_run_committee_session_returns_path_reference(monkeypatch, tmp_path):
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
 
     from openinvest.core.committee_runner import run_committee_session
-    result = run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    result = run_committee_session(
+        symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy",
+    )
 
     sym_result = result["asset_committees"]["TEST.AX"]
     assert sym_result.get("path_reference") == SENTINEL_PATH, (
@@ -1353,7 +1407,7 @@ def test_run_committee_for_symbol_passes_single_invest_cap_to_run_committee(monk
     captured = _mock_for_symbol_path(monkeypatch)
 
     from openinvest.core.committee_runner import run_committee_session
-    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy")
 
     assert captured, "run_committee 未被调用 — session dispatch 失败"
     assert captured[0].get("single_invest_cap") == SENTINEL_CAP, (
@@ -1412,13 +1466,16 @@ def test_run_committee_session_passes_input_health_to_run_committee(monkeypatch,
 
     def fake_run_committee(*args, **kwargs):
         captured.append(kwargs)
-        return {"verdict": {"verdict": "HOLD", "confidence": 0.5, "alloc_cny": 0,
+        return {"input_health": {**kwargs["input_health"], "worker_unavailable": ["risk"]},
+                "verdict": {"verdict": "HOLD", "confidence": 0.5, "alloc_cny": 0,
                             "dominant_view": "macro", "raw": "VERDICT: HOLD"}, "report": None}
 
     monkeypatch.setattr("openinvest.core.runner.session.run_committee", fake_run_committee)
 
     from openinvest.core.committee_runner import run_committee_session
-    result = run_committee_session(symbols=["TEST.AX"], max_debate_rounds=1)
+    result = run_committee_session(
+        symbols=["TEST.AX"], max_debate_rounds=1, intel_mode_override="legacy",
+    )
 
     h = captured[0].get("input_health")
     assert isinstance(h, dict), "input_health 没到 run_committee（漂移）"
@@ -1426,7 +1483,7 @@ def test_run_committee_session_passes_input_health_to_run_committee(monkeypatch,
     assert h["price_fetch_failed"] is True and h["price_last_bar"] == "2024-05-14", h
     assert "sentiment_brief" in h["empty_inputs"] and "event_brief" in h["empty_inputs"], h
     assert h["event_brief_source"] == "disabled"
-    assert result["asset_committees"]["TEST.AX"]["input_health"] == h
+    assert result["asset_committees"]["TEST.AX"]["input_health"] == {**h, "worker_unavailable": ["risk"]}
 
 
 def test_nonadvisory_missing_target_returns_format_hint(monkeypatch, tmp_path):

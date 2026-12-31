@@ -110,11 +110,12 @@ def test_slow_status_does_not_block_second_client(http_server, monkeypatch):
 def test_http_committee_progress_arrives_before_completion(http_server, monkeypatch):
     release = threading.Event()
 
-    def slow_committee(*, symbols, max_debate_rounds, progress_callback):
+    def slow_committee(*, symbols, max_debate_rounds, progress_callback, research_bundle_ref=None):
         progress_callback({"phase": "round_1_start"})
         assert release.wait(8), "test did not release committee"
         progress_callback({"phase": "cio_done"})
-        return {"asset_committees": {symbols[0]: {"verdict": {"verdict": "HOLD", "confidence": 0.5}}}}
+        verdict = {"verdict": "HOLD", "confidence": 0.5, "decision_id": "a" * 32, "context_id": "b" * 32}
+        return {"asset_committees": {symbols[0]: {"verdict": verdict}}}
 
     monkeypatch.setattr("openinvest.core.committee_runner.run_committee_session", slow_committee)
     monkeypatch.setattr("openinvest.jobs.verdict_review.load_confidence_lookup", lambda: {})

@@ -153,6 +153,13 @@ def _stratified_temporal_split(
 
 # ---------- Metric：用 v2 reward ----------
 
+def regret_metric(gold, pred, trace=None) -> float:
+    """Score a CIO prediction on an example with sealed C3 counterfactuals (tranche-notional pp)."""
+    from scripts.research.regret_window import CIO_ACTION
+
+    return float(gold.scores[CIO_ACTION[pred.verdict]].utility)
+
+
 def _make_metric():
     """DSPy metric：调 `core.backtest_reward.verdict_oracle_accuracy`
 

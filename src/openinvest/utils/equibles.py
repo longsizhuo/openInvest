@@ -18,10 +18,14 @@ import json
 import logging
 import os
 import re
+import sqlite3
+from datetime import timedelta
 from typing import Optional
 
 import pandas as pd
 import requests
+
+from openinvest.services.market_cache import MarketCache, utc_now
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +41,10 @@ _TAG = "equibles_data"
 # yfinance 后缀 → ISO 10383 MIC。北交所（.BJ）MIC 未实测，暂不映射。
 _SUFFIX_MIC = {"HK": "XHKG", "SS": "XSHG", "SZ": "XSHE"}
 _SYMBOL_RE = re.compile(r"^(\d+)\.(HK|SS|SZ)$", re.I)
+
+
+class EquiblesToolError(RuntimeError):
+    """The MCP tool explicitly returned an error."""
 
 
 def to_mic(symbol: str) -> Optional[str]:
@@ -69,8 +77,26 @@ def call_tool(name: str, arguments: dict, api_key: str) -> str:
     result = msg["result"]
     text = "\n".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
     if result.get("isError"):
-        raise RuntimeError(f"tool error: {text[:200]}")
+        raise EquiblesToolError(text[:200])
     return text.strip()
+
+
+_PROVIDER_ERRORS = (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError, AttributeError)
+_CACHE_ERRORS = (sqlite3.Error, OSError)
+_NOT_FOUND = re.compile(r"^(?:(?:listing|stock|ticker)(?:\s+['\"]?[\w:.-]+['\"]?)?\s+)?not found(?:[.!:]|\s*$)", re.I)
+
+
+def _ttl(variable: str, days: int) -> timedelta:
+    value = os.getenv(variable, "").strip()
+    if value:
+        try:
+            seconds = int(value)
+            if seconds > 0:
+                return timedelta(seconds=seconds)
+        except (ValueError, OverflowError):
+            pass
+        log.warning("%s must be a positive number of seconds; using %s day(s)", variable, days)
+    return timedelta(days=days)
 
 
 def build_fundamentals_brief(symbol: str) -> str:
@@ -85,12 +111,17 @@ def build_fundamentals_brief(symbol: str) -> str:
     if not api_key or not mic:
         return ""
 
-    # ponytail: 每个 A/港股标的每次委员会 1 次调用、不缓存。免费档 100 次/天够日常用；
-    # 标的多到吃紧再加按天的文件缓存（财报一季度才变一次）。
+    cache = MarketCache()
     try:
-        text = call_tool("GetFinancialStatement", {"ticker": mic, "statement": "income"}, api_key)
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"equibles GetFinancialStatement {mic} graceful 跳过: {type(e).__name__}: {e}")
+        with cache.fill_lock("equibles", mic, "income"):
+            text = cache.get("equibles", mic, scope="income", at=utc_now())
+            if text is None:
+                text = call_tool("GetFinancialStatement", {"ticker": mic, "statement": "income"}, api_key)
+                if text:
+                    cache.put("equibles", mic, text[:MAX_CHARS], scope="income", at=utc_now(),
+                              ttl=_ttl("OPENINVEST_EQUIBLES_INCOME_TTL_SECONDS", 7))
+    except (*_PROVIDER_ERRORS, *_CACHE_ERRORS) as exc:
+        log.warning("Equibles GetFinancialStatement %s skipped (%s): %s", mic, type(exc).__name__, exc)
         return ""
     text = text.replace("<", "‹").replace(">", "›")[:MAX_CHARS]
     if not text:
@@ -118,21 +149,59 @@ def fetch_daily_prices(symbol: str, start: str) -> Optional[pd.DataFrame]:
     mic = to_mic(symbol)
     if not api_key or not mic:
         return None
+    cache = MarketCache()
+    try:
+        with cache.fill_lock("equibles_prices", mic):
+            now = utc_now()
+            day = now.date().isoformat()
+            if cache.get("equibles_prices_missing", mic, at=now) is not None:
+                return None
+            cached = cache.get("equibles_prices", mic, scope=start, revision=day, at=now)
+            if cached is not None:
+                table = _price_table(cached["text"], cached["retrieved_at_utc"])
+                if table is not None:
+                    return table
+            return _fetch_price_table(cache, mic, start, day, api_key)
+    except (*_PROVIDER_ERRORS, *_CACHE_ERRORS) as exc:
+        log.warning("Equibles GetStockPrices %s skipped (%s): %s", mic, type(exc).__name__, exc)
+        return None
+
+
+def _fetch_price_table(cache, mic, start, day, api_key):
     try:
         text = call_tool("GetStockPrices", {"ticker": mic, "startDate": start, "maxResults": 500}, api_key)
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"equibles GetStockPrices {mic} 失败: {type(e).__name__}: {e}")
+    except EquiblesToolError as exc:
+        if not _NOT_FOUND.match(str(exc).strip()):
+            raise
+        text = str(exc)
+    received_at = utc_now()
+    if _NOT_FOUND.match(text.strip()):
+        cache.put("equibles_prices_missing", mic, {"reason": "not_found"}, at=received_at, ttl=timedelta(days=1))
         return None
+    payload = {"text": text, "retrieved_at_utc": received_at.isoformat()}
+    df = _price_table(**payload)
+    if df is not None:
+        cache.put("equibles_prices", mic, payload, scope=start, revision=day, at=received_at,
+                  ttl=_ttl("OPENINVEST_EQUIBLES_PRICES_TTL_SECONDS", 1))
+    return df
+
+
+def _price_table(text: str, retrieved_at_utc: str) -> Optional[pd.DataFrame]:
     # markdown 表：表头 | 分隔线 | 数据行（旧→新）；千分位逗号去掉
     rows = [[c.strip() for c in ln.strip().strip("|").split("|")]
             for ln in text.splitlines() if ln.lstrip().startswith("|")]
     if len(rows) < 3 or rows[0][0] != "Date":
         return None
     header, data = rows[0], rows[2:]
+    if "Close" not in header or len(set(header)) != len(header) or any(len(row) != len(header) for row in data):
+        return None
     df = pd.DataFrame(
         [[pd.to_numeric(v.replace(",", ""), errors="coerce") for v in r[1:]] for r in data],
         columns=header[1:], index=pd.to_datetime([r[0] for r in data]),
     )
+    if not df["Close"].between(0, float("inf"), inclusive="neither").any():
+        return None
+    df.attrs.update(attribution=ATTRIBUTION, retrieved_at_utc=retrieved_at_utc)
     return df.sort_index()
 
 

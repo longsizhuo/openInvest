@@ -32,7 +32,9 @@ import argparse
 import dataclasses
 import os
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from threading import RLock
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List
@@ -41,17 +43,23 @@ from unittest.mock import patch
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dotenv import load_dotenv  # noqa: E402
-load_dotenv(ROOT / ".env")  # 让 _create_agent 能拿到 DEEPSEEK_API_KEY
+# Historical CLI must bind INVEST_HOME before any application imports.
+# The existing prospective job uses its normal runtime and never enters this wrapper.
+if __name__ == "__main__" and not {"--prospective", "--help", "-h"}.intersection(sys.argv[1:]):
+    from scripts.backtest_runner import main as _isolated_main
 
-from openinvest.core.memory_store import MemoryStore  # noqa: E402
-# 污染 cutoff 单一可信源——落盘 `**Contaminated**` 标记与 verdict_review 分桶共用同一常量，
-# 不让 backtest 和聚合两处各自硬编码 "2024-12-31" 漂移（机器强制，见 CLAUDE.md）。
-from openinvest.jobs.verdict_review import (  # noqa: E402
-    CONTAMINATION_CUTOFF, DEBATE_ARM_SUBDIR, MACROSOFT_ARM_SUBDIR, SEALED_ARM_SUBDIR, SONNET_ARM_SUBDIR,
-)
-# aggregate_votes 的多数判定只在 review_calc 定义一次（复盘侧 vote_stability 同用）；这里 re-export 保持 bc.aggregate_votes 可用
-from openinvest.jobs.review_calc import SONNET_ARM_TAG, aggregate_votes  # noqa: E402,F401
+    _isolated_main()
+    raise SystemExit(0)
+
+from openinvest.jobs.review_calc import CONTAMINATION_CUTOFF, SONNET_ARM_TAG, aggregate_votes  # noqa: E402,F401
+
+
+def __getattr__(name):
+    """Keep the existing arm directory exports without opening stores during import."""
+    if name in {"DEBATE_ARM_SUBDIR", "MACROSOFT_ARM_SUBDIR", "SEALED_ARM_SUBDIR", "SONNET_ARM_SUBDIR"}:
+        from openinvest.jobs import verdict_review
+        return getattr(verdict_review, name)
+    raise AttributeError(name)
 
 # 默认资产
 DEFAULT_ASSETS = ["NDQ.AX", "GC=F"]
@@ -236,24 +244,42 @@ def _currency_of(symbol: str) -> str:
     return "USD"  # 裸 ticker 默认美股
 
 
-def _patch_tools_to_date(decision_date: str):
-    """返回一个 context manager，把 5 个 tool 的实现全部 patch 成'只看 decision_date 之前'。
+_TOOL_SCOPE = RLock()
+_ACTIVE_TAPE = ContextVar("active_backtest_tape", default=None)
 
-    blind 未来的核心机制：
-    - get_history_data(period='1y') 不再用 yfinance 默认（拉到今天），改成 history(end=decision_date)
-    - analyze_multi_timeframe 同样
-    - get_macro_snapshot 取 decision_date 当天的 close
-    - query_dreaming_insights 跳过 decision_date 之后写入的 insight
-    - get_recent_committee_verdicts 只看 decision_date 之前的决议
-    """
-    from contextlib import ExitStack
-    from datetime import datetime, timedelta as _td
 
-    cutoff = datetime.strptime(decision_date, "%Y-%m-%d")
-    next_day = (cutoff + _td(days=1)).strftime("%Y-%m-%d")
+@contextmanager
+def _patch_tools_to_date(decision_date: str, *, tape=None, prospective=False):
+    """Serialize process-wide patches across dates. A nested scope may only narrow its parent."""
+    from scripts.backtest_market import DailyTape, cutoff
+    from scripts.backtest_runner import require_workspace
 
-    stack = ExitStack()
+    cutoff(decision_date)
+    with _TOOL_SCOPE:
+        parent = _ACTIVE_TAPE.get()
+        if parent:
+            day, outer, live = parent
+            if (prospective != live or decision_date > day
+                    or (tape is not None and tape is not outer)):
+                raise ValueError("nested historical context cannot change the tape or advance its cutoff")
+            tape = outer
+        if not prospective:
+            root = require_workspace()
+            if tape is None:
+                tape = DailyTape.from_workspace()
+            tape.check_scope(root)
+        elif _PROSPECTIVE_DAY.get() != decision_date:
+            raise ValueError("prospective tool context requires the current-day entry point")
+        token = _ACTIVE_TAPE.set((decision_date, tape, prospective))
+        try:
+            with ExitStack() as stack:
+                _bind_tools(stack, decision_date, tape)
+                yield
+        finally:
+            _ACTIVE_TAPE.reset(token)
 
+
+def _bind_tools(stack, decision_date, tape):
     # === 0. 根上截断 MarketStore.get_history_df ===
     # 不再只 patch ef.get_history_data 包装层（那靠"path-profile/FX 恰好没被调用"才不漏，很脆）。
     # 直接 patch 底层 store 方法：任何路径（get_path_profile / 汇率腿 / 技术面）直读 store 都按
@@ -263,6 +289,8 @@ def _patch_tools_to_date(decision_date: str):
     _real_ghdf = _ms.MarketStore.get_history_df
 
     def _patched_ghdf(self, symbol, days=730):
+        if tape is not None:
+            return tape.history(symbol, decision_date, days=days)
         df = _real_ghdf(self, symbol, days=100000)
         if df is None or df.empty:
             return df
@@ -288,6 +316,10 @@ def _patch_tools_to_date(decision_date: str):
         # 此前 tail(730) 无视 period → 回测 macro "1mo MoM" 同样是 ~3 年涨跌）。
         # 不直接调 real_get_history：它对老 cutoff 会触发 yfinance 2y 拉取写库。
         import pandas as _pd
+        if tape is not None:
+            day = min(decision_date, as_of_date or decision_date)
+            frame = tape.history(symbol, day, days=100000)
+            return ef._apply_period(frame, period) if not frame.empty else frame
         df = ef._STORE.get_history_df(symbol, days=100000)
         if df is None or df.empty:
             # 兜底：DB 没数据时退回原实现（含 yfinance/CSV 兜底）
@@ -296,20 +328,53 @@ def _patch_tools_to_date(decision_date: str):
         return ef._apply_period(df, period)
 
     stack.enter_context(patch.object(ef, "get_history_data", patched_get_history))
+    if tape is not None:
+        # FX imports the history function by value and has a live, undated cache.
+        # Neither may participate in historical decisions.
+        import openinvest.utils.fx as fx
+        from scripts.backtest_market import cutoff, stamp
+
+        def latest(symbol):
+            df = tape.history(symbol, decision_date, days=1)
+            return None if df.empty else df.iloc[-1]
+
+        def latest_date(_store, symbol):
+            row = latest(symbol)
+            return None if row is None else row.name.date().isoformat()
+
+        def latest_price(_store, symbol):
+            row = latest(symbol)
+            return None if row is None else float(row["Close"])
+
+        def unavailable(*args, **kwargs):
+            raise ValueError("unversioned raw price access during historical replay")
+
+        def versions(_store, symbol, available_at):
+            return tape.versions_at(symbol, min(cutoff(decision_date), stamp(available_at)))
+
+        stack.enter_context(patch.object(fx, "get_history_data", patched_get_history))
+        stack.enter_context(patch.object(fx, "_cache_get", lambda *_: None))
+        stack.enter_context(patch.object(fx, "_cache_set", lambda *_: None))
+        stack.enter_context(patch.object(_ms.CachedMarketPrices, "get_history_df", _patched_ghdf))
+        stack.enter_context(patch.object(_ms.MarketStore, "get_latest_date", latest_date))
+        stack.enter_context(patch.object(_ms.MarketStore, "get_latest_price", latest_price))
+        stack.enter_context(patch.object(_ms.MarketStore, "get_history_as_available", versions))
+        for cls in (_ms.MarketStore, _ms.CachedMarketPrices):
+            stack.enter_context(patch.object(cls, "get_close_pair_df", unavailable))
+        stack.enter_context(patch.object(_ms.MarketStore, "get_raw_close_on", unavailable))
 
     # === 2. Preserve baseline comparisons without literal historical dates.
     # This closes only the calendar fingerprint channel, not model-memory bias.
     real_analysis = ef.analyze_multi_timeframe
-    def historical_analysis(frame, title):
-        return real_analysis(frame, title, include_source_timestamps=False)
+    def historical_analysis(frame, title, **kwargs):
+        kwargs["include_source_timestamps"] = False
+        return real_analysis(frame, title, **kwargs)
     stack.enter_context(patch.object(ef, "analyze_multi_timeframe", historical_analysis))
 
     # === 3. get_macro_snapshot 内部用 get_history_data，已自动截断 ===
 
     # === 4. query_dreaming_insights：filter insight 写入时间 ===
     import openinvest.capabilities.tools as tools
-
-    real_dreaming = tools._impl_query_dreaming_insights
 
     def patched_dreaming(asset_symbol: str, top_k: int = 3):
         # backtest 阶段先简化为'不返回任何 insight'，避免过去用真实 insight 污染
@@ -324,6 +389,8 @@ def _patch_tools_to_date(decision_date: str):
     real_recent = tools._impl_get_recent_committee_verdicts
 
     def patched_recent(asset_symbol: str, n: int = 5):
+        if tape is not None:
+            return []  # other runs are not qualified observations at this cutoff
         all_results = real_recent(asset_symbol, 100)  # 拿全部
         return [r for r in all_results if r.get("date", "9999") < decision_date][:n]
 
@@ -332,11 +399,63 @@ def _patch_tools_to_date(decision_date: str):
     stack.enter_context(patch.dict(tools.TOOL_IMPL,
                                     {"get_recent_committee_verdicts": patched_recent}))
 
-    return stack
+    # === 6. Intel KB + TrendRadar: enforce as_of <= decision_date and <= backtest_max_cutoff ===
+    from openinvest.core.config import load_config as _load_intel_cfg
+    from openinvest.services import kb_export as _kb_export, radar_adapter as _radar_adapter
+
+    anchor_dt = datetime.fromisoformat(f"{decision_date}T23:59:59+00:00")
+    cutoff_cap = _load_intel_cfg().intel.backtest_max_cutoff
+
+    real_search_kb = _kb_export.search_kb
+    real_build_radar = _radar_adapter.build_radar_brief
+    if tape is not None:
+        load_docs = _kb_export._load_candidate_kb_docs
+
+        def dated_docs(root, **kw):
+            # Filter before scoring so an unverified update cannot evict a genuine hit.
+            if not tape.workspace or root != tape.workspace / "memory" / "kb":
+                return []
+            kw["as_of"] = _cap_as_of(kw.get("as_of"))
+            return [doc for doc in load_docs(root, **kw) if doc.get("compiled_at")
+                    and tape.permits_note(root, doc["path"], kw["as_of"])]
+
+        stack.enter_context(patch.object(_kb_export, "_load_candidate_kb_docs", dated_docs))
+
+    def _cap_as_of(as_of_arg):
+        return anchor_dt if as_of_arg is None or as_of_arg > anchor_dt else as_of_arg
+
+    def patched_search_kb(*args, **kwargs):
+        kwargs["as_of"] = _cap_as_of(kwargs.get("as_of"))
+        caps = [d for d in (kwargs.get("backtest_cutoff"), cutoff_cap) if d]
+        kwargs["backtest_cutoff"] = min(caps) if caps else None
+        kwargs["use_qmd"] = False
+        return real_search_kb(*args, **kwargs)
+
+    def patched_build_radar(*args, **kwargs):
+        if tape is not None:
+            return {"status": "unavailable", "source": "backtest", "count": 0, "topics": []}
+        kwargs["as_of"] = _cap_as_of(kwargs.get("as_of"))
+        kwargs["backtest_cutoff"] = kwargs.get("backtest_cutoff") or cutoff_cap
+        return real_build_radar(*args, **kwargs)
+
+    stack.enter_context(patch.object(_kb_export, "search_kb", patched_search_kb))
+    stack.enter_context(patch.object(_radar_adapter, "build_radar_brief", patched_build_radar))
+
+_PROSPECTIVE_DAY = ContextVar("prospective_day", default=None)
+
+
+def _today(day, assets, **kwargs):
+    if day != datetime.now().date().isoformat():
+        raise ValueError("prospective day must be today")
+    token = _PROSPECTIVE_DAY.set(day)
+    try:
+        return run_one_day(day, assets, **kwargs)
+    finally:
+        _PROSPECTIVE_DAY.reset(token)
 
 
 def run_one_day(decision_date: str, asset_symbols: List[str],
-                *, resume: bool = True,
+                *, resume: bool = True, tape=None, exploratory: bool = False,
                 portfolio_summary_override: "str | None" = None,
                 out_subdir: str = ".backtest",
                 votes: int = 1,
@@ -359,8 +478,20 @@ def run_one_day(decision_date: str, asset_symbols: List[str],
     arm_health：非 None = 单次抽样的实验臂（debate / macro-soft）——Input Health 多 arm 标签、macro_signal /
         macro_strength、final_round / converged，并把 debate_meta 一并落盘；None = 对照臂（落盘格式不变）。
     """
+    prospective = _PROSPECTIVE_DAY.get() == decision_date
+    if datetime.strptime(decision_date, "%Y-%m-%d").date().isoformat() != decision_date:
+        raise ValueError("invalid session label")
+    if not Path(out_subdir).name == out_subdir or not out_subdir.startswith(".backtest"):
+        raise ValueError("invalid research output directory")
+    if prospective:
+        if decision_date != datetime.now().date().isoformat() or tape is not None:
+            raise ValueError("prospective runs are restricted to today")
+    else:
+        from scripts.backtest_runner import require_workspace
+        from scripts.backtest_market import DailyTape
+        require_workspace()
     from openinvest.core.committee import (
-        run_macro_view, run_committee, parse_cio_memo, _persist, safe_symbol
+        run_macro_view, run_committee, _persist, safe_symbol
     )
     # 必须用模块属性引用（ef.xxx），不能 `from utils.exchange_fee import get_history_data`。
     # 后者在 with _patch_tools_to_date 之前就把局部名绑到原始未 patch 函数，导致
@@ -372,6 +503,7 @@ def run_one_day(decision_date: str, asset_symbols: List[str],
     from openinvest.core.regime import format_regime_brief
     from openinvest.utils.market_metrics import compute_metrics
 
+    from openinvest.core.memory_store import MemoryStore
     store = MemoryStore()
     # out_subdir 让闭环回测写到独立目录(.backtest_closedloop),不覆盖空桩基线(.backtest)
     out_dir_base = store.root / out_subdir / decision_date
@@ -394,7 +526,12 @@ def run_one_day(decision_date: str, asset_symbols: List[str],
 
     print(f"\n📅 [{decision_date}] 跑 backtest... (待跑 {len(pending)}/{len(asset_symbols)})")
 
-    with _patch_tools_to_date(decision_date):
+    if not prospective:
+        if tape is None:
+            tape = DailyTape.from_workspace(exploratory=exploratory)
+        if tape.exploratory != exploratory:
+            raise ValueError("market vintage mode mismatch")
+    with _patch_tools_to_date(decision_date, tape=tape, prospective=prospective):
         # Macro 一次跨资产共享（密封臂借对照臂的，保证两臂 macro 输入相同）
         if macro_view_override is not None:
             macro_view = macro_view_override
@@ -403,6 +540,8 @@ def run_one_day(decision_date: str, asset_symbols: List[str],
                 macro_data = ef.get_macro_data()
                 macro_view = run_macro_view(macro_data)
             except Exception as e:
+                if not prospective:
+                    raise
                 macro_view = f"[backtest macro failed: {e}]"
         results["macro_view"] = macro_view
         macro_sig, macro_str = macro_signal_strength(macro_view)
@@ -446,9 +585,9 @@ def run_one_day(decision_date: str, asset_symbols: List[str],
                     portfolio_summary = portfolio_summary_override
                 else:
                     portfolio_summary = (
-                        f"# Backtest Mode\n"
-                        f"该日期为历史回测，用户持仓上下文无法精确还原。\n"
-                        f"假设用户持仓中性（无极端集中度），focus 在技术 + 宏观信号。"
+                        "# Backtest Mode\n"
+                        "该日期为历史回测，用户持仓上下文无法精确还原。\n"
+                        "假设用户持仓中性（无极端集中度），focus 在技术 + 宏观信号。"
                     )
 
                 # max_debate_rounds 从环境变量读（Optuna 训练用）
@@ -515,14 +654,17 @@ def run_one_day(decision_date: str, asset_symbols: List[str],
                 # 追加一行到 _persist 刚写的 transcript（不改 _persist 共享格式），verdict_review
                 # 分桶靠决议日同一常量判定，这行是 transcript 自带的审计留痕。
                 md_path = out_dir_base / f"{safe_symbol(symbol)}.md"
-                contaminated = decision_date <= CONTAMINATION_CUTOFF
+                contaminated = decision_date <= CONTAMINATION_CUTOFF or bool(tape and tape.exploratory)
                 with md_path.open("a", encoding="utf-8") as f:
                     f.write(
                         f"\n\n---\n\n**Contaminated**: {str(contaminated).lower()} "
                         f"(decision_date {decision_date} "
-                        f"{'<=' if contaminated else '>'} cutoff {CONTAMINATION_CUTOFF})\n"
+                        f"{'<=' if decision_date <= CONTAMINATION_CUTOFF else '>'} cutoff {CONTAMINATION_CUTOFF})\n"
                     )
 
+                    if tape is not None:
+                        mode = "EXPLORATORY: UNVERIFIED FINAL SNAPSHOT" if tape.exploratory else "OBSERVED VINTAGES"
+                        f.write(f"\n**Replay data**: {mode} / {tape.digest} / not live performance\n")
                 tail = f" votes={'/'.join(v['verdict'] for v in vote_list)}" if agg else ""
                 print(f"  ✓ {symbol}: {verdict['verdict']} (conf {verdict['confidence']:.2f}){tail}")
                 out = {
@@ -530,6 +672,8 @@ def run_one_day(decision_date: str, asset_symbols: List[str],
                     "confidence": verdict["confidence"],
                     "alloc_cny": verdict["alloc_cny"],
                 }
+                if verdict.get("alloc_currency"):
+                    out["alloc_currency"] = verdict["alloc_currency"]
                 if agg:
                     out.update(votes=vote_list, flip=agg["flip"], split=agg["split"])
                 return symbol, out
@@ -540,8 +684,7 @@ def run_one_day(decision_date: str, asset_symbols: List[str],
         from concurrent.futures import ThreadPoolExecutor
         # BACKTEST_WORKERS 可调（默认 4 保守值）。已预热的标的走本地 MarketStore 缓存，
         # 上限只受 DeepSeek 并发（2500）与本机线程约束——大规模回填可放开。
-        # ⚠️ 未预热的冷标的会走 patched_get_history 的空 DB 兜底 → 真打 yfinance，
-        # 高并发下会撞限流：新标的先跑 scripts.backfill_history 预热再放开并发（CR 发现）。
+        # 历史回测只读已冻结行情，缺数据时返回未覆盖。
         # 解析容错：坏值(空串/负数/非数字)不该在 macro LLM 已花钱之后才炸整轮。
         try:
             _workers = int(os.environ.get("BACKTEST_WORKERS", "4"))
@@ -558,7 +701,11 @@ def run_one_day(decision_date: str, asset_symbols: List[str],
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    from openinvest.jobs.verdict_review import (
+        DEBATE_ARM_SUBDIR, MACROSOFT_ARM_SUBDIR, SEALED_ARM_SUBDIR, SONNET_ARM_SUBDIR,
+    )
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--exploratory", action="store_true", help="Unverified final snapshots, research only")
     parser.add_argument("--start", help="起始日期 YYYY-MM-DD")
     parser.add_argument("--end", help="结束日期 YYYY-MM-DD（包含），默认昨天")
     parser.add_argument("--days", type=int, help="或指定最近 N 天（覆盖 --start/--end）")
@@ -568,13 +715,11 @@ def main():
     parser.add_argument("--limit", type=int, help="最多跑 N 个日期（debug 用）")
     parser.add_argument(
         "--allow-lookahead", action="store_true",
-        help="（不推荐）允许 backtest 日期超过模型训练截止。默认拒绝，因为模型已经'见过'"
-             "那段历史，命中率会虚高、不可信（仅作行为一致性检查用，不是干净业绩）。",
+        help="显式使用声明截止日后的日期，限行为研究。行情版本校验仍生效。",
     )
     parser.add_argument(
         "--holdout", action="store_true",
-        help="干净验证模式：只跑模型训练截止【之后】且留够远期窗口能测实际收益的日期"
-             "（MiMo 没见过 → 无记忆穿越 → 这才是唯一可信的预测/业绩验证）。",
+        help="筛选声明截止日之后并留够结果观察期的样本。模型记忆和真实收益仍未核验。",
     )
     parser.add_argument(
         "--prospective", action="store_true",
@@ -638,7 +783,7 @@ def main():
     # 解析时间范围
     today = datetime.now().date()
     if args.prospective:
-        conflicts = [n for n, v in (("--holdout", args.holdout),
+        conflicts = [n for n, v in (("--exploratory", args.exploratory), ("--holdout", args.holdout),
                                     ("--allow-lookahead", args.allow_lookahead),
                                     ("--days", args.days is not None),
                                     ("--start", args.start is not None),
@@ -678,20 +823,20 @@ def main():
         print(f"🛰 PROSPECTIVE 前瞻纸面：{d}（未来尚不存在，任何模型无记忆可穿越）")
         print(f"🔬 {len(fresh)} 资产 × 1 日 = {len(fresh)} 次 committee"
               f"（{len(asset_symbols)} 个中 {len(stale)} 个因行情过期跳过）")
-        res = run_one_day(d, fresh)
+        res = _today(d, fresh)
         ok = sum(1 for v in res.get("verdicts", {}).values() if v and not v.get("error"))
         print(f"\n✅ 前瞻纸面完成：{ok}/{len(fresh)} 成功，写入 memory/.backtest/{d}/")
         failed = ok < len(fresh)
         if args.t2_confidence_arm:
             build_cio_prompt_t2({"symbol": "PREFLIGHT"})  # 锚点失效在花 LLM 钱之前就炸
             with _t2_arm():
-                res_t2 = run_one_day(d, fresh, out_subdir=T2_ARM_SUBDIR)
+                res_t2 = _today(d, fresh, out_subdir=T2_ARM_SUBDIR)
             ok_t2 = sum(1 for v in res_t2.get("verdicts", {}).values() if v and not v.get("error"))
             print(f"\n✅ T2 臂完成：{ok_t2}/{len(fresh)} 成功，写入 memory/{T2_ARM_SUBDIR}/{d}/")
             failed = failed or ok_t2 < len(fresh)
         if args.sealed_arm:
             # 借对照臂这次跑出来的 macro_view（对照臂整天已跑完被断点续跑跳过时没有 → 自己跑一次）
-            res_sealed = run_one_day(d, fresh, out_subdir=SEALED_ARM_SUBDIR, votes=args.sealed_n,
+            res_sealed = _today(d, fresh, out_subdir=SEALED_ARM_SUBDIR, votes=args.sealed_n,
                                      macro_view_override=res.get("macro_view"))
             ok_sealed = sum(1 for v in res_sealed.get("verdicts", {}).values() if v and not v.get("error"))
             print(f"\n✅ 密封投票臂完成：{ok_sealed}/{len(fresh)} 成功（每标的 {args.sealed_n} 票），"
@@ -699,7 +844,7 @@ def main():
             failed = failed or ok_sealed < len(fresh)
         # 其余试跑臂同样借对照臂的 macro_view；顺序固定 sealed → debate → macro-soft（macro-soft 的锚点失效不会拦住前两臂）
         if args.debate_arm:
-            res_d = run_one_day(d, fresh, out_subdir=DEBATE_ARM_SUBDIR, max_rounds_override=DEBATE_ROUNDS,
+            res_d = _today(d, fresh, out_subdir=DEBATE_ARM_SUBDIR, max_rounds_override=DEBATE_ROUNDS,
                                 macro_view_override=res.get("macro_view"),
                                 arm_health={"arm": f"debate_r{DEBATE_ROUNDS}"})
             ok_d = sum(1 for v in res_d.get("verdicts", {}).values() if v and not v.get("error"))
@@ -714,7 +859,7 @@ def main():
                 failed = True
             else:
                 with _macro_soft_arm():
-                    res_m = run_one_day(d, fresh, out_subdir=MACROSOFT_ARM_SUBDIR,
+                    res_m = _today(d, fresh, out_subdir=MACROSOFT_ARM_SUBDIR,
                                         macro_view_override=res.get("macro_view"),
                                         arm_health={"arm": "macrosoft_r1"})
                 ok_m = sum(1 for v in res_m.get("verdicts", {}).values() if v and not v.get("error"))
@@ -725,7 +870,7 @@ def main():
             try:
                 with _sonnet_arm() as sonnet_cfg:
                     _sonnet_preflight()   # 1 个 token；坏 key 在这里就停，不会把 50 行 WORKER_UNAVAILABLE 记成成功
-                    res_s = run_one_day(d, fresh, out_subdir=SONNET_ARM_SUBDIR,
+                    res_s = _today(d, fresh, out_subdir=SONNET_ARM_SUBDIR,
                                         arm_health={"arm": SONNET_ARM_TAG})
             except SonnetArmUnavailable as e:
                 print(f"\n❌ Sonnet 臂跳过：{e}")
@@ -749,16 +894,13 @@ def main():
 
     asset_symbols = [s.strip() for s in args.assets.split(",") if s.strip()]
 
-    # 生成日期列表（跳过周末，市场闭市天没数据）
-    dates: List[str] = []
-    cur = start
-    while cur <= end:
-        if cur.weekday() < 5:  # 周一到周五
-            dates.append(cur.strftime("%Y-%m-%d"))
-        cur += timedelta(days=args.step)
+    from scripts.run_walk_forward import _generate_decision_dates
+    dates = _generate_decision_dates(start.isoformat(), end.isoformat(), args.step)
 
     if args.limit:
         dates = dates[:args.limit]
+    if not dates:
+        raise SystemExit("No scheduled decision dates")
 
     # 模型训练截止（防记忆穿越）。2026-06-25 实测 MiMo mimo-v2.5-pro：自报训练到 2024 末，
     # 知 2024-11 大选 + Trump 47 任，但不知 2025 年中金价/真实 2025 市场事件 → cutoff 取 2024-12-31。
@@ -768,25 +910,22 @@ def main():
     FORWARD_BUFFER_DAYS = 95  # 留够 90d 远期窗口，verdict_review 才能用实际后市收益评分
 
     if args.holdout:
-        # 干净验证：只跑 cutoff 之后（模型没见过）+ 留够远期窗口（能测实际收益）的日期
+        # 日期筛选只能限定候选范围，无法证明模型没有见过这些信息。
         hold_end = (today - timedelta(days=FORWARD_BUFFER_DAYS)).strftime("%Y-%m-%d")
         dates = [d for d in dates if d > LLM_TRAINING_CUTOFF and d <= hold_end]
         if not dates:
             print(f"\n❌ holdout 窗口为空：需 {LLM_TRAINING_CUTOFF} < date ≤ {hold_end}")
             return
-        print(f"\n🧪 HOLDOUT 干净验证：cutoff {LLM_TRAINING_CUTOFF} 之后 + 留 "
-              f"{FORWARD_BUFFER_DAYS}d 远期窗口 → {dates[0]} .. {dates[-1]}（MiMo 未见过，无记忆穿越）")
+        print(f"\nHOLDOUT 按声明的截止日 {LLM_TRAINING_CUTOFF} 与 "
+              f"{FORWARD_BUFFER_DAYS}d 远期窗口筛选 {dates[0]} .. {dates[-1]}，模型记忆未验证。")
     elif not args.allow_lookahead and dates:
         too_late = [d for d in dates if d > LLM_TRAINING_CUTOFF]
         if too_late:
             print(
                 f"\n❌ Refused：{len(too_late)} 个日期 (e.g. {too_late[0]}) 超过模型训练截止 "
                 f"{LLM_TRAINING_CUTOFF}。\n"
-                f"   注意：cutoff【之前】= 模型已见过 = 有记忆穿越 → 只能当行为一致性检查，不是干净业绩；\n"
-                f"   cutoff【之后】才是干净验证。想跑可信的预测/业绩验证请用 --holdout。\n"
-                f"   - 把 --end 改到 {LLM_TRAINING_CUTOFF} 之前（污染，仅一致性检查）\n"
-                f"   - 用 --holdout（推荐：唯一可信的预测/业绩验证）\n"
-                f"   - 加 --allow-lookahead 强制跑（仅作上限估计）"
+                "可用 --holdout 筛选预留观察期的样本，或用 --allow-lookahead 作行为研究。"
+                "日期筛选无法证明模型记忆或行情版本符合历史时点。"
             )
             return
 
@@ -796,13 +935,14 @@ def main():
     print(f"   资产: {asset_symbols}")
     print(f"   预估 LLM 调用: ~{len(dates) * len(asset_symbols) * 6} 次")
 
+    print("Exploratory: price availability not verified" if args.exploratory else "Observed vintages only")
     all_results: List[Dict[str, Any]] = []
     for d in dates:
-        r = run_one_day(d, asset_symbols)
+        r = run_one_day(d, asset_symbols, exploratory=args.exploratory)
         all_results.append(r)
 
     print(f"\n✅ Backtest 完成，{len(all_results)} 个交易日已写入 memory/.backtest/")
-    print(f"\n下一步：python -m jobs.verdict_review 算命中率")
+    print("\n下一步：python -m jobs.verdict_review 算命中率")
 
 
 if __name__ == "__main__":

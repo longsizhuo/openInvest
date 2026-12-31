@@ -65,6 +65,19 @@ def world(tmp_path, monkeypatch):
 
     idx = pd.bdate_range("2025-01-01", periods=300)
     df = pd.DataFrame({"Close": 100.0 + np.arange(300) * 0.1}, index=idx)
+    # This suite isolates post-processing rather than exercising the missing-quote gate.
+    # Give the fabricated futures series an explicit synthetic current native USD/oz mark.
+    from datetime import datetime, timezone
+    from openinvest.services.position_facts import build_position_facts
+    from openinvest.core.evidence_eligibility import digest
+    mark_asof=datetime.now(timezone.utc).isoformat()
+    def available_mark(symbol, pm, evidence, frame, price, **kwargs):
+        facts=build_position_facts(symbol,ledger_evidence=evidence)
+        facts['quote']={'status':'qualified','price':price,'currency':'USD','unit':'oz','asof':mark_asof,
+                        'source_ref':'market_observation:'+digest({'symbol':symbol,'price':price,'asof':mark_asof})}
+        facts['position_ref']=digest({k:v for k,v in facts.items() if k!='position_ref'})
+        return facts
+    monkeypatch.setattr("openinvest.core.runner.session.load_position_facts",available_mark)
     import openinvest.utils.exchange_fee as ef
     monkeypatch.setattr(ef, "get_history_data", lambda *a, **k: df)
     monkeypatch.setattr("openinvest.core.runner.session.get_history_data", lambda *a, **k: df)
@@ -73,7 +86,6 @@ def world(tmp_path, monkeypatch):
     import openinvest.core.regime_probability as rp
     monkeypatch.setattr(rp, "get_regime_forward_summary", lambda *a, **k: None)
     monkeypatch.setattr(rp, "build_reentry_reference", lambda *a, **k: ("", None))
-    monkeypatch.setattr("openinvest.core.committee.debate._persist", lambda *a, **k: None)
 
     from openinvest.core.regime import format_regime_brief
     from openinvest.utils.market_metrics import compute_metrics
@@ -162,11 +174,18 @@ def test_coordinator_matches_direct_postprocess(world, monkeypatch, memo, sentim
         if 'context_id' in value:assert context_ref==value['context_id']
         return result
     assert without_receipt_metadata(v_coord) == without_receipt_metadata(v_direct)
-    assert rows_coord == rows_direct
+    assert v_direct["decision_id"] != v_coord["decision_id"]
+    assert v_direct["context_id"] != v_coord["context_id"]
+    for verdict, (row,) in [(v_direct, rows_direct), (v_coord, rows_coord)]:
+        assert row["decision_id"] == verdict["decision_id"]
+        assert row["context_id"] == verdict["context_id"]
+    assert {k: v for k, v in rows_coord[0].items() if k not in receipt_fields} == {
+        k: v for k, v in rows_direct[0].items() if k not in receipt_fields}
+
 
 
 def test_coordinator_catches_worker_failure_outside_cio_section(world):
-    """worker 失败哨兵在 QUANT 段、不在 CIO 段：coordinator 也得强制 HOLD（cio_text 只剩 CIO 段，
+    """worker 失败哨兵在 QUANT 段、不在 CIO 段：coordinator 裁决为 UNCLEAR（cio_text 只剩 CIO 段，
     靠 worker_brief=raw 才看得到）；CIO 段的否定句提及不算失败。"""
     _, regime_brief = world
     from openinvest.core.committee.agent_io import AGENT_UNAVAILABLE_MARKER
@@ -187,3 +206,18 @@ def test_coordinator_catches_worker_failure_outside_cio_section(world):
         f"{AGENT_UNAVAILABLE_MARKER} reason=retry_exhausted",
         f"SIGNAL: bullish\n无 {AGENT_UNAVAILABLE_MARKER} 标记"), context_id=context_id(SYM))["verdict"]
     assert "_original_confidence_unavailable" not in ok
+
+
+def test_coordinator_accepts_explicit_unclear_without_executable_allocation(world):
+    from openinvest.core.runner.coordinator import save_committee_transcript
+    from tests.integrity_helpers import context_id
+
+    raw = (
+        "=== CIO ===\nVERDICT: UNCLEAR\nCONFIDENCE: 0\n"
+        "DOMINANT_VIEW: tie\nSUGGESTED_ALLOC_CNY: 5000\n"
+    )
+    result = save_committee_transcript(SYM, raw, context_id=context_id(SYM))["verdict"]
+
+    assert result["verdict"] == "UNCLEAR"
+    assert result["alloc_cny"] == 0
+    assert result["decision_status"] != "READY"

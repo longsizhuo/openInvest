@@ -16,14 +16,16 @@ import logging
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+from uuid import uuid4
 
 from pydantic import ValidationError
 
-from openinvest.core.memory_store import MemoryStore, _DocTx
+from openinvest.calc.symbols import is_ticker
+from openinvest.core.memory_store import HOLDING_DELETION_COMMITS, HOLDING_DELETION_ID, MemoryStore, _DocTx
 from openinvest.core.schemas import validate_portfolio
-from openinvest.services.symbol_map import resolve_symbol
+from openinvest.services.symbol_map import canonical_symbol, resolve_symbol
 
 log = logging.getLogger(__name__)
 
@@ -95,6 +97,14 @@ class HoldingsView:
 class MemoryNotInitialized(FileNotFoundError):
     """数据目录还没 init（user/strategy/portfolio 缺）。仍是 FileNotFoundError，老的 except 照常接住；
     CLI 据此输出结构化 JSON 而不是一段 traceback。"""
+
+
+class HoldingDeletionError(ValueError):
+    """A rejected deletion with a stable reason for API callers."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
 
 
 class PortfolioManager:
@@ -348,6 +358,41 @@ class PortfolioManager:
                 raise
             p.set_body(_render_portfolio_body_v2(p))
 
+    def confirm_position_limits(self, symbol: str, *, held_units: float, sellable_units: float,
+                                lot_size: int, currency: str, kind: str, observed_at: datetime) -> dict:
+        """Record user-confirmed dealing limits against the locked ledger quantity."""
+        if (not math.isfinite(held_units) or not 0 <= sellable_units <= held_units
+                or type(lot_size) is not int or lot_size < 1):
+            raise ValueError("可卖数量须在 0 与实际持仓数量之间，每手数量须为正整数")
+        if observed_at.utcoffset() is None or observed_at > datetime.now(timezone.utc):
+            raise ValueError("请提供带时区且不晚于现在的券商观察时间")
+        observation = {"observed_at": observed_at.astimezone(timezone.utc).isoformat(), "opening_units": held_units}
+        result = {"symbol": symbol, "lot_size": lot_size, "sellable_units": sellable_units, **observation}
+        try:
+            with self.with_portfolio_tx() as doc:
+                holdings = doc["holdings"]
+                position = next((h for h in holdings if h["symbol"] == symbol), None)
+                if position is None:
+                    if held_units or symbol not in {a["symbol"] for a in self.strategy.get("target_assets", [])}:
+                        raise ValueError("请先记录已有持仓；确认空仓时，标的须在跟踪列表内")
+                    position = {"symbol": symbol, "kind": kind, "units": 0., "unit_label": "share", "cost_currency": currency}
+                    holdings.append(position)
+                if (held_units != position["units"] or currency != position["cost_currency"] or kind != position["kind"]
+                        or (position.get("is_tracking_only") and held_units)):
+                    raise ValueError("券商数量、币种或品类与账本不一致，请先核对持仓")
+                previous = position.get("position_limits_observation")
+                if previous and datetime.fromisoformat(previous["observed_at"]) >= observed_at:
+                    if (previous != observation or position["lot_size"] != lot_size or position["sellable_units"] != sellable_units):
+                        raise ValueError("已有更新或同一时刻内容不同的交易限制记录")
+                    raise _DuplicateKey
+                position.update(is_tracking_only=False, sellable_units=sellable_units, lot_size=lot_size,
+                                position_limits_observation=observation)
+                doc["holdings"] = holdings
+        except _DuplicateKey:
+            return result
+        self._reload()
+        return result
+
     def update_after_invest(self, invest_cny: float) -> None:
         """daily_report 在用户实际买入后调用（手动操作时留接口）"""
         with self.with_portfolio_tx() as p:
@@ -458,8 +503,8 @@ class PortfolioManager:
         try:
             with self._ledger_tx(idempotency_key) as p:
                 cash = dict(p.get("cash") or {})
-                new_balance = float(cash.get(ccy, 0) or 0) + amount
-                cash[ccy] = round(new_balance, 2)
+                new_balance = round(float(cash.get(ccy, 0) or 0) + amount, 2)
+                cash[ccy] = new_balance
                 p["cash"] = cash
         except _DuplicateKey:
             return _duplicate(idempotency_key)
@@ -492,7 +537,8 @@ class PortfolioManager:
                 current = float(cash.get(ccy, 0) or 0)
                 if current < amount and not allow_negative:
                     raise ValueError(f"{ccy} 余额 {current} < 取出 {amount}")
-                cash[ccy] = round(current - amount, 2)
+                new_balance = round(current - amount, 2)
+                cash[ccy] = new_balance
                 p["cash"] = cash
         except _DuplicateKey:
             return _duplicate(idempotency_key)
@@ -503,31 +549,52 @@ class PortfolioManager:
         })
         return {
             "status": "ok", "currency": ccy, "amount_withdrawn": amount,
-            "new_balance": current - amount, "cny_total": self.cash_amount("CNY"),
+            "new_balance": new_balance, "cny_total": self.cash_amount("CNY"),
+        }
+
+    def preview_delete_holding(self, symbol: str) -> Dict[str, Any]:
+        """Read the same holding that a confirmed deletion would target."""
+        target = _holding_for_deletion(list(self.holdings), symbol)
+        pending = len(_in_transit_orders(target))
+        currency = str(target.get("cost_currency") or target.get("currency") or "CNY").strip().upper()
+        if not (currency.isascii() and currency.isalpha() and 3 <= len(currency) <= 5):
+            currency = None
+        return {
+            "status": "preview", "deletable": not pending, "pending_fund_orders": pending,
+            "holding": {"symbol": target["symbol"], "units": float(target.get("units") or 0),
+                        "avg_cost": float(target.get("avg_cost") or 0), "cost_currency": currency,
+                        "is_tracking_only": bool(target.get("is_tracking_only"))},
         }
 
     def delete_holding(
-        self, symbol: str, *, force: bool = False, source: str = "skill_cli",
+        self, symbol: str, *, force: bool = False, source: str = "skill_cli", reason: str | None = None,
+        idempotency_key: str | None = None,
     ) -> Dict[str, Any]:
         """删除持仓行（units 必须为 0，否则拒绝；force=True 强删）+ 记 history"""
-        with self.with_portfolio_tx() as p:
-            holdings = list(p.get("holdings") or [])
-            target = next((h for h in holdings if h.get("symbol") == symbol), None)
-            if target is None:
-                raise ValueError(f"symbol {symbol} 不在持仓")
-            units = float(target.get("units", 0) or 0)
-            is_tracking = bool(target.get("is_tracking_only", False))
-            assert_no_in_transit(target, symbol)   # 现金已扣、份额未到：删行 = 在途金额从账上凭空消失，force 也不放行
-            if not is_tracking and units > 0 and not force:
-                raise ValueError(
-                    f"{symbol} 持仓 {units} > 0，请先 sell 或加 --force 强删"
-                )
-            p["holdings"] = [h for h in holdings if h.get("symbol") != symbol]
+        try:
+            with self._ledger_tx(idempotency_key) as p:
+                holdings = list(p.get("holdings") or [])
+                target = _holding_for_deletion(holdings, symbol)
+                symbol = target["symbol"]
+                units = float(target.get("units", 0) or 0)
+                is_tracking = bool(target.get("is_tracking_only", False))
+                try:
+                    assert_no_in_transit(target, symbol)
+                except ValueError as exc:
+                    raise HoldingDeletionError("pending_fund_orders", str(exc)) from exc
+                if not is_tracking and units > 0 and not force:
+                    raise ValueError(f"{symbol} 持仓 {units} > 0，请先 sell 或加 --force 强删")
+                p["holdings"] = [h for h in holdings if h.get("symbol") != symbol]
+                deletion_id = uuid4().hex
+                p[HOLDING_DELETION_COMMITS] = [*(p.get(HOLDING_DELETION_COMMITS) or []), deletion_id]
+                self.store.append_history({
+                    "ts_origin": _now_iso_local(), "action": "delete_holding", "symbol": symbol,
+                    "source": source, HOLDING_DELETION_ID: deletion_id,
+                    **({"reason": reason} if reason else {}),
+                })
+        except _DuplicateKey:
+            return _duplicate(idempotency_key)
         self._reload()
-        self.store.append_history({
-            "ts_origin": _now_iso_local(), "action": "delete_holding",
-            "symbol": symbol, "source": source,
-        })
         return {"status": "ok", "deleted": symbol}
 
     def buy(
@@ -1406,11 +1473,38 @@ def _pending_of(h: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [o for o in ((h.get("extra") or {}).get(_PENDING_KEY) or []) if isinstance(o, dict)]
 
 
+def _holding_for_deletion(holdings: List[Dict[str, Any]], symbol: str) -> Dict[str, Any]:
+    from openinvest.utils.eastmoney_fund import canonical_fund_symbol
+
+    requested = symbol.strip() if isinstance(symbol, str) else ""
+    if not is_ticker(requested):
+        raise HoldingDeletionError("invalid_symbol", "请输入明确的持仓代码")
+    rows = [h for h in holdings if is_ticker(h.get("symbol"))]
+    matches = [h for h in rows if h["symbol"] == requested]
+    if not matches:
+        matches = [h for h in rows if h["symbol"].upper() == requested.upper()]
+    if not matches:
+        want = canonical_symbol(requested)
+        matches = [h for h in rows if (
+            canonical_fund_symbol(h["symbol"]) if want.startswith("FUND:") and h.get("kind") == "fund"
+            else canonical_symbol(h["symbol"], h.get("kind"))
+        ) == want]
+    if len(matches) > 1:
+        raise HoldingDeletionError("ambiguous_symbol", "代码对应多个持仓，请使用账本中的精确代码")
+    if not matches:
+        raise HoldingDeletionError("holding_not_found", f"symbol {requested} 不在持仓")
+    return matches[0]
+
+
+def _in_transit_orders(holding: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [order for order in _pending_of(holding) if order.get("status") == "placed"]
+
+
 def assert_no_in_transit(holding: Dict[str, Any], symbol: str) -> None:
     """持仓行上还有 ``placed`` 的在途申购单 → ValueError。**任何会删掉持仓行的写路径都必须先过它**
     （``PortfolioManager.delete_holding``、已弃用的 REST ``DELETE /api/holdings/{symbol}``）：
     在途金额只存在这一行的 ``extra.pending_orders`` 里，行没了钱就从账上消失、``fund_confirm`` 也找不到单子。"""
-    live = [o for o in _pending_of(holding) if o.get("status") == "placed"]
+    live = _in_transit_orders(holding)
     if live:
         raise ValueError(
             f"{symbol} 有 {len(live)} 笔在途申购单未确认（共 {sum(float(o.get('amount') or 0) for o in live):,.2f}）："

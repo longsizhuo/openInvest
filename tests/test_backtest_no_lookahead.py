@@ -43,7 +43,7 @@ def fake_db_with_future(monkeypatch, tmp_path) -> Iterator[None]:
 
     def _fail_ticker(*a, **kw):
         yfinance_called.append(True)
-        raise RuntimeError("yfinance disabled in test")
+        raise ConnectionError("yfinance disabled in test")
 
     monkeypatch.setattr(yf, "Ticker", _fail_ticker)
     yield yfinance_called

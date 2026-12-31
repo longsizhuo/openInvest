@@ -11,6 +11,7 @@ from datetime import datetime
 
 import pandas as pd
 import pytest
+from yfinance.exceptions import YFRateLimitError
 
 import openinvest.utils.exchange_fee as ef
 
@@ -92,7 +93,7 @@ def test_today_bar_refreshes_after_ttl(store, monkeypatch):
 
 @pytest.mark.parametrize("tk", [
     _Ticker(pd.DataFrame()),                                   # 被墙 / 限流：返回空
-    _Ticker(None, daily_error=RuntimeError("rate limited")),   # 直接抛
+    _Ticker(None, daily_error=YFRateLimitError()),   # 直接抛
 ], ids=["empty", "error"])
 def test_failed_today_refresh_still_respects_ttl(store, monkeypatch, tk):
     """TTL 刷新失败/拉空也记时：库里今天已有 bar，同一 symbol 不会每次调用都再发一次 5d。"""
@@ -160,7 +161,7 @@ def test_hourly_failure_keeps_old_bar(store, monkeypatch):
     _freeze(monkeypatch, 2026, 10, 19, 9)
     days = _seed(store, "2026-10-16", PARTIAL)
     tk = _Ticker(_daily(days[-5:], [4.0, 4.0, 4.0, 4.0, float("nan")], [7.8e8] * 4 + [3.8e9]),
-                 hourly_error=RuntimeError("rate limited"))
+                 hourly_error=YFRateLimitError())
     monkeypatch.setattr(ef.yf, "Ticker", lambda s: tk)
 
     df = ef.get_history_data(SYM)

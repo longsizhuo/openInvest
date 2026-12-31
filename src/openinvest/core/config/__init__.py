@@ -32,6 +32,7 @@ from .tunable import (
     FleetConfig,
     FundConfig,
     IbkrConfig,
+    IntelConfig,
     LanguageConfig,
     MacroBucketConfig,
     OracleAccuracyConfig,
@@ -79,6 +80,7 @@ __all__ = [
     "FundConfig",
     "FleetConfig",
     "SonnetArmConfig",
+    "IntelConfig",
     # Locked dataclasses
     "LockedVerdictScoring",
     "LockedDreamingScoring",

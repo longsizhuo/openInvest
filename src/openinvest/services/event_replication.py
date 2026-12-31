@@ -131,7 +131,7 @@ def _sync_public_events_locked(source_root,target_root,allowed_hosts):
             # Target as-of history starts at actual replication time, not the
             # source instance's original created_at.
             local = target.get_event(eid, purpose="audit") if eid in known else None
-            differs = local is None or any(local.get(key) != event[key] for key in ("one_line_claim", "event_type", "ts", "stance", "severity", "affected_symbols", "entities"))
+            differs = local is None or any(local.get(key) != event.get(key) for key in ("one_line_claim", "event_type", "ts", "stance", "severity", "affected_symbols", "entities", "release_comparison"))
             views.require_current(source_policy,target_policy)
             if differs:
                 target.upsert_event(event,revision=True)

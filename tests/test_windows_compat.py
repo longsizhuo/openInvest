@@ -71,8 +71,10 @@ def _unpinned_text_writes(source: str):
         owner = fn.value.id if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) else None
         if name not in _MODE_ARG and name != "write_text":
             continue
-        if owner in ("tarfile", "zipfile", "webbrowser") or (owner == "os" and name == "open"):
-            continue  # 不是文本文件 IO（os.open 收 flags 不收 mode）
+        if name == "open" and isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Call):
+            owner = ast.unparse(fn.value.func)
+        if owner in ("tarfile", "zipfile", "webbrowser") or (name == "open" and owner in ("os", "build_opener")):
+            continue  # os.open 接收 flags，urllib 的 build_opener().open 接收 HTTP 请求。
         kw = {k.arg: k.value for k in c.keywords}
         if name == "write_text":
             mode = "w"
@@ -109,6 +111,7 @@ tempfile.NamedTemporaryFile(mode="w")
 tempfile.TemporaryFile("w+")
 p.open("a")
 p.write_text(s)
+Path(p).open(mode)
 """
     ok = """
 open(p)
@@ -121,8 +124,9 @@ tempfile.NamedTemporaryFile()
 p.open()
 open(p, "w", newline="\\n")
 zipfile.open(p, "w")
+build_opener(handler).open(request, timeout=35)
 """
-    assert _unpinned_text_writes(caught) == list(range(2, 10))
+    assert _unpinned_text_writes(caught) == list(range(2, 11))
     assert _unpinned_text_writes(ok) == []
 
 

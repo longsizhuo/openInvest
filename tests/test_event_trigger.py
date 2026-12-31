@@ -296,6 +296,20 @@ def test_listing_and_index_information_trigger_related_watched_assets(env, monke
     assert trigger.call_count == 2
 
 
+def test_bank_gold_receives_gold_news_without_inheriting_a_futures_price(env, monkeypatch):
+    from openinvest.services.symbol_map import proxy_symbols_for
+    trigger, _, _ = env
+    symbol = 'BOT-CNY-GOLD'
+    monkeypatch.setattr(event_trigger, '_watched_symbols', lambda: [symbol])
+    monkeypatch.setattr(event_trigger, '_target_symbols', lambda: [symbol])
+
+    result = _feed(monkeypatch, 'synthetic-macro-gold', ['GC=F'])
+    assert result['committee_task_id'] == 'task-1'
+    assert trigger.call_args.kwargs['symbols'] == [symbol]
+    assert result['events'][0]['affected_symbols'] == ['GC=F']
+    assert proxy_symbols_for(symbol) == {symbol}
+
+
 def test_held_only_symbol_alerts_but_never_runs_or_reserves(env, monkeypatch, tmp_path):
     """只在持仓、不在 target_assets 的标的：过闸照报警，但不 POST、不占冷却/日额度
     （session 拒非 target → 之前每次必报错 + 错误邮件，还白占共享额度）。"""

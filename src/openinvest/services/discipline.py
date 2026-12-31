@@ -50,10 +50,12 @@ def _inaction() -> Dict[str, Any]:
     }
 
 
-def _interventions() -> Dict[str, Any]:
+def _interventions(*, include_outcomes: bool = True) -> Dict[str, Any]:
     """从 interventions.jsonl 聚合拦截次数 + 反事实损益(复用 jobs.intervention_review)。"""
     from openinvest.jobs.intervention_review import WINDOWS, load_interventions, score, summarize
     rows = load_interventions()
+    if not include_outcomes:
+        return {"total": len(rows)}
     if not rows:
         return {"total": 0, "by_family": {}, "windows": list(WINDOWS)}
     by_family = summarize(score(rows), key="rule_family")
@@ -65,9 +67,9 @@ def _interventions() -> Dict[str, Any]:
     }
 
 
-def discipline_summary() -> Dict[str, Any]:
+def discipline_summary(*, include_outcomes: bool = True) -> Dict[str, Any]:
     """委员会纪律价值聚合(只读,零 LLM)。供邮件 / CLI / Web API 共用。"""
-    return {"inaction": _inaction(), "interventions": _interventions()}
+    return {"inaction": _inaction(), "interventions": _interventions(include_outcomes=include_outcomes)}
 
 
 def _net_settled(a: Dict[str, Any]) -> Optional[tuple]:

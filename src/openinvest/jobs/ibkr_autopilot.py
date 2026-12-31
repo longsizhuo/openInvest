@@ -623,11 +623,13 @@ def decide(today: Optional[str] = None, *, agent=None, orders_json: Optional[str
     today = today or _today()
     if not 1 <= batch <= cfg.max_batches_per_day:
         return {"status": "error", "reason": f"batch_over_limit: 每天最多 {cfg.max_batches_per_day} 批（ibkr.max_batches_per_day）"}
+    pm = PortfolioManager()
+    targets = [t["symbol"] for t in pm.strategy.get("target_assets") or []]
+    if not targets:
+        return {"status": "skipped", "reason": "no_target_assets"}
     path = _decisions_path(today, batch)
     if path.exists():   # 这一批已决定：重跑不再问 LLM，免得同一批换一套单（盘中追加用 batch=2,3…）
         return {"status": "skipped", "reason": "already_decided", **json.loads(path.read_text(encoding="utf-8"))}
-    pm = PortfolioManager()
-    targets = [t["symbol"] for t in pm.strategy.get("target_assets") or []]
     if orders_json is not None:
         agent = _StaticAgent(orders_json)
     agent = agent or _agent(_DECIDE_SYSTEM.format(max_order=f"{cfg.max_order_usd:g}", max_day=f"{cfg.max_day_usd:g}",
@@ -697,6 +699,8 @@ def _size(a: Dict[str, Any], ref: float, cash: float, pos: float, used: float, c
 def _actions(pm: PortfolioManager, positions: Dict[str, float], today: str, batch: int = 1) -> List[Dict[str, Any]]:
     """当日要做的事：先清仓（不在名单里的持仓），再 decide 写的当日订单；卖在买前（回款当天可再买）。"""
     targets = {t["symbol"] for t in pm.strategy.get("target_assets") or []}
+    if not targets:
+        return []
     out = [{"symbol": s, "side": "SELL", "full": True, "usd": 0.0, "exit": True, "why": "已不在本周名单",
             "ref": f"{_REF}exit:{today}/{s}"} for s in sorted(positions) if s not in targets]
     path = _decisions_path(today, batch)
@@ -745,6 +749,8 @@ def submit(today: Optional[str] = None, *, broker=None, batch: int = 1) -> Dict[
 
 def _submit(b, today: str, cfg, batch: int = 1) -> Dict[str, Any]:
     pm = PortfolioManager()
+    if not pm.strategy.get("target_assets"):
+        return {"status": "skipped", "reason": "no_target_assets"}
     positions = b.positions()
     used, reserved, refs = _used_today(b, b.fills(days=1))
     # 现金账户：买 USD 股票时盈透会从基础币种自动换汇（免佣金）；先自己换会叠加出透支（10-20 实测 AUD 变 −146）

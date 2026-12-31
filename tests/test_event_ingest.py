@@ -133,10 +133,10 @@ def test_rss_prefilter_unknown_symbol_falls_back_to_root():
 def test_cn_wire_adapter_maps_dataframes(monkeypatch):
     import pandas as pd
     import akshare as ak
-    monkeypatch.setattr(ak, "stock_info_global_em", lambda: pd.DataFrame([
+    monkeypatch.setattr(ak, "stock_news_global_em", lambda: pd.DataFrame([
         {"标题": "央行开展 3000 亿逆回购", "摘要": "净投放...", "发布时间": "2026-07-07 09:00:00",
          "链接": "https://finance.eastmoney.com/a/1.html"}]))
-    monkeypatch.setattr(ak, "stock_info_global_sina", lambda: pd.DataFrame([
+    monkeypatch.setattr(ak, "stock_news_global_sina", lambda: pd.DataFrame([
         {"时间": "2026-07-07 09:01:00", "内容": "沪深300开盘涨0.5%"}]))
     from openinvest.services.news_sources.akshare_news import fetch_cn_wire
     items = fetch_cn_wire(max_items=5)
@@ -150,8 +150,8 @@ def test_cn_wire_adapter_maps_dataframes(monkeypatch):
 def test_cn_wire_source_failure_degrades(monkeypatch):
     import akshare as ak
     def boom(): raise RuntimeError("上游改版")
-    monkeypatch.setattr(ak, "stock_info_global_em", boom)
-    monkeypatch.setattr(ak, "stock_info_global_sina", boom)
+    monkeypatch.setattr(ak, "stock_news_global_em", boom)
+    monkeypatch.setattr(ak, "stock_news_global_sina", boom)
     from openinvest.services.news_sources.akshare_news import fetch_cn_wire
     assert fetch_cn_wire() == []  # 静默降级不抛
 
@@ -197,6 +197,35 @@ def test_mcp_ingest_event_forwards_provenance(monkeypatch):
     ingest_event(title="央行降准", url="https://caixin.com/z", source="caixin", ingested_by="hermes")
     assert captured["ingested_by"] == "hermes"
     assert captured["items"][0]["source"] == "caixin"
+
+
+def test_cli_and_mcp_forward_the_same_release_comparison(monkeypatch):
+    import asyncio
+    import json
+    from openinvest.cli import build_parser
+    from openinvest.connectors.mcp_server import mcp
+
+    calls = []
+
+    def ingest(items, *, ingested_by):
+        calls.append(items[0])
+        return {"status": "ok"}
+
+    monkeypatch.setattr("openinvest.services.event_ingest.ingest_events", ingest)
+    quote = "EPS was $1.10 against consensus of $1.05."
+    release = {"symbol": "ZTEST", "headline": {
+        "metric": "eps", "actual": "$1.10", "reference": "$1.05", "quote": quote,
+    }}
+    packet = {"title": quote, "url": "https://example.test/earnings", "one_line_claim": quote,
+              "stance": "neutral", "severity": "low", "affected_symbols": ["ZTEST"]}
+    asyncio.run(mcp.call_tool("ingest_event", {**packet, "release_comparison": release}))
+    args = build_parser().parse_args([
+        "ingest_event", "--url", packet["url"], "--title", quote, "--claim", quote,
+        "--stance", "neutral", "--severity", "low", "--symbols", "ZTEST",
+        "--release-comparison", json.dumps(release),
+    ])
+    args.func(args)
+    assert [item["release_comparison"] for item in calls] == [release, release]
 
 
 def test_ingest_sanitizes_hostile_ingested_by(monkeypatch):

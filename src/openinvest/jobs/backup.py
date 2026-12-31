@@ -105,14 +105,10 @@ def run(*, root: Optional[Path] = None, keep: int = KEEP_AUTO,
     if include_backtest is None:
         include_backtest = now.astimezone(SH).weekday() == FULL_BACKUP_WEEKDAY
     ckpt = checkpoint_dbs(root)
-    # 只有进包的库 checkpoint 报错才算本 job 失败；market_data.db 等缓存库报错只记日志
     errors = {rel: r["error"] for rel, r in ckpt.items() if r and "error" in r}
-    for rel, r in ckpt.items():
-        if r and "error" in r and rel not in errors:
-            log.warning("[backup] %s checkpoint 失败（不在备份范围，忽略）: %s", rel, r["error"])
-        elif r and r.get("busy"):
-            log.warning("[backup] %s checkpoint 被读事务挡住（busy）%s", rel,
-                        "，-wal 将随包带上" if rel in DB_FILES else "")
+    for rel, result in ckpt.items():
+        if result and result.get("busy"):
+            log.warning("[backup] %s checkpoint 被读事务挡住，在线快照将包含已提交的 WAL 数据", rel)
 
     files = list(_files_to_back_up(root, include_backtest))
     if manual:
@@ -122,23 +118,18 @@ def run(*, root: Optional[Path] = None, keep: int = KEEP_AUTO,
         return {"status": "skipped", "reason": "memory/ 与 db/ 下没有可备份的文件"}
 
     out_dir = Path(output_dir) if output_dir is not None else root / ".backups"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for stale in out_dir.glob("auto_*.zip.tmp"):  # 上次崩在写一半留下的
-        stale.unlink(missing_ok=True)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = now.astimezone(timezone.utc).strftime("%Y%m%d_%H%M")
     dest = out_dir / (f"openinvest-backup-{stamp}-UTC.zip" if manual else f"auto_{stamp}{'_full' if include_backtest else ''}.zip")
-    tmp = dest.with_name(dest.name + ".tmp")  # 写完再 rename：半截 zip 不会被当成一份备份
+    # A timed-out worker can still be writing its archive. Only remove our own temporary file.
+    temp = tempfile.NamedTemporaryFile(dir=out_dir, prefix=dest.name + ".", suffix=".tmp", delete=False)
+    tmp = Path(temp.name)
     database_files = {arc for _, arc in files if Path(arc).suffix in (".db", ".sqlite", ".sqlite3")}
     n = 0
-    # ponytail: checkpoint→读文件之间是毫秒窗口，trades.db 只有几十 KB；写入量大了改用
-    #   sqlite3.Connection.backup()（scripts/snapshot.py 同款）出一致快照再打包。
-    #   jobs.sqlite 同理：它是回滚日志模式（非 WAL），checkpoint 对它是 no-op，读文件时若恰有别的
-    #   job 在 runner._record_run 提交，可能拷到写了一半的页；03:30 此刻没有其他 job 在跑
-    #   （event_watch / price_sentinel 窗口在 0-2、8-23 点），风险极低，换 Connection.backup() 时一并解决。
     try:
-        with tempfile.TemporaryDirectory(prefix="sqlite-backup-", dir=out_dir) as directory:
+        with temp, tempfile.TemporaryDirectory(prefix="sqlite-backup-", dir=out_dir) as directory:
             verified = {}
-            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
+            with zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED, compresslevel=1, strict_timestamps=False) as zf:
                 for src, arc in files:
                     if arc.endswith("-wal") and arc[:-4] in database_files:
                         continue  # the online snapshot already includes committed WAL data
@@ -154,6 +145,7 @@ def run(*, root: Optional[Path] = None, keep: int = KEEP_AUTO,
                             finally:
                                 writer.close(); reader.close()
                             zf.write(snapshot, arc)
+                            snapshot.unlink()
                             verified[arc] = "online_snapshot_verified"
                         else:
                             zf.write(src, arc)

@@ -7,6 +7,15 @@ from tests.test_evidence_eligibility import approve
 import pytest
 
 
+def exit_alternatives(*, applicability="unknown", market="unknown", support="Support unknown",
+                      counterevidence="Counterevidence unknown"):
+    return [{"kind": kind, "applicability": applicability, "market_evaluation": market,
+             "exit_intent": purpose, "support": support, "counterevidence": counterevidence}
+            for kind, purpose in (("HOLD_EXISTING", None), ("ADD", None),
+                                  ("REDUCE_RISK", "risk_reduction"), ("THESIS_EXIT", "thesis_invalidated"),
+                                  ("TACTICAL_REENTRY", "tactical_reentry"))]
+
+
 @pytest.fixture
 def reviewed_event_storage(monkeypatch):
     """Opt-in only: independently reviewed synthetic inputs for storage contracts."""
@@ -81,15 +90,18 @@ def bound_raw(symbol, raw, **facts):
     return f"CONTEXT_ID: {context_id(symbol, **facts)}\n" + raw
 
 
-def bind_cached_transcript(memory_root, symbol, text):
+def bind_cached_transcript(memory_root, symbol, text, *, research_view=None):
     import json,re
     from openinvest.core.decision_evidence import prepare_context,record_decision
     from openinvest.core.decision_ledger import parse_committee_text
     from openinvest.utils.llm import get_llm_config_safe
     parsed=parse_committee_text(text)
     parsed["reasoning_review"]={"status":"passed","origin":"synthetic_unit_fixture"}
-    context=prepare_context(memory_root,symbol,{"synthetic_fixture":True},model=get_llm_config_safe()[2])
-    health=parsed.get("input_health",{})
+    facts = {"synthetic_fixture": True}
+    health = parsed["input_health"]
+    if research_view is not None:
+        facts["research_view"] = health["research_view"] = research_view
+    context = prepare_context(memory_root, symbol, facts, model=get_llm_config_safe()[2])
     evidence=record_decision(memory_root,symbol,{"transcript":text},{k:v for k,v in parsed.items() if k != "input_health"},health,context_id=context['context_id'])
     health.update(evidence)
     section="## Input Health (deterministic)\n\n```json\n"+json.dumps(health)+"\n```\n\n"
@@ -100,3 +112,32 @@ def bind_cached_transcript(memory_root, symbol, text):
     (directory/f"{evidence['decision_id']}.md").write_text(bound)
     _write_once(directory/f"{evidence['decision_id']}.json",{"text":bound})
     return bound
+
+
+def review_synthetic_release(root, origin, public_key, payload, approved, *, feature_version):
+    """Pin the fixture's local authority and model independently reviewed public inputs."""
+    import json
+    from openinvest.core.evidence_eligibility import digest
+
+    config = root / 'integrity/research_authority.json'
+    config.parent.mkdir(parents=True, exist_ok=True)
+    authority = json.loads(config.read_text()) if config.exists() else {
+        'origin': str(origin), 'public_key': public_key,
+        'universes': {'public-us': 'u1'}, 'feature_version': feature_version, 'revoked_sha256': [], 'approvals': {},
+    }
+    reviewers = {'engineering': 'engineer', 'data': 'data-reviewer', 'statistics': 'statistician'}
+    authority['approvals'][digest(payload)] = {
+        name: {'reviewed_at': payload['first_available_at'], 'reviewers': dict(reviewers)} for name in approved
+    }
+    config.write_text(json.dumps(authority))
+    registry = config.with_name('eligibility.json')
+    records = json.loads(registry.read_text()) if registry.exists() else {'schema': 1, 'artifacts': {}}
+    for name, content_hash in {f'research_protocol:{payload["protocol_sha256"]}': payload['protocol_sha256'],
+                               **payload['parent_hashes']}.items():
+        records['artifacts'][name] = {
+            'sha256': content_hash, 'origin': 'verified_point_in_time', 'source_validity': 'valid',
+            'allowed_uses': ['advice', 'evaluate'], 'review_id': 'test-source-review',
+            'reviewed_at': payload['first_available_at'], 'parents': [],
+        }
+    registry.write_text(json.dumps(records))
+    config.with_name('exclusions.jsonl').touch()

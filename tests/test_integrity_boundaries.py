@@ -90,6 +90,7 @@ def test_rendered_json_prompt_allows_risk_exit_without_reentry(language, monkeyp
     monkeypatch.setenv("INVEST_LANG", language)
     prompt = build_cio_prompt({"symbol": "SYNTHETIC", "display_name": "Synthetic"}, json_mode=True)
     price_line = next(line for line in prompt.splitlines() if '"reentry_price"' in line)
-    assert "stop_loss / concentration" in price_line and "null" in price_line
+    assert price_line.strip() == '"reentry_price": null,'
+    assert "top-level keys" in prompt if language == "en" else "仅属于顶层" in prompt
     assert "TRIM 必须低于现价" not in price_line
     assert "must be below the current price for TRIM" not in price_line

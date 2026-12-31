@@ -1,0 +1,7 @@
+name: kb_sync
+description: 每日将决策/复盘/洞察/规则拦截编译成 OKF 知识库 Wiki 并更新 qmd 混合检索索引
+schedule: "15 3 * * *"
+timezone: Asia/Shanghai
+entry: openinvest.jobs.kb_sync:run
+enabled: true
+timeout_minutes: 15

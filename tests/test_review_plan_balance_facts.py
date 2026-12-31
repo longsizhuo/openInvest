@@ -141,7 +141,18 @@ def test_later_account_changes_do_not_rewrite_or_disqualify_the_intact_historica
                for use in ("advice", "learn", "evaluate", "publish"))
 
 
-@pytest.mark.parametrize("damage", ["wrong_field_value", "missing_receipt_hash", "parent_without_field", "wrong_field"])
+def test_valuation_keeps_both_receipt_clocks_and_legacy_source_binding(bound_plan):
+    from openinvest.core.runner.loaders import load_position_facts
+    bound = bound_plan
+    position = load_position_facts(SYMBOL, bound["pm"], bound["ledger"], None, None)
+    assert position["valuation"]["as_of"] == bound["receipt"]["as_of"]
+    assert position["valuation"]["visible_at"] == bound["receipt"]["observed_at"]
+    assert position["valuation"]["value"] == 50
+    bound["ledger"]["holdings"][SYMBOL]["balance_observations"]["current_value"].pop("observed_at")
+    assert validate_parent_facts(bound["store"], bound["ledger"])["allowed"]
+
+
+@pytest.mark.parametrize("damage", ["wrong_field_value", "wrong_visible_at", "missing_receipt_hash", "parent_without_field", "wrong_field"])
 def test_plan_consumed_field_binding_must_match_its_original_receipt_even_when_context_is_resealed(bound_plan, damage):
     bound = bound_plan
     path = bound["store"].root / ".evidence/contexts" / (bound["context"]["context_id"] + ".json")
@@ -152,6 +163,8 @@ def test_plan_consumed_field_binding_must_match_its_original_receipt_even_when_c
         fact = grade["balance_observations"]["current_value"]
         if damage == "wrong_field_value":
             fact["reported"]["value"] = 999
+        elif damage == "wrong_visible_at":
+            fact["observed_at"] = fact["as_of"]
         elif damage == "missing_receipt_hash":
             fact.pop("observation_sha256")
         elif damage == "parent_without_field":

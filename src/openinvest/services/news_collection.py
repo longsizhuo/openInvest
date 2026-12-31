@@ -15,7 +15,8 @@ import time
 import sqlite3
 import uuid
 from urllib.parse import urlencode,urlsplit,quote
-from urllib.request import Request,urlopen
+
+import requests
 
 from openinvest.core.memory_store import MemoryStore,_atomic_write_text,_file_lock
 from openinvest.services.news_sources import RawNewsItem
@@ -31,19 +32,50 @@ def moment(value):
     return result.astimezone(timezone.utc)
 
 
-def fetch_page(source,cursor):
+_MAX_SOURCE_BYTES = 8 * 1024 * 1024
+_WSCN_LIVE = "https://api-one-wscn.awtmt.com/apiv1/content/lives"
+
+
+def fetch_page(source, cursor, *, deadline=None, session=None):
     if source.startswith("wscn:"):
-        params={"channel":source.partition(":")[2],"client":"pc","limit":80}
-        if cursor is not None:params["cursor"]=cursor
-        url="https://api-one.wallstcn.com/apiv1/content/lives?"+urlencode(params)
+        params = {"channel": source.partition(":")[2], "client": "pc", "limit": 80}
+        if cursor is not None:
+            params["cursor"] = cursor
+        url = _WSCN_LIVE + "?" + urlencode(params)
+    elif source == "sina:152":
+        url = "https://zhibo.sina.com.cn/api/zhibo/feed?" + urlencode({
+            "page": cursor or 1, "page_size": 50, "zhibo_id": 152, "tag_id": 0, "dire": "f", "dpc": 1,
+        })
     else:
-        url="https://zhibo.sina.com.cn/api/zhibo/feed?"+urlencode({"page":cursor or 1,"page_size":50,"zhibo_id":152,"tag_id":0,"dire":"f","dpc":1})
-    request=Request(url,headers={"User-Agent":"Mozilla/5.0 openInvest source collector"})
-    with urlopen(request,timeout=8) as response:
-        if response.status!=200:raise ValueError("source_http_status")
-        body=response.read(8*1024*1024+1)
-        if len(body)>8*1024*1024:raise ValueError("source_response_exceeds_envelope")
-    return url,body
+        raise ValueError("unknown_source")
+    if session is None:
+        with requests.Session() as client:
+            return fetch_page(source, cursor, deadline=deadline, session=client)
+    # Public, idempotent GETs only. Discard partial responses on each retry.
+    for attempt in range(3):
+        remaining = 10 if deadline is None else deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("fetch_budget_exhausted")
+        try:
+            with session.get(url, headers={"User-Agent": "Mozilla/5.0 openInvest source collector"},
+                             timeout=(min(4, remaining), min(8, remaining)), stream=True,
+                             allow_redirects=False) as response:
+                if response.status_code != 200:
+                    raise ValueError(f"source_http_status_{response.status_code}")
+                data = bytearray()
+                for chunk in response.iter_content(chunk_size=65536):
+                    if len(data) + len(chunk) > _MAX_SOURCE_BYTES:
+                        raise ValueError("source_response_exceeds_envelope")
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("fetch_budget_exhausted")
+                    data.extend(chunk)
+                return url, bytes(data)
+        except requests.exceptions.SSLError:
+            raise
+        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError):
+            if attempt == 2 or (deadline is not None and time.monotonic() + 0.25 >= deadline):
+                raise
+            time.sleep(0.25)
 
 
 def decode_page(source,body,cursor,*,version=1):
@@ -142,31 +174,60 @@ class RawCollection:
             self.db.execute("INSERT OR REPLACE INTO raw_candidate_heads VALUES(?,?,?)",(key,observation,ident))
             return observation
 
-    def register_input(self,row):
-        from openinvest.services.agent_queue import news_content_hash
-        from openinvest.services.source_reporting import input_contract
-        row={**row,"url":str(row.get("url") or "").strip()}
-        content=news_content_hash(row)
-        contract=input_contract(self.db,row)
-        reserved=urlsplit(row["url"]).scheme.lower()=="openinvest-source"
-        status="pending"
-        if reserved:
-            try:validate_input_snapshot(self.db,row)
-            except ValueError:status="reserved_locator_unverified"
+    def register_input(self, row):
+        return self.register_inputs([row])[0]
+
+    def register_inputs(self, rows):
+        """Write canonical acquisitions in order, including corrections of the same URL."""
+        from openinvest.core.evidence_eligibility import Eligibility, source_artifact_ids
+
+        registered = []
+        lineage = []
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            prior=self.db.execute("SELECT * FROM raw_input_heads WHERE url=?",(row["url"],)).fetchone()
-            if prior and prior["content_hash"]==content:
-                previous=json.loads(self.db.execute("SELECT payload FROM raw_input_snapshots WHERE id=?",(prior["id"],)).fetchone()[0])
-                if input_contract(self.db,previous)==contract:return previous
-            repeated=bool(prior and prior["content_hash"]!=content and self.db.execute("SELECT 1 FROM raw_input_snapshots WHERE url=? AND content_hash=?",(row["url"],content)).fetchone())
-            ident=hashlib.sha256((self.scope+":"+(prior["id"] if prior else "")+":"+content+":"+contract).encode()).hexdigest()
-            value={**row,"source_snapshot_id":ident,"content_sha256":content,"source_regression":repeated,"proof_contract_id":contract}
-            self.db.execute("INSERT INTO raw_input_snapshots(id,url,content_hash,payload,status) VALUES(?,?,?,?,?)",(ident,row["url"],content,json.dumps(value,ensure_ascii=False),status))
-            self.db.execute("INSERT OR REPLACE INTO raw_input_heads VALUES(?,?,?)",(row["url"],ident,content))
-        from openinvest.core.evidence_eligibility import Eligibility,source_artifact_ids
-        Eligibility(self.data_root).record_audit_lineage("source_snapshot:"+ident,value,source_artifact_ids(row.get("raw_meta",{})))
-        return value
+            for row in rows:
+                record, inserted = self._register_input(row)
+                registered.append(record)
+                if inserted:
+                    parents = source_artifact_ids(record.get("raw_meta", {}))
+                    lineage.append(("source_snapshot:" + record["source_snapshot_id"], record, parents))
+            # A failed registry write must not leave a new visible snapshot with
+            # missing ancestry. Audit-only links confer no positive permission.
+            Eligibility(self.data_root).record_audit_lineages(lineage)
+        return registered
+
+    def _register_input(self, row):
+        from openinvest.services.agent_queue import news_content_hash
+        from openinvest.services.source_reporting import input_contract
+
+        row = {**row, "url": str(row.get("url") or "").strip()}
+        content = news_content_hash(row)
+        contract = input_contract(self.db, row)
+        status = "pending"
+        if urlsplit(row["url"]).scheme.lower() == "openinvest-source":
+            try:
+                validate_input_snapshot(self.db, row)
+            except ValueError:
+                status = "reserved_locator_unverified"
+
+        prior = self.db.execute("SELECT * FROM raw_input_heads WHERE url=?", (row["url"],)).fetchone()
+        if prior and prior["content_hash"] == content:
+            previous = json.loads(self.db.execute(
+                "SELECT payload FROM raw_input_snapshots WHERE id=?", (prior["id"],)
+            ).fetchone()[0])
+            if input_contract(self.db, previous) == contract:
+                return previous, False
+        repeated = bool(prior and prior["content_hash"] != content and self.db.execute(
+            "SELECT 1 FROM raw_input_snapshots WHERE url=? AND content_hash=?", (row["url"], content)
+        ).fetchone())
+        parent = prior["id"] if prior else ""
+        ident = hashlib.sha256(f"{self.scope}:{parent}:{content}:{contract}".encode()).hexdigest()
+        value = {**row, "source_snapshot_id": ident, "content_sha256": content,
+                 "source_regression": repeated, "proof_contract_id": contract}
+        self.db.execute("INSERT INTO raw_input_snapshots(id,url,content_hash,payload,status) VALUES(?,?,?,?,?)",
+                        (ident, row["url"], content, json.dumps(value, ensure_ascii=False), status))
+        self.db.execute("INSERT OR REPLACE INTO raw_input_heads VALUES(?,?,?)", (row["url"], ident, content))
+        return value, True
 
     def pending(self):
         cache={};records={}
@@ -219,8 +280,11 @@ def collect(*,store=None,**kwargs):
     if (store.data_root/"integrity/restore_pending.json").exists():
         return {"status":"blocked","reason":"restore_pending","queued":0}
     raw=RawCollection(store.data_root)
-    try:return _collect(store=store,raw=raw,**kwargs)
-    finally:raw.db.close()
+    try:
+        with requests.Session() as session:
+            return _collect(store=store, raw=raw, session=session, **kwargs)
+    finally:
+        raw.db.close()
 
 
 def inspect_candidates(*,store=None,limit=30):
@@ -278,7 +342,7 @@ def validate_input_snapshot(connection,record):
         raise ValueError("input_does_not_match_original_source_response")
 
 
-def _collect(*,store,raw,since=None,overlap_hours=24,max_pages=20,max_seconds=90,fetcher=None,now=None,clock=None):
+def _collect(*,store,raw,session=None,since=None,overlap_hours=24,max_pages=20,max_seconds=90,fetcher=None,now=None,clock=None):
     store=store or MemoryStore();now=now or datetime.now(timezone.utc)
     clock=clock or (lambda:datetime.now(timezone.utc))
     if now.tzinfo is None:raise ValueError("collection time must include timezone")
@@ -293,7 +357,7 @@ def _collect(*,store,raw,since=None,overlap_hours=24,max_pages=20,max_seconds=90
             return {"status":"coverage_unknown","reason":"initial_source_window_required","queued":0}
         initial=moment(since) if since is not None else None
         if initial and initial>now:raise ValueError("coverage starts in the future")
-        reports={};candidates={};fetcher=fetcher or fetch_page;start=time.monotonic()
+        reports={};candidates={};start=time.monotonic()
         order=sorted(SOURCES,key=lambda key:state["sources"].get(key,{}).get("attempts",0))
         for source in order:
             previous=state["sources"].get(source,{})
@@ -307,16 +371,29 @@ def _collect(*,store,raw,since=None,overlap_hours=24,max_pages=20,max_seconds=90
             end=moment(previous["window_end"]) if previous.get("pending") else now
             cursor=previous.get("next_cursor") if previous.get("pending") else None
             reached=False;pages=0;seen_pages=set();error=None
-            # Check new head even while an older uncovered tail is resumed.
-            sequence=[None,cursor] if cursor is not None else [None]
-            next_cursor=cursor
+            # The historical checkpoint and the current poll have different horizons.
+            # Do not let a multi-week backlog restrict the fresh feed to its first page.
+            # observed_at records an attempt, including failed attempts. Only a
+            # verified page may establish the independent live polling boundary.
+            prior_head = previous.get("live_through") or previous.get("live_from")
+            live_from = max(lower, moment(prior_head)) if prior_head else lower
+            partial = previous.get("live_scan") if prior_head else None
+            scan = None
+            head_seen = False
+            head = True
+            resuming = cursor is not None
+            caught_head = False
+            sequence = [None]
+            next_cursor = cursor
+            deadline = min(start + max_seconds, source_start + budget)
             try:
                 while sequence or next_cursor is not None:
                     if pages>=max_pages or time.monotonic()-source_start>=budget or time.monotonic()-start>=max_seconds:
                         error="fetch_budget_exhausted";break
                     current=sequence.pop(0) if sequence else next_cursor
                     requested_at=clock()
-                    url,body=fetcher(source,current)
+                    url, body = (fetcher(source, current) if fetcher is not None
+                                 else fetch_page(source, current, deadline=deadline, session=session))
                     received_at=clock()
                     receipt={**raw.snapshot(source,url,body,received_at,requested_at=requested_at),"decoder_version":2}
                     page_id=receipt["response_sha256"]
@@ -331,21 +408,58 @@ def _collect(*,store,raw,since=None,overlap_hours=24,max_pages=20,max_seconds=90
                         candidates[ident]=record
                         raw.candidate(ident,record)
                     oldest=min(moment(item["published_at"]) for item in items)
-                    # A resumed tail must still be read; a fresh head is not
-                    # evidence that a previously missing interval was covered.
-                    is_head_only=cursor is not None and current is None
-                    if oldest<=lower and not is_head_only:
-                        reached=True;next_cursor=None;break
-                    if not is_head_only:
-                        if following is None or following==current:raise ValueError("source_history_not_covered")
-                        next_cursor=following
-            except (OSError,ValueError,KeyError,TypeError) as exc:
+                    if head:
+                        head_seen = True
+                        caught_head = caught_head or oldest <= live_from
+                    if resuming:
+                        if not caught_head:
+                            if following is None or following == current:
+                                raise ValueError("source_head_not_covered")
+                            # Only the time-based wire cursor is stable across
+                            # polls. A Sina page number can drift with new posts.
+                            if source.startswith("wscn:") and partial and (
+                                moment(partial["oldest"]) < oldest <= moment(partial["until"])
+                            ):
+                                following = partial["cursor"]
+                                scan = partial
+                                partial = None
+                            else:
+                                scan = {"oldest": oldest.isoformat(), "until": now.isoformat(),
+                                        "cursor": following}
+                            if following != cursor:
+                                sequence.append(following)
+                                continue
+                        # Only resume the independent historical tail once the
+                        # head is complete. It cannot prove a current interval.
+                        head = not caught_head
+                        resuming = False
+                        continue
+                    if oldest <= lower:
+                        reached = True
+                        next_cursor = None
+                        break
+                    if following is None or following == current:
+                        raise ValueError("source_history_not_covered")
+                    next_cursor = following
+            except (OSError, ValueError, KeyError, TypeError) as exc:
                 error=type(exc).__name__+":"+str(exc)[:100]
             current={**previous,"attempts":previous.get("attempts",0)+1,"observed_at":now.isoformat(),
                      "coverage_started_at":(anchor or lower).isoformat(),
                      "window_start":lower.isoformat(),"window_end":end.isoformat(),"next_cursor":next_cursor,
                      "pending":not reached,"pages":pages,"error":error,
                      "coverage_kind":"observed_provider_pages_with_bounded_publication_overlap"}
+            if head_seen:
+                current.pop("live_scan", None)
+            current["live_covered"] = caught_head
+            if caught_head:
+                current["live_from"] = live_from.isoformat()
+                current["live_through"] = now.isoformat()
+            elif not prior_head and head_seen:
+                # Bootstrap only after an actual read. Do not claim completion
+                # for the uncovered interval preceding this first good poll.
+                current["live_from"] = now.isoformat()
+            elif scan and source.startswith("wscn:"):
+                current["live_scan"] = scan
             if reached:
                 current["complete_through"]=end.isoformat()
             state["sources"][source]=current
@@ -368,7 +482,9 @@ def _collect(*,store,raw,since=None,overlap_hours=24,max_pages=20,max_seconds=90
     pending_verification=raw.db.execute("SELECT COUNT(*) FROM raw_candidates WHERE locator_verified=0").fetchone()[0]
     unfinished=raw.db.execute("SELECT COUNT(*) FROM raw_input_snapshots WHERE status='pending'").fetchone()[0]
     complete=all(row.get("status")=="complete" for row in reports.values()) and len(reports)==len(SOURCES)
+    live = len(reports) == len(SOURCES) and all(r.get("live_covered") for r in reports.values())
     result={"status":"ok" if complete else "coverage_incomplete","queued":queued,"sources":reports,
+            "live_status": "ok" if live else "coverage_incomplete", "historical_backfill_required": not complete,
             "candidate_count":len(candidates),"pending_verification":pending_verification,
             "unfinished_source_inputs":unfinished,
             "raw_snapshot_database":str(raw.path),"model_calls":0,

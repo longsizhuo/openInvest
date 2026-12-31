@@ -28,6 +28,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from openinvest.services.source_reporting import reporting_batch
 from openinvest.core.memory_store import MemoryStore
 from openinvest.db.event_store import EventStore
 from openinvest.services.embeddings import DEFAULT_DIM
@@ -35,13 +36,10 @@ from openinvest.services.event_normalizer import NormalizedEvent, normalize
 from openinvest.services.event_trigger import trigger_for_new_events
 from openinvest.services.news_sources import SOURCE_HEALTH_STATE, fetch_all
 from openinvest.services.news_sources.rss_feed import load_feeds
+from openinvest.services.symbol_map import news_symbols_for
 
 log = logging.getLogger(__name__)
 
-# "是否持金"语义白名单（合理常量，不是用户持仓硬编码——持仓列表始终动态读 PM）：
-# 金期货 / 美澳中各地金 ETF。命中任一才追加黄金常驻 queries（anti-noise：
-# 不持金的用户不抓金新闻）。
-_GOLD_PROXY_SYMBOLS = {"GC=F", "GLD", "IAU", "PMGOLD.AX", "518880.SS"}
 # 黄金常驻 queries（待办5）：央行购金 / ETF 流向是金价"基本面"，但属低频宏观事件，
 # 普通 per-symbol query 抓不到，需要显式关键词
 _GOLD_STANDING_QUERIES = ["central bank gold purchases", "gold ETF flows"]
@@ -65,12 +63,12 @@ def _load_user_context() -> Dict[str, Any]:
 
     返回 dict 即可，不要把 PM 实例直接传出去（避免 caller 误改持仓）
     """
+    from openinvest.core.portfolio_manager import MemoryNotInitialized, PortfolioManager
     try:
-        from openinvest.core.portfolio_manager import PortfolioManager
         pm = PortfolioManager()
-    except Exception as e:
-        log.warning(f"PortfolioManager 不可用，event_watch 用空上下文: {e}")
-        return {"holdings": [], "watching": [], "queries": []}
+    except MemoryNotInitialized:
+        log.info("watch_context_unavailable", extra={"reason": "ledger_uninitialized"})
+        return {"status": "uninitialized", "holdings": [], "watching": [], "queries": []}
 
     holdings = [h.get("symbol") for h in pm.holdings.all() if h.get("symbol")]
     watching = [a.get("symbol") for a in (pm.strategy.get("target_assets") or [])
@@ -83,7 +81,7 @@ def _load_user_context() -> Dict[str, Any]:
         queries.append(f"{sym} news")
     queries.extend(_MACRO_STANDING_QUERIES)  # 与持仓无关，每轮都搜（issue #211）
     # 持金/关注金 → 追加黄金常驻 queries（央行购金等低频宏观事件靠关键词才抓得到）
-    if (set(holdings) | set(watching)) & _GOLD_PROXY_SYMBOLS:
+    if any('GC=F' in news_symbols_for(symbol) for symbol in set(holdings) | set(watching)):
         queries.extend(_GOLD_STANDING_QUERIES)
 
     return {
@@ -114,7 +112,8 @@ def _rss_prefilter(items: List["RawNewsItem"], watched: List[str]) -> List["RawN
     """只过滤泛市场 wire 条目——rss:* 与 akshare:*（ddgs/yfinance 通道本就按持仓定向）。"""
     terms: List[str] = [k.lower() for k in _MACRO_KEYWORDS]
     for sym in watched:
-        terms.extend(a.lower() for a in _SYMBOL_ALIASES.get(sym, []))
+        for reference in news_symbols_for(sym):
+            terms.extend(a.lower() for a in _SYMBOL_ALIASES.get(reference, []))
         root = sym.split(".")[0].split("=")[0].lower()
         terms.extend({sym.lower(), root} if len(root) >= 2 else {sym.lower()})
     kept = []
@@ -153,6 +152,7 @@ def _record_source_health(counts: Dict[str, int], now: Optional[datetime] = None
         log.warning(f"[event_watch] 源健康记录失败: {type(e).__name__}: {e}")
 
 
+@reporting_batch()
 def run(
     *,
     dry_run: bool = False,
@@ -189,7 +189,7 @@ def run(
     )
     log.info(f"[event_watch] fetched {len(raw_items)} raw items")
     _record_source_health(counts,errors=errors)
-    from openinvest.services.agent_queue import enqueue_news,acknowledge_news_source
+    from openinvest.services.agent_queue import enqueue_news, news_receipts
     all_queued=0 if dry_run else enqueue_news(raw_items)
     if cfg.event.rss_prefilter_enabled:
         before = len(raw_items)
@@ -216,10 +216,10 @@ def run(
         elif available:
             unseen_items.append(available[0][0])
     log.info(f"[event_watch] unseen={len(unseen_items)} / total={len(raw_items)}")
-    for item,event in reused:
-        observation=store.write_news_observation(event,item,reuse_extraction=True)
-        acknowledge_news_source((item.raw_meta or {}).get('source_snapshot_id'),
-            (observation.get('event') or {}).get('event_id'), 'stored_or_duplicate')
+    with news_receipts() as record:
+        for item, event in reused:
+            observation = store.write_news_observation(event, item, reuse_extraction=True)
+            record(item, observation)
     if not unseen_items:
         return {"status": "ok", "fetched": len(raw_items), "new_events": 0, "triggered": 0,
                 'normalization_reused':len(reused),'source_verification_pending':verification_pending}
@@ -240,21 +240,19 @@ def run(
 
     # 入库 + 收集新事件
     new_events: List[Dict[str, Any]] = []
-    for ne in normalized:
-        observation=store.write_news_observation(ne.event,ne.raw_item,embedding=ne.embedding)
-        snapshot=(getattr(ne.raw_item,"raw_meta",{}) or {}).get("source_snapshot_id")
-        acknowledge_news_source(snapshot,(observation.get("event") or {}).get("event_id") or observation.get("blocked_event_id"),
-            "audit_only" if observation.get("audit_only") else "stored_or_duplicate")
-        if observation["changed"]:
-            new_events.append({**observation["event"],"revision_previous":observation["previous"] if not observation["inserted"] else None})
-        if ne.raw_item is not None:
-            for duplicate in groups.get(content_id(item_text(ne.raw_item)),[]):
-                if duplicate is ne.raw_item:continue
-                planned=store.normalization_input(duplicate)
-                if planned['status']=='reuse':
-                    duplicate_result=store.write_news_observation(planned['event'],duplicate,reuse_extraction=True)
-                    acknowledge_news_source((duplicate.raw_meta or {}).get('source_snapshot_id'),
-                        (duplicate_result.get('event') or {}).get('event_id'),'stored_or_duplicate')
+    with news_receipts() as record:
+        for ne in normalized:
+            observation=store.write_news_observation(ne.event,ne.raw_item,embedding=ne.embedding)
+            record(ne.raw_item, observation)
+            if observation["changed"]:
+                new_events.append({**observation["event"],"revision_previous":observation["previous"] if not observation["inserted"] else None})
+            if ne.raw_item is not None:
+                for duplicate in groups.get(content_id(item_text(ne.raw_item)),[]):
+                    if duplicate is ne.raw_item:continue
+                    planned=store.normalization_input(duplicate)
+                    if planned['status']=='reuse':
+                        duplicate_result=store.write_news_observation(planned['event'],duplicate,reuse_extraction=True)
+                        record(duplicate, duplicate_result)
 
     # 闸 + 冷却/日上限 + 触发 + 报警：与 agent 投喂门共用（services/event_trigger）。
     # 事件已入库，触发环节出错只记日志，不能让 job 失败把入库成果一起算成失败
@@ -276,6 +274,7 @@ def run(
         'normalization_reused':len(reused),'source_verification_pending':verification_pending,
         # 看门狗读这个：归一化失败批数（缺 key / 额度 / 解析失败），job 本身仍算 success
         "normalize_failed": norm_stats.get("failed_batches", 0),
+        "rejected_release_comparisons": norm_stats.get("rejected_release_comparisons", 0),
         **trig,
         "dry_run": dry_run,
     }

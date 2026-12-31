@@ -36,6 +36,7 @@ def _run_cmd_init_with_payload(
     tmp_path: Path,
     payload: Dict[str, Any],
     monkeypatch,
+    approved=None,
 ) -> Dict[str, Any]:
     """在隔离环境里跑 cmd_init，捕获 JSON 输出，返回 parsed dict。
 
@@ -70,6 +71,7 @@ def _run_cmd_init_with_payload(
         patch.object(skill_mod, "_print_json", side_effect=_fake_print_json),
     ):
         args = _build_args()
+        args.allow_llm_origin = approved
         # 用 monkeypatch stdin 模拟 --from-stdin
         monkeypatch.setattr(
             "sys.stdin",
@@ -209,7 +211,7 @@ def test_no_downgrade_when_key_provided(tmp_path, monkeypatch):
         },
     }
 
-    result = _run_cmd_init_with_payload(tmp_path, payload, monkeypatch)
+    result = _run_cmd_init_with_payload(tmp_path, payload, monkeypatch, "https://api.deepseek.com")
 
     next_step = result.get("next_step", "")
     # 有 key 时不走降级话术——这个特定句子不应出现
@@ -238,7 +240,7 @@ def test_key_already_in_env_file_is_used_without_payload_env(tmp_path, monkeypat
         "holdings_description": "CNY 现金 5000", "current_assets": {"cash_cny": 5000},
     }}
 
-    result = _run_cmd_init_with_payload(tmp_path, payload, monkeypatch)
+    result = _run_cmd_init_with_payload(tmp_path, payload, monkeypatch, "https://example.invalid")
 
     assert seen == {"api_key": "sk-user-wrote-this", "base_url": "https://example.invalid/v1"}
     assert "缺失" not in result.get("holdings_parse_note", "")
