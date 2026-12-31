@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.40.0](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.39.0...invest-skill-v0.40.0) (2026-12-31)
+
+
+### Features
+
+* **mcp:** add built-in interactive MCP App dashboard (open_dashboard) ([56e7e9c](https://github.com/longsizhuo/openInvest/commit/56e7e9c60ed3f01ba5f68bb33caf2f54e9de95a5))
+
+
+### Bug Fixes
+
+* **backtest:** bind historical macro freshness to the replay clock ([e57c4f0](https://github.com/longsizhuo/openInvest/commit/e57c4f07de79195ff459eb6286a500b6344ca31a))
+* **cli:** 核验远程账本回执，结果未知时保留幂等键 ([5654a0b](https://github.com/longsizhuo/openInvest/commit/5654a0bf02ae9e5191425d0cb865372b9c7fde4d))
+* **discovery:** keep current account data out of historical SEC screens ([6c2c540](https://github.com/longsizhuo/openInvest/commit/6c2c540ac53eca0caaec543f0579f0c5af00d78c))
+* **discovery:** keep current account data out of historical SEC screens ([779954f](https://github.com/longsizhuo/openInvest/commit/779954f2ff63634907996e8c7f2c3e93420bf503))
+
+
+### Docs
+
+* **cli:** explain how to reconcile uncertain remote ledger writes ([e6bd02d](https://github.com/longsizhuo/openInvest/commit/e6bd02dd08cf5e5cc11e9fe1126dd119ed360789))
+* **skill:** keep external market data optional and require explicit consent ([42ff97c](https://github.com/longsizhuo/openInvest/commit/42ff97c7480284c756bed6c0e3df589bbbb9d1bd))
+* **skill:** 在现行工作流文档保留可选的 QuantSet 说明 ([8f78468](https://github.com/longsizhuo/openInvest/commit/8f7846865d3079d21f2a650736b3b2ecc8f91081))
+
 ## [0.39.0](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.38.0...invest-skill-v0.39.0) (2026-12-20)
 
 
