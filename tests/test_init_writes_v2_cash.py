@@ -267,7 +267,7 @@ def test_v1_portfolio_writes_refused_until_doctor_command_converts(tmp_path, mon
 
 
 def test_init_names_fund_it_could_not_convert(tmp_path, fake_llm, monkeypatch):
-    """2026-10-10 复现：两个净值源都挂时 init 仍写入 0 份基金，但 note / next_step 必须点名，不能只说 parsed via LLM。"""
+    """无有效净值时保留待核信息，拒绝写入零份额基金。"""
     monkeypatch.setitem(_LLM_REPLY, "value", {"cash": {}, "holdings": [
         {"symbol": "FUND:123456", "kind": "fund", "units": 0, "avg_cost": 0,
          "market_value": 10000, "pnl": 500, "display_name": "Demo Fund"}]})
@@ -279,10 +279,47 @@ def test_init_names_fund_it_could_not_convert(tmp_path, fake_llm, monkeypatch):
     assert out.returncode == 0, out.stderr
     r = _json(out)
     assert "fund not converted: FUND:123456" in r["holdings_parse_note"]
-    assert r["next_step"].startswith("**1 只场外基金没换算成份额")
+    assert r["next_step"].startswith("**1 只持仓被拒")
+    assert r["holdings_count"] == 0 and not r["user_review_required"]
+    assert "FUND:123456" in r["rejected_holdings"]
+    assert "delete_holding" not in r["holdings_parse_note"]
     assert r["parsed_holdings_for_user_review"]["warnings"]
     pm = PortfolioManager(MemoryStore(tmp_path / "memory"))
-    assert [(h["symbol"], h["units"]) for h in pm.holdings] == [("FUND:123456", 0.0)]
+    assert list(pm.holdings) == []
+
+
+def test_init_amount_only_stock_does_not_reserve_symbol(tmp_path):
+    payload = {"profile": {"name": "T", "holdings_v2": {
+        "cash": {"CNY": 850}, "holdings": [
+            {"symbol": "510300", "kind": "etf", "market_value": 10000},
+            {"symbol": "ABC", "kind": "equity", "units": 0},
+            {"symbol": "ABC", "kind": "equity", "units": 0.25},
+        ]}}, "env": {}}
+    response = _json(_run_init(tmp_path, payload))
+    assert response["holdings_count"] == 1 and response["user_review_required"]
+    assert set(response["rejected_holdings"]) == {"510300.SS", "ABC"}
+    pm = PortfolioManager(MemoryStore(tmp_path / "memory"))
+    assert [(h["symbol"], h["units"]) for h in pm.holdings] == [("ABC", 0.25)]
+    assert pm.cash_amount("CNY") == 850
+
+
+def test_force_invalid_retry_preserves_cash_and_accepts_later_units(tmp_path):
+    initial = {"profile": {"name": "T", "current_assets": {"cash_cny": 910}}, "env": {}}
+    assert _run_init(tmp_path, initial).returncode == 0
+    store = MemoryStore(tmp_path / "memory")
+    before = store.path_of("portfolio").read_bytes()
+    row = {"symbol": "510300", "kind": "etf", "market_value": 10000}
+    payload = {"profile": {"name": "T", "holdings_v2": {"holdings": [row]}}, "env": {}}
+    failed = _json(_run_init(tmp_path, payload, "--force"))
+    assert failed["holdings_count"] == 0 and "510300.SS" in failed["rejected_holdings"]
+    assert "overwritten" not in failed["holdings_parse_note"]
+    assert store.path_of("portfolio").read_bytes() == before
+    row.update(units=25, avg_cost=400)
+    corrected = _json(_run_init(tmp_path, payload, "--force"))
+    assert corrected["holdings_count"] == 1
+    pm = PortfolioManager(store)
+    assert pm.cash_amount("CNY") == 910
+    assert [(h["symbol"], h["units"]) for h in pm.holdings] == [("510300.SS", 25)]
 
 
 def test_parse_without_cash_keeps_current_assets_cash(tmp_path, fake_llm, monkeypatch):
@@ -421,3 +458,120 @@ def test_write_v2_portfolio_suffixes_bare_a_share_codes():
         {"symbol": "000001", "kind": "fund", "units": 50, "avg_cost": 1.0},
     ], fresh=True)
     assert [h["symbol"] for h in MemoryStore().read("portfolio").get("holdings")] == ["510300.SS", "000001"]
+
+
+
+def test_init_rechecks_fallback_under_lock_after_concurrent_deposit():
+    from openinvest.skill_cmds.lifecycle_cmds import _write_v2_portfolio
+
+    store = MemoryStore()
+    store.write("user", "user", {"display_name": "T"}, "")
+    store.write("strategy", "strategy", {"target_assets": []}, "")
+    store.write("portfolio", "state", {"schema_version": 2, "cash": {"CNY": 910}, "holdings": []}, "")
+    pm = PortfolioManager(store)
+    # Another caller made a legitimate change after init decided the portfolio was fresh.
+    pm.deposit_cash("CNY", 5, idempotency_key="concurrent-deposit")
+    before = store.path_of("portfolio").read_bytes()
+    with pytest.raises(RuntimeError):
+        _write_v2_portfolio({}, [{"symbol": "AAA", "units": 5}], fresh=True)
+    assert store.path_of("portfolio").read_bytes() == before
+    assert PortfolioManager(store).cash_amount("CNY") == 915
+
+
+def test_init_refuses_concurrent_position_and_legacy_cash():
+    from openinvest.skill_cmds.lifecycle_cmds import _write_v2_portfolio
+
+    store = MemoryStore()
+    for payload in [
+        {"cash_cny": 910, "ndq_shares": 3},
+        {"schema_version": 2, "cash": {"CNY": 410}, "ledger_idempotency_keys": ["K"],
+         "holdings": [{"symbol": "FUND:123456", "kind": "fund", "units": 0, "cost_currency": "CNY",
+                       "extra": {"pending_orders": [{"amount": 500, "status": "placed"}]}}]},
+    ]:
+        store.write("portfolio", "state", payload, "keep")
+        before = store.path_of("portfolio").read_bytes()
+        with pytest.raises(RuntimeError):
+            _write_v2_portfolio({}, [{"symbol": "AAA", "units": 5}], fresh=True)
+        assert store.path_of("portfolio").read_bytes() == before
+
+
+@pytest.mark.parametrize("value", [0, "0"])
+def test_force_preserves_omitted_currency_and_honours_explicit_zero(value):
+    from openinvest.skill_cmds.lifecycle_cmds import _write_v2_portfolio
+
+    store = MemoryStore()
+    store.write("portfolio", "state", {"schema_version": 2, "cash": {"CNY": 910}, "holdings": [],
+                                         "private_note": "kept"}, "")
+    _write_v2_portfolio({"AUD": 5}, [{"symbol": "ETF", "units": 0}], fresh=True)
+    assert store.read("portfolio").get("cash") == {"CNY": 910, "AUD": 5}
+    _write_v2_portfolio({"CNY": value}, [{"symbol": "ETF", "units": 1}], fresh=True)
+    result = store.read("portfolio")
+    assert result.get("cash") == {"CNY": 0, "AUD": 5}
+    assert result.get("private_note") == "kept"
+
+
+def test_init_counts_only_booked_positions_and_retains_each_rejection(tmp_path):
+    rows = [{"symbol": "GC=F", "units": 0}, {"symbol": "GC=F", "units": 1, "unit_label": "oz",
+                                               "cost_currency": "USD"}, {"symbol": "GC=F", "units": 0}]
+    payload = {"profile": {"name": "T", "holdings_v2": {"holdings": rows}}}
+    out = _json(_run_init(tmp_path, payload))
+    assert out["holdings_count"] == 0 and not out["user_review_required"]
+    assert "overwritten" not in out["holdings_parse_note"]
+    assert set(out["rejected_holdings"]) == {"GC=F", "row 2", "row 3"}
+    rows[:] = [{"symbol": "510300", "units": 0}, {"symbol": "510300", "units": 1},
+               {"symbol": "510300.SS", "units": 2}]
+    out = _json(_run_init(tmp_path, payload, "--force"))
+    assert out["holdings_count"] == 1 and len(out["rejected_holdings"]) == 2
+    pm = PortfolioManager(MemoryStore(tmp_path / "memory"))
+    assert [(h["symbol"], h["units"]) for h in pm.holdings] == [("510300.SS", 1)]
+
+
+def test_interactive_cash_distinguishes_unanswered_and_zero(monkeypatch):
+    from openinvest.skill_cmds.lifecycle_cmds import _interactive_prompt
+
+    for answers, expected in [
+        (["test", "", "", "", "余额宝5万、AUD现金800", "", ""], {}),
+        (["", "", "", "", "", "0", "", ""], {"aud_cash": 0}),
+        (["test", "", "", "", "", "", "", ""], {}),
+    ]:
+        replies = iter(answers)
+        monkeypatch.setattr("builtins.input", lambda _: next(replies))
+        assert _interactive_prompt()["profile"]["current_assets"] == expected
+
+
+def test_force_model_placeholder_cannot_erase_balance(tmp_path, fake_llm, monkeypatch):
+    payload = {"profile": {"name": "T", "holdings_description": "现金 910 元，AUD 800"},
+               "env": {"LLM_API_KEY": "sk-fake", "LLM_BASE_URL": fake_llm}}
+    flags = ("--allow-llm-origin", fake_llm.removesuffix("/v1"))
+    monkeypatch.setitem(_LLM_REPLY, "value", {"cash": {"CNY": 910, "AUD": 800}, "holdings": []})
+    first = _json(_run_init(tmp_path, payload, *flags))
+    assert first["cash_recorded"] == {"CNY": 910, "AUD": 800}
+    store = MemoryStore(tmp_path / "memory")
+    before = store.path_of("portfolio").read_bytes()
+    payload["profile"]["holdings_description"] = "ETF 市值 10000 元"
+    monkeypatch.setitem(_LLM_REPLY, "value", {"cash": {"CNY": 0, "AUD": "0"}, "holdings": [{"symbol": "ETF"}]})
+    retry = _json(_run_init(tmp_path, payload, "--force", *flags))
+    assert retry["cash_recorded"] == {} and store.path_of("portfolio").read_bytes() == before
+    explicit = {"profile": {"name": "T", "current_assets": {"cash_cny": 0}}}
+    cleared = _json(_run_init(tmp_path, explicit, "--force"))
+    assert cleared["cash_recorded"] == {"CNY": 0}
+    assert PortfolioManager(store).cash_amount("AUD") == 800
+
+
+
+def test_first_zero_cash_is_explicit_in_receipt(tmp_path):
+    data = {"profile": {"name": "T", "current_assets": {"cash_cny": 0}}}
+    reply = _json(_run_init(tmp_path, data))
+    assert reply["cash_recorded"] == {"CNY": 0}
+    assert "现金没录上" not in reply["next_step"]
+
+
+def test_init_rejects_boolean_cash_when_ledger_exists():
+    from openinvest.skill_cmds.lifecycle_cmds import _write_v2_portfolio
+
+    store = MemoryStore()
+    store.write("portfolio", "state", {"schema_version": 2, "cash": {"CNY": 100}, "holdings": []}, "")
+    before = store.path_of("portfolio").read_bytes()
+    with pytest.raises(ValueError, match="CNY"):
+        _write_v2_portfolio({"CNY": False}, [], fresh=True)
+    assert store.path_of("portfolio").read_bytes() == before

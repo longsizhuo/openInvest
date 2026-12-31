@@ -115,11 +115,11 @@ They are valued at the latest confirmed unit NAV from Eastmoney (not the intrada
 a fund: `track_asset --symbol FUND:123456 --display-name <fund name> --max-single-invest-cny <cap>`, then
 `run_committee FUND:123456`. Always pass the fund's name as `--display-name` — the analysts only see
 the symbol otherwise. Its price history is Eastmoney's dividend-adjusted NAV (closing values only, so
-there is no volume/RVOL signal). If the user only knows the holding
-amount and holding P&L (持有金额 / 持有收益), use `import_holdings` — it derives units and average
-cost from the latest NAV. If no NAV source answers, the fund stays at 0 units and the output names
-it (`fund not converted` in `parsed.warnings` / init's `holdings_parse_note`): tell the user and ask
-for the units held and cost price from their fund app — never estimate them.
+there is no volume/RVOL signal). MCP `import_holdings` requires positive units for each position. For an off-exchange fund
+reported only as a holding amount and holding P&L (持有金额 / 持有收益), an approved
+free-text import can derive units from a current CNY unit NAV. A supplied valuation date must match the NAV date. Without holding P&L or a usable matching NAV,
+the fund is skipped. Ask for the actual units and cost price before retrying. Do not guess
+quantities or delete an existing holding to retry an import.
 
 ## What yfinance does NOT support
 

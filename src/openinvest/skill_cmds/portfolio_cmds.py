@@ -201,7 +201,7 @@ def cmd_import_holdings(args: argparse.Namespace) -> None:
     """
     from pathlib import Path
 
-    from openinvest.services.holdings_import import commit_parsed, parse_holdings
+    from openinvest.services.holdings_import import CashImportError, commit_parsed, parse_holdings
 
     if args.file:
         content = Path(args.file).read_text(encoding="utf-8")
@@ -221,8 +221,15 @@ def cmd_import_holdings(args: argparse.Namespace) -> None:
 
     out = {"status": "ok", "parsed": parsed, "committed": False}
     if args.commit:
-        out["summary"] = commit_parsed(_resolve_pm(), parsed)
-        out["committed"] = True
+        try:
+            out["summary"] = commit_parsed(_resolve_pm(), parsed)
+        except CashImportError as exc:
+            _print_json({"status": "validation_failed", "committed": False, "error": str(exc)})
+            return
+        if out["summary"].get("status") == "validation_failed":
+            out["status"] = "validation_failed"
+        else:
+            out["committed"] = True
     _print_json(out)
 
 

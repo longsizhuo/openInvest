@@ -30,7 +30,7 @@ from openinvest.utils import oslock
 
 BAK_KEEP = 20
 BAK_DAYS = 7
-_BAK_RE = re.compile(r"^(?P<family>.+)\.bak\.\d{8}-\d{6}$")
+_BAK_RE = re.compile(r"^(?P<family>.+)\.bak\.\d{8}-\d{6}(?:-\d{6})?$")
 _SIDECAR_DATA_SUFFIXES = {".md", ".json", ".jsonl", ".yml", ".yaml"}
 
 

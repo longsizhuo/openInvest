@@ -38,7 +38,7 @@ def test_normalize_kind_and_defaults():
     assert h["kind"] == "equity"                 # parser 出 stock → schema 要 equity
     assert h["unit_label"] == "股" and h["cost_currency"] == "CNY" and h["channel"] == "未指定"
     assert h["display_name"] == "AAPL"
-    assert _normalize_holding({"symbol": "X", "kind": "weird"})["kind"] == "other"
+    assert _normalize_holding({"symbol": "X", "kind": "weird", "units": 1})["kind"] == "other"
 
 
 def test_portfolio_schema_migrates_legacy_stock_kind():
@@ -88,7 +88,7 @@ def test_fund_enrichment_derives_units_and_avg_cost(monkeypatch):
     assert normalized["kind"] == "fund"
 
 
-def test_fund_enrichment_keeps_zero_units_and_warns_when_nav_unavailable(monkeypatch):
+def test_fund_enrichment_preserves_input_but_never_books_zero_when_nav_unavailable(monkeypatch):
     """两个净值源都挂（真实 requests 层失败，走 fetch_fund_nav 兜底链）→ 不编份额，但必须点名告警。"""
     import requests
 
@@ -111,7 +111,12 @@ def test_fund_enrichment_keeps_zero_units_and_warns_when_nav_unavailable(monkeyp
     assert len(urls) == 2                                   # lsjz + pingzhongdata 都试过
     [w] = parsed["warnings"]                                # 只点名没换算成的那只
     assert w.startswith("fund not converted: FUND:123456")
-    assert "Demo Fund" in w and "10,000.00" in w and "--existing-position" in w
+    assert "Demo Fund" in w and "10,000.00" in w and "未入账" in w and "--force" not in w
+    pm = FakePM({"holdings": [], "cash": {}})
+    summary = commit_parsed(pm, parsed)
+    assert summary["added_holdings"] == ["510300.SS"]
+    assert "FUND:123456" in summary["rejected_holdings"]
+    assert [row["symbol"] for row in pm.state["holdings"]] == ["510300.SS"]
 
 
 def test_commit_non_destructive():
@@ -173,6 +178,155 @@ def test_commit_books_cny_gram_gold_with_proxy_kind():
     assert gold["proxy_kind"] == "gold_cny_per_gram" and gold["kind"] == "metal" and gold["unit_label"] == "克"
 
 
+@pytest.mark.parametrize("quantity", [None, "", " ", 0, -1, "0.00", True, False, "bad", "nan", "inf", 10**400])
+def test_invalid_quantities_are_never_booked(quantity):
+    pm = FakePM({"cash": {"CNY": 12}, "holdings": []})
+    parsed = {"holdings": [{"symbol": "510300", "kind": "etf", "units": quantity, "market_value": 10000}]}
+    for preview in (True, False):
+        report = commit_parsed(pm, parsed, dry_run=preview)
+        assert not report["added_rows"] and "510300.SS" in report["rejected_holdings"]
+        assert report["status"] == "validation_failed"
+    assert pm.state == {"cash": {"CNY": 12}, "holdings": []} and not pm.reloaded
+
+
+def test_import_requires_a_symbol_and_does_not_trust_preview_flags():
+    pm = FakePM({"cash": {}, "holdings": []})
+    result = commit_parsed(pm, {"holdings": [{"units": 1}, {"symbol": "ABC", "units": 0}],
+                                "rejected_holdings": {}})
+    assert set(result["rejected_holdings"]) == {"row 1", "ABC"}
+    assert result["status"] == "validation_failed" and not pm.reloaded
+
+
+@pytest.mark.parametrize("cash", [{}, {"USD": 0}, {"CNY": 100}])
+def test_amount_only_rejection_keeps_ledger_and_retry_key_available(cash):
+    from openinvest.core.memory_store import MemoryStore
+    from openinvest.core.portfolio_manager import PortfolioManager
+
+    store = MemoryStore()
+    store.write("user", "user", {"display_name": "fixture"}, "")
+    store.write("strategy", "strategy", {"target_assets": []}, "")
+    store.write("portfolio", "state", {"schema_version": 2, "cash": {"CNY": 73}, "holdings": []}, "")
+    pm = PortfolioManager(store)
+    before = store.path_of("portfolio").read_bytes()
+    row = {"symbol": "510300", "kind": "etf", "market_value": 10000}
+    for preview in (True, False):
+        rejected = commit_parsed(pm, {"cash": cash, "holdings": [row]}, dry_run=preview, idempotency_key="correct-me")
+        assert rejected["status"] == "validation_failed" and rejected["cash_set"] == {}
+        assert rejected["added_holdings"] == [] and "510300.SS" in rejected["rejected_holdings"]
+        assert store.path_of("portfolio").read_bytes() == before
+    good = {"holdings": [{**row, "units": "25", "avg_cost": 400}]}
+    assert commit_parsed(pm, good, idempotency_key="correct-me")["added_holdings"] == ["510300.SS"]
+    assert commit_parsed(pm, good, idempotency_key="correct-me")["status"] == "duplicate"
+    pm = PortfolioManager(store)
+    assert [(h["symbol"], h["units"]) for h in pm.holdings] == [("510300.SS", 25.0)]
+    assert pm.cash_amount("CNY") == 73 and store.read_history() == []
+
+
+def test_mixed_rows_do_not_reserve_symbols_or_replace_existing_positions():
+    original = [{"symbol": "AAA", "units": 0, "is_tracking_only": True},
+                {"symbol": "FUND:110020", "units": 0, "kind": "fund"}]
+    pm = FakePM({"cash": {}, "holdings": original[:]})
+    summary = commit_parsed(pm, {"holdings": [
+        {"symbol": "AAA", "units": 4},
+        {"symbol": "FUND:110020", "kind": "fund", "units": 10},
+        {"symbol": "BTC-USD", "kind": "crypto", "market_value": 199},
+        {"symbol": "BTC-USD", "kind": "crypto", "units": "0.0001"},
+    ], "cash": {"CNY": 19}})
+    assert summary["added_holdings"] == ["BTC-USD"] and "BTC-USD" in summary["rejected_holdings"]
+    assert summary["skipped_holdings"] == ["AAA", "FUND:110020"]
+    assert summary["skipped_zero_units"] == ["AAA", "FUND:110020"]
+    assert pm.state["holdings"][:2] == original
+    assert pm.state["holdings"][-1]["units"] == 0.0001 and pm.state["cash"] == {"CNY": 19.0}
+
+
+@pytest.mark.parametrize("nav", [None, 0.0, -1.0, float("inf"), float("nan"), 10**10])
+def test_fund_invalid_nav_or_zero_after_rounding_is_not_written(monkeypatch, nav):
+    value = None if nav is None else FundNavSnapshot(code="123456", nav=nav, nav_date="2026-01-05", is_stale=False)
+    monkeypatch.setattr("openinvest.utils.eastmoney_fund.fetch_fund_nav", lambda symbol: value)
+    row = {"symbol": "123456", "kind": "fund", "market_value": 42, "pnl": 0}
+    parsed = enrich_fund_holdings({"holdings": [row]})
+    pm = FakePM({"cash": {}, "holdings": []})
+    assert "FUND:123456" in commit_parsed(pm, parsed)["rejected_holdings"]
+    assert pm.state["holdings"] == [] and "未入账" in parsed["warnings"][0]
+
+
+def test_stale_nav_cannot_supply_missing_units(monkeypatch):
+    nav = FundNavSnapshot(code="123456", nav=2.0, nav_date="2026-01-01", is_stale=True)
+    monkeypatch.setattr("openinvest.utils.eastmoney_fund.fetch_fund_nav", lambda _: nav)
+    parsed = enrich_fund_holdings({"holdings": [{"symbol": "123456", "kind": "fund", "market_value": 42, "pnl": 0}]})
+    assert commit_parsed(FakePM({}), parsed)["status"] == "validation_failed"
+
+
+@pytest.mark.parametrize("bad", [False, -4, "oops", "nan", "inf"])
+def test_fund_invalid_explicit_units_are_not_replaced_with_an_estimate(monkeypatch, bad):
+    monkeypatch.setattr("openinvest.utils.eastmoney_fund.fetch_fund_nav", lambda _: pytest.fail("unexpected lookup"))
+    row = {"symbol": "123456", "kind": "fund", "market_value": 42, "pnl": 0, "units": bad}
+    parsed = enrich_fund_holdings({"holdings": [row]})
+    assert "FUND:123456" in commit_parsed(FakePM({}), parsed)["rejected_holdings"]
+
+
 if __name__ == "__main__":
     import sys
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_import_preserves_borrowed_balance_even_with_invalid_rows():
+    pm = FakePM({"cash": {"AUD": -100}, "holdings": []})
+    result = commit_parsed(pm, {"holdings": [{"symbol": "ETF", "units": 0}], "cash": {"AUD": 5}})
+    assert pm.state["cash"] == {"AUD": -100}
+    assert result["status"] == "validation_failed"
+    assert result["cash_skipped"] == {"AUD": 5}
+
+
+
+@pytest.mark.parametrize("fields,nav_date", [
+    ({"cost_currency": "USD", "pnl": 0}, "2026-01-05"),
+    ({}, "2026-01-05"),
+    ({"pnl": "nan"}, "2026-01-05"),
+    ({"pnl": 42}, "2026-01-05"),
+    ({"pnl": 0, "market_value_date": "2026-01-04"}, "2026-01-05"),
+    ({"pnl": 0}, "2999-01-01"),
+    ({"pnl": 0}, "not-a-date"),
+])
+def test_fund_conversion_requires_compatible_inputs(monkeypatch, fields, nav_date):
+    nav = FundNavSnapshot(code="123456", nav=2.0, nav_date=nav_date, is_stale=False)
+    monkeypatch.setattr("openinvest.utils.eastmoney_fund.fetch_fund_nav", lambda _: nav)
+    row = {"symbol": "123456", "kind": "fund", "market_value": 42, **fields}
+    parsed = enrich_fund_holdings({"holdings": [row]})
+    assert "未入账" in parsed["warnings"][0]
+    assert commit_parsed(FakePM({}), parsed)["status"] == "validation_failed"
+
+
+def test_zero_pnl_is_valid_with_matching_valuation_date(monkeypatch):
+    nav = FundNavSnapshot(code="123456", nav=2.0, nav_date="2026-01-05", is_stale=False)
+    monkeypatch.setattr("openinvest.utils.eastmoney_fund.fetch_fund_nav", lambda _: nav)
+    row = {"symbol": "123456", "kind": "fund", "market_value": 42, "pnl": 0, "market_value_date": nav.nav_date, "unit_label": "元"}
+    enriched = enrich_fund_holdings({"holdings": [row]})["holdings"][0]
+    assert enriched["units"] == 21 and enriched["avg_cost"] == 2 and enriched["unit_label"] == "份"
+
+
+def test_import_matches_old_currency_alias_without_rewriting_debt():
+    pm = FakePM({"cash": {" aud ": -100}, "holdings": []})
+    report = commit_parsed(pm, {"cash": {"AUD": 5}, "holdings": [{"symbol": "ETF", "units": 1}]})
+    assert report["cash_skipped"] == {"AUD": 5}
+    assert pm.state["cash"] == {" aud ": -100}
+    ambiguous = FakePM({"cash": {"aud": -100, "AUD": 5}, "holdings": []})
+    with pytest.raises(ValueError, match="AUD"):
+        commit_parsed(ambiguous, {"cash": {"AUD": 5}})
+
+
+
+def test_fill_zero_cash_alias_is_visible_after_reload_and_deposit():
+    from openinvest.core.memory_store import MemoryStore
+    from openinvest.core.portfolio_manager import PortfolioManager
+
+    store = MemoryStore()
+    store.write("user", "user", {"display_name": "T"}, "")
+    store.write("strategy", "strategy", {"target_assets": []}, "")
+    store.write("portfolio", "state", {"schema_version": 2, "cash": {" aud ": 0, "EUR": 2}, "holdings": []}, "")
+    result = commit_parsed(PortfolioManager(store), {"cash": {"AUD": 5}}, idempotency_key="cash-alias")
+    assert result["cash_set"] == {"AUD": 5}
+    pm = PortfolioManager(store)
+    assert pm.cash_amount("AUD") == 5 and pm.cash == {"AUD": 5, "EUR": 2}
+    pm.deposit_cash("AUD", 1, idempotency_key="after-fill")
+    assert PortfolioManager(store).cash == {"AUD": 6, "EUR": 2}

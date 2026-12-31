@@ -1054,7 +1054,7 @@ def delete_holding(
 def import_holdings(
     rows: Annotated[Optional[list[dict[str, Any]]], Field(
         max_length=MAX_IMPORT_ROWS,
-        description="Holding records with symbol, units and optional avg_cost, cost_currency, kind, unit_label, channel, display_name.",
+        description="Holding records with symbol, positive finite units and optional avg_cost, cost_currency, kind, unit_label, channel, display_name.",
     )] = None,
     csv_text: Annotated[Optional[StrictStr], Field(
         max_length=MAX_IMPORT_BYTES, description="Pasted comma-separated text with the same column names and a header row.",
@@ -1067,7 +1067,8 @@ def import_holdings(
     Input is limited to 500 rows and 256 KiB of UTF-8. The preview shows proposed
     additions, conflicts with existing or repeated symbols and row validation errors.
     A valid confirmed import adds only missing symbols and preserves cash. Validation
-    errors reject the entire write. File and URL arguments are unsupported.
+    errors reject the entire write. Check skipped_zero_units before reconciling
+    an existing zero balance. File and URL arguments are unsupported.
     """
     _check_advisory()
     from openinvest.core.portfolio_manager import MemoryNotInitialized
@@ -1088,9 +1089,11 @@ def import_holdings(
     summary = commit_parsed(pm, parsed, dry_run=preview, idempotency_key=idempotency_key)
     if summary.get("status") == "duplicate":
         return {**summary, "committed": False, "dry_run": dry_run}
+    failed = bool(errors) or summary.get("status") == "validation_failed"
     return {
-        "status": "validation_failed" if errors else ("preview" if dry_run else "ok"),
-        "dry_run": dry_run, "committed": not preview, "errors": errors,
+        "status": "validation_failed" if failed else ("preview" if dry_run else "ok"),
+        "dry_run": dry_run, "committed": not dry_run and not failed, "errors": errors,
+        **({"skipped_zero_units": summary["skipped_zero_units"]} if "skipped_zero_units" in summary else {}),
         **{key: summary[key] for key in ("added_rows", "added_holdings", "skipped_holdings")},
     }
 
