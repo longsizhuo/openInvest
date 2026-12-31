@@ -401,6 +401,48 @@ def build_strategy_view() -> Dict[str, Any]:
 
 # ---------- history ----------
 
+def build_dashboard_view(days: int) -> Dict[str, Any]:
+    """Project only the fields shown by the local MCP app."""
+    from datetime import datetime, timedelta
+
+    from openinvest.core.decision_ledger import decisions_view
+
+    status = build_status_view()
+    cutoff = (datetime.now() - timedelta(days=days)).date().isoformat()
+    decisions = decisions_view(days=days, limit=30)["decisions"]
+    history = []
+    for row in build_history_view(30)["recent_trades"]:
+        stamp = row.get("ts_origin") or row.get("ts")
+        if not stamp or stamp[:10] < cutoff:
+            continue
+        history.append({
+            "ts": stamp,
+            **{k: row.get(k) for k in ("action", "symbol", "units", "price", "currency")},
+        })
+
+    holding_keys = (
+        "symbol", "display_name", "units", "unit_label", "avg_cost", "cost_currency",
+        "current_price", "currency", "is_stale", "is_reference", "pnl_pct",
+    )
+    performance = status.get("performance") or {}
+    return {
+        "days": days,
+        "total_assets_cny": status["total_assets_cny"],
+        "cash": status["cash"]["all_currencies"],
+        "notices": [status[k] for k in ("account_label", "source_warning", "total_assets_warning") if status.get(k)],
+        "all_holdings": [
+            {k: row.get(k) for k in holding_keys}
+            for row in status["all_holdings"] if not row.get("is_tracking_only")
+        ],
+        "performance": {k: performance.get(k) for k in ("status", "twr_30d", "twr_ytd")},
+        "decisions": [
+            {k: row.get(k) for k in ("date", "symbol", "verdict", "confidence")}
+            for row in decisions
+        ],
+        "history": history,
+    }
+
+
 def build_history_view(n: int) -> Dict[str, Any]:
     store = MemoryStore()
     trades = sorted(

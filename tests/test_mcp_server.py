@@ -9,7 +9,7 @@ import pytest
 EXPECTED_TOOLS = {
     # 健康自检：纯 MCP agent（无 Bash 权限）的第一步，与 CLI `doctor` 同源（#444）
     "doctor", "quality_status",
-    "status", "strategy", "history", "live_prices", "what_if", "discipline",
+    "status", "open_dashboard", "strategy", "history", "live_prices", "what_if", "discipline",
     "performance", "correlate", "portfolio_brief", "delete_holding", "import_holdings",
     "decisions", "explain_decision", "record_feedback", "record_execution", "ingest_event",
     "buy", "sell", "deposit", "withdraw", "run_committee",
@@ -109,7 +109,7 @@ READONLY_TOOLS = {
     "source_snapshot",
     "event_history",
     "committee_review",
-    "doctor", "quality_status", "status", "strategy", "history", "live_prices", "what_if", "discipline",
+    "doctor", "quality_status", "status", "open_dashboard", "strategy", "history", "live_prices", "what_if", "discipline",
     "performance", "correlate", "portfolio_brief",
     "decisions", "explain_decision", "news_sources", "rebalance_plan", "user_action_plan", "user_alpha_scoreboard",
     "kb_search", "radar_brief",
@@ -198,7 +198,7 @@ def test_advisory_mode_blocks_non_whitelisted_tools(monkeypatch):
     from openinvest.connectors import mcp_server as m
 
     calls = {
-        "doctor": {}, "status": {}, "history": {}, "strategy": {}, "discipline": {}, "decisions": {},
+        "doctor": {}, "status": {}, "open_dashboard": {}, "history": {}, "strategy": {}, "discipline": {}, "decisions": {},
         "performance": {}, "correlate": {}, "portfolio_brief": {},
         "delete_holding": {"symbol": "AAPL", "confirm": False}, "import_holdings": {},
         "what_if": {"symbol": "GC=F"},
@@ -268,6 +268,7 @@ def test_cli_mcp_subcommand_strips_argv(monkeypatch):
 
 # MCP 工具名 → (CLI 子命令, 必须存在的 flag)：只收"改名映射"，同名的不用登记
 CLI_ALIASES = {
+    "open_dashboard": ("status", None),  # Same read views as status, decisions and history.
     "portfolio_brief": ("brief", None),
     "import_holdings": ("import", "--commit"),
     "record_existing_position": ("buy", "--existing-position"),
