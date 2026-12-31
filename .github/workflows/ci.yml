@@ -42,6 +42,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Hermes catalog lag regressions (temporary Git history, mocked HTTP and issues)
+        run: python3 .github/tests/test_hermes_catalog_lag.py
+
       - name: Install uv
         uses: astral-sh/setup-uv@v8.2.0
         with:
