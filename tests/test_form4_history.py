@@ -204,6 +204,27 @@ def original(n, **fields):
     return data.replace(f"0000000088-26-{n:06}", acc(n)).encode()
 
 
+def test_original_plan_cli_does_not_import(tmp_path, source, monkeypatch, capfd):
+    from openinvest import cli
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "argv", [
+        "openinvest", "backfill-form4", str(source), "--start", str(DAY), "--end", str(DAY), "--plan-originals",
+    ])
+    cli.main()
+    report = json.loads(capfd.readouterr().out)
+    assert report["needed"] == report["purchase_candidates"] == 4
+    assert [v["accession"] for v in report["filings"]] == [acc(i) for i in (1, 2, 6, 8)]
+    assert report["filings"][0]["url"] == f"https://www.sec.gov/Archives/edgar/data/88/000000008824000001/{acc(1)}.txt"
+    (tmp_path / (acc(1) + ".txt.gz")).write_bytes(gzip.compress(original(1)))
+    (tmp_path / (acc(6) + ".txt")).write_bytes(original(6))
+    rest = backfill_form4([source], DAY, DAY, filings_dir=tmp_path, plan_originals=True)
+    assert rest["present"] == rest["needed"] == 2
+    assert [v["accession"] for v in rest["filings"]] == [acc(2), acc(8)]
+    with pytest.raises(ValueError, match="清单模式"):
+        backfill_form4([source], DAY, DAY, index_dir=tmp_path, plan_originals=True)
+    assert not radar._database().exists()
+
+
 def test_raw_rechecks_zero_and_uses_unrounded_amount(tmp_path, source):
     times = clocks(tmp_path, *((n, PUBLIC) for n in (1, 2, 6, 8)))
     (tmp_path / (acc(1) + ".txt")).write_bytes(original(1, price=".4254", shares="50000"))

@@ -135,8 +135,10 @@ def _primary_xml(body: str, declared: str) -> str:
         if (not mark or len(kinds) != 1 or not text.strip().endswith("</DOCUMENT>")
                 or text.count("</DOCUMENT>") != 1):
             raise ValueError("EDGAR 文档类型或边界异常")
-        # 授权书在部分申报里以 EX-24.TXT 或 EX-24.HTM 标注，扩展名不改变文档类型。
-        if kinds[0] == "GRAPHIC" or re.fullmatch(r"EX-[0-9]+(?:\.[0-9]+)?(?:\.(?:TXT|HTML?|POA))?", kinds[0], re.I):
+        # 附件编号后可带扩展名和短说明，例如 EX-24.POA SIGNER。附件永远不解析为买入。
+        if kinds[0] == "GRAPHIC" or re.fullmatch(
+            r"EX-[0-9]+(?:\.[A-Za-z0-9]{1,12})?(?:[ \t]+[^<>\r\n]{1,80})?", kinds[0],
+        ):
             continue
         if kinds[0] != "4" or primary is not None:
             raise ValueError("只接受唯一的原始 Form 4 主文档")

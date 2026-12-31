@@ -196,11 +196,27 @@ def _read_original(folder: Path, key: str, item: _Purchase, stamp: datetime):
     return rows, accepted.astimezone(UTC).isoformat()
 
 
+def _original_plan(records: dict[str, _Purchase], folder: Path | None) -> dict:
+    """列出需核实的原件。仅按文件名判断是否已下载，导入时仍须逐份验证。"""
+    filings = []
+    for key, data in sorted(records.items()):
+        if folder is not None and any((folder / (key + ext)).is_file() for ext in (".txt", ".txt.gz")):
+            continue
+        target = f"{int(data.issuer)}/{key.replace('-', '')}/{key}.txt"
+        filings.append({"accession": key, "issuer_cik": data.issuer, "filing_day": data.filed.isoformat(),
+                        "url": "https://www.sec.gov/Archives/edgar/data/" + target})
+    return {"status": "ok", "mode": "plan_originals", "purchase_candidates": len(records),
+            "present": len(records) - len(filings), "needed": len(filings), "filings": filings}
+
+
 def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: Path | None = None,
-                   filed_times: Path | None = None, filings_dir: Path | None = None) -> dict:
+                   filed_times: Path | None = None, filings_dir: Path | None = None,
+                   plan_originals: bool = False) -> dict:
     """仅从本地文件回填。缺少时间依据的编号不入库，重复运行不会累加。"""
-    if not quarters or start > end or (index_dir is None and filed_times is None):
+    if not quarters or start > end or (not plan_originals and index_dir is None and filed_times is None):
         raise ValueError("需要季度压缩包、有效申报日范围及公开时间表或日索引目录")
+    if plan_originals and (filed_times is not None or index_dir is not None):
+        raise ValueError("清单模式不核对时间，回填时再传入时间表或日索引目录")
     if filings_dir is not None and not filings_dir.is_dir():
         raise ValueError("申报原件目录不存在")
     stats = Counter()
@@ -208,10 +224,12 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
     try:
         for path in quarters:
             with zipfile.ZipFile(path) as archive:
-                portion = _quarter(archive, start, end, stats, with_originals=filings_dir is not None)
+                portion = _quarter(archive, start, end, stats, with_originals=plan_originals or filings_dir is not None)
             if portion.keys() & records.keys():
                 raise ValueError("季度包之间的买入申报重复，请检查输入范围")
             records.update(portion)
+        if plan_originals:
+            return _original_plan(records, filings_dir)
         clocks = _clocks(records, start, index_dir, filed_times, stats)
     except (KeyError, TypeError, AttributeError, csv.Error, zipfile.BadZipFile, EOFError,
             OverflowError, zlib.error, RecursionError) as exc:

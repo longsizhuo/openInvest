@@ -67,6 +67,15 @@ openinvest discovery-radar --signal-type form4_cluster --min-score 2 --window-da
 
 从 [SEC 季度内部人交易数据](https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets) 取得覆盖申报日范围的原始 ZIP。程序直接读 `SUBMISSION.tsv`、`REPORTINGOWNER.tsv` 和 `NONDERIV_TRANS.tsv`。季度末最后一个工作日有部分记录会在下一包发布，应一并提供相邻季度。最好从首个信号日前至少一个完整窗口开始，并把延迟公开的申报也纳入检查。日期参数均为美东日期，两端包含。
 
+可先运行清单模式。JSON 中的 `filings` 给出需要核查的原件地址，包括季度金额为零的候选。加上 `--filings-dir` 可只列本地尚缺的文件。清单步骤仅核对文件名，不写库、不下载、不检查公开时间。下载原文时应遵守 [SEC 自动访问指引](https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data)。
+
+```sh
+openinvest backfill-form4 2024q4.zip 2025q1.zip 2025q2.zip \
+  --start 2024-12-25 --end 2025-03-31 --plan-originals
+```
+
+准备好本地原文和公开时间依据，再执行回填。
+
 ```sh
 openinvest backfill-form4 2024q4.zip 2025q1.zip 2025q2.zip \
   --start 2024-12-25 --end 2025-03-31 --filed-times public.jsonl --filings-dir filings

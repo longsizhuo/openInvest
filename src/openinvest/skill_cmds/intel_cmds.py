@@ -213,6 +213,7 @@ def cmd_backfill_form4(args: argparse.Namespace) -> None:
             index_dir=Path(args.index_dir) if args.index_dir else None,
             filed_times=Path(args.filed_times) if args.filed_times else None,
             filings_dir=Path(args.filings_dir) if args.filings_dir else None,
+            plan_originals=args.plan_originals,
         )
         _print_json(report)
         if report["status"] == "partial":

@@ -757,6 +757,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--filed-times", help="已核实的首次公开时刻 JSONL，每行含 accession 和 filed_at")
     p.add_argument("--index-dir", help="本地日索引和修改时间回执目录，仅用于保守的日频回放")
     p.add_argument("--filings-dir", help="核对完整申报原件，按编号读取 .txt 或 .txt.gz，缺少原件不入库")
+    p.add_argument("--plan-originals", action="store_true", help="只输出待核对的原件编号和 SEC 地址，不联网、不写库")
     p.set_defaults(func=cmd_backfill_form4)
 
     p = sub.add_parser("backtest-form4", help="离线计算集中买入后 30/90 个日历日相对基准的超额收益")
