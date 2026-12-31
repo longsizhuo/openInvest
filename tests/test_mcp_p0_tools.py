@@ -607,3 +607,16 @@ def test_keyed_write_retries_ignore_later_changes_to_the_same_holding():
     assert tools.delete_holding("AAA", confirm=True, idempotency_key="delete-1")["status"] == "duplicate"
     assert PortfolioManager().holdings.find("AAA")["units"] == 2
     assert [item["action"] for item in store.read_history()] == ["delete_holding"]
+
+
+
+@pytest.mark.parametrize("value", ["0", None])
+def test_import_reports_missing_or_text_zero_as_an_existing_zero(value):
+    old = _holding("AAA", units=value)
+    if value is None:
+        old.pop("units")
+    store = _ledger(old)
+    original = store.path_of("portfolio").read_bytes()
+    report = tools.import_holdings(rows=[{"symbol": "AAA", "units": 25}], dry_run=False, idempotency_key="K")
+    assert report["committed"] is False and report["skipped_zero_units"] == ["AAA"]
+    assert store.path_of("portfolio").read_bytes() == original

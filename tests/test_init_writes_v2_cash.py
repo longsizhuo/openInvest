@@ -458,3 +458,69 @@ def test_write_v2_portfolio_suffixes_bare_a_share_codes():
         {"symbol": "000001", "kind": "fund", "units": 50, "avg_cost": 1.0},
     ], fresh=True)
     assert [h["symbol"] for h in MemoryStore().read("portfolio").get("holdings")] == ["510300.SS", "000001"]
+
+
+
+def test_init_rechecks_fallback_under_lock_after_concurrent_deposit():
+    from openinvest.skill_cmds.lifecycle_cmds import _write_v2_portfolio
+
+    store = MemoryStore()
+    store.write("user", "user", {"display_name": "T"}, "")
+    store.write("strategy", "strategy", {"target_assets": []}, "")
+    store.write("portfolio", "state", {"schema_version": 2, "cash": {"CNY": 910}, "holdings": []}, "")
+    pm = PortfolioManager(store)
+    # Another caller made a legitimate change after init decided the portfolio was fresh.
+    pm.deposit_cash("CNY", 5, idempotency_key="concurrent-deposit")
+    before = store.path_of("portfolio").read_bytes()
+    with pytest.raises(RuntimeError):
+        _write_v2_portfolio({}, [{"symbol": "AAA", "units": 5}], fresh=True)
+    assert store.path_of("portfolio").read_bytes() == before
+    assert PortfolioManager(store).cash_amount("CNY") == 915
+
+
+def test_init_refuses_concurrent_position_and_legacy_cash():
+    from openinvest.skill_cmds.lifecycle_cmds import _write_v2_portfolio
+
+    store = MemoryStore()
+    for payload in [
+        {"cash_cny": 910, "ndq_shares": 3},
+        {"schema_version": 2, "cash": {"CNY": 410}, "ledger_idempotency_keys": ["K"],
+         "holdings": [{"symbol": "FUND:123456", "kind": "fund", "units": 0, "cost_currency": "CNY",
+                       "extra": {"pending_orders": [{"amount": 500, "status": "placed"}]}}]},
+    ]:
+        store.write("portfolio", "state", payload, "keep")
+        before = store.path_of("portfolio").read_bytes()
+        with pytest.raises(RuntimeError):
+            _write_v2_portfolio({}, [{"symbol": "AAA", "units": 5}], fresh=True)
+        assert store.path_of("portfolio").read_bytes() == before
+
+
+@pytest.mark.parametrize("value", [0, "0"])
+def test_force_preserves_omitted_currency_and_honours_explicit_zero(value):
+    from openinvest.skill_cmds.lifecycle_cmds import _write_v2_portfolio
+
+    store = MemoryStore()
+    store.write("portfolio", "state", {"schema_version": 2, "cash": {"CNY": 910}, "holdings": [],
+                                         "private_note": "kept"}, "")
+    _write_v2_portfolio({"AUD": 5}, [{"symbol": "ETF", "units": 0}], fresh=True)
+    assert store.read("portfolio").get("cash") == {"CNY": 910, "AUD": 5}
+    _write_v2_portfolio({"CNY": value}, [{"symbol": "ETF", "units": 1}], fresh=True)
+    result = store.read("portfolio")
+    assert result.get("cash") == {"CNY": 0, "AUD": 5}
+    assert result.get("private_note") == "kept"
+
+
+def test_init_counts_only_booked_positions_and_retains_each_rejection(tmp_path):
+    rows = [{"symbol": "GC=F", "units": 0}, {"symbol": "GC=F", "units": 1, "unit_label": "oz",
+                                               "cost_currency": "USD"}, {"symbol": "GC=F", "units": 0}]
+    payload = {"profile": {"name": "T", "holdings_v2": {"holdings": rows}}}
+    out = _json(_run_init(tmp_path, payload))
+    assert out["holdings_count"] == 0 and not out["user_review_required"]
+    assert "overwritten" not in out["holdings_parse_note"]
+    assert set(out["rejected_holdings"]) == {"GC=F", "row 2", "row 3"}
+    rows[:] = [{"symbol": "510300", "units": 0}, {"symbol": "510300", "units": 1},
+               {"symbol": "510300.SS", "units": 2}]
+    out = _json(_run_init(tmp_path, payload, "--force"))
+    assert out["holdings_count"] == 1 and len(out["rejected_holdings"]) == 2
+    pm = PortfolioManager(MemoryStore(tmp_path / "memory"))
+    assert [(h["symbol"], h["units"]) for h in pm.holdings] == [("510300.SS", 1)]

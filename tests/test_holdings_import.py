@@ -243,7 +243,7 @@ def test_mixed_rows_do_not_reserve_symbols_or_replace_existing_positions():
 def test_fund_invalid_nav_or_zero_after_rounding_is_not_written(monkeypatch, nav):
     value = None if nav is None else FundNavSnapshot(code="123456", nav=nav, nav_date="2026-01-05", is_stale=False)
     monkeypatch.setattr("openinvest.utils.eastmoney_fund.fetch_fund_nav", lambda symbol: value)
-    row = {"symbol": "123456", "kind": "fund", "market_value": 42}
+    row = {"symbol": "123456", "kind": "fund", "market_value": 42, "pnl": 0}
     parsed = enrich_fund_holdings({"holdings": [row]})
     pm = FakePM({"cash": {}, "holdings": []})
     assert "FUND:123456" in commit_parsed(pm, parsed)["rejected_holdings"]
@@ -253,14 +253,14 @@ def test_fund_invalid_nav_or_zero_after_rounding_is_not_written(monkeypatch, nav
 def test_stale_nav_cannot_supply_missing_units(monkeypatch):
     nav = FundNavSnapshot(code="123456", nav=2.0, nav_date="2026-01-01", is_stale=True)
     monkeypatch.setattr("openinvest.utils.eastmoney_fund.fetch_fund_nav", lambda _: nav)
-    parsed = enrich_fund_holdings({"holdings": [{"symbol": "123456", "kind": "fund", "market_value": 42}]})
+    parsed = enrich_fund_holdings({"holdings": [{"symbol": "123456", "kind": "fund", "market_value": 42, "pnl": 0}]})
     assert commit_parsed(FakePM({}), parsed)["status"] == "validation_failed"
 
 
 @pytest.mark.parametrize("bad", [False, -4, "oops", "nan", "inf"])
 def test_fund_invalid_explicit_units_are_not_replaced_with_an_estimate(monkeypatch, bad):
     monkeypatch.setattr("openinvest.utils.eastmoney_fund.fetch_fund_nav", lambda _: pytest.fail("unexpected lookup"))
-    row = {"symbol": "123456", "kind": "fund", "market_value": 42, "units": bad}
+    row = {"symbol": "123456", "kind": "fund", "market_value": 42, "pnl": 0, "units": bad}
     parsed = enrich_fund_holdings({"holdings": [row]})
     assert "FUND:123456" in commit_parsed(FakePM({}), parsed)["rejected_holdings"]
 
@@ -268,3 +268,38 @@ def test_fund_invalid_explicit_units_are_not_replaced_with_an_estimate(monkeypat
 if __name__ == "__main__":
     import sys
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_import_preserves_borrowed_balance_even_with_invalid_rows():
+    pm = FakePM({"cash": {"AUD": -100}, "holdings": []})
+    result = commit_parsed(pm, {"holdings": [{"symbol": "ETF", "units": 0}], "cash": {"AUD": 5}})
+    assert pm.state["cash"] == {"AUD": -100}
+    assert result["status"] == "validation_failed"
+    assert result["cash_skipped"] == {"AUD": 5}
+
+
+
+@pytest.mark.parametrize("fields,nav_date", [
+    ({"cost_currency": "USD", "pnl": 0}, "2026-01-05"),
+    ({}, "2026-01-05"),
+    ({"pnl": "nan"}, "2026-01-05"),
+    ({"pnl": 42}, "2026-01-05"),
+    ({"pnl": 0, "market_value_date": "2026-01-04"}, "2026-01-05"),
+    ({"pnl": 0}, "2999-01-01"),
+    ({"pnl": 0}, "not-a-date"),
+])
+def test_fund_conversion_requires_compatible_inputs(monkeypatch, fields, nav_date):
+    nav = FundNavSnapshot(code="123456", nav=2.0, nav_date=nav_date, is_stale=False)
+    monkeypatch.setattr("openinvest.utils.eastmoney_fund.fetch_fund_nav", lambda _: nav)
+    row = {"symbol": "123456", "kind": "fund", "market_value": 42, **fields}
+    parsed = enrich_fund_holdings({"holdings": [row]})
+    assert "未入账" in parsed["warnings"][0]
+    assert commit_parsed(FakePM({}), parsed)["status"] == "validation_failed"
+
+
+def test_zero_pnl_is_valid_with_matching_valuation_date(monkeypatch):
+    nav = FundNavSnapshot(code="123456", nav=2.0, nav_date="2026-01-05", is_stale=False)
+    monkeypatch.setattr("openinvest.utils.eastmoney_fund.fetch_fund_nav", lambda _: nav)
+    row = {"symbol": "123456", "kind": "fund", "market_value": 42, "pnl": 0, "market_value_date": nav.nav_date}
+    enriched = enrich_fund_holdings({"holdings": [row]})["holdings"][0]
+    assert enriched["units"] == 21 and enriched["avg_cost"] == 2

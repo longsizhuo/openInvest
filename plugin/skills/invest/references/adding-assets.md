@@ -117,7 +117,7 @@ a fund: `track_asset --symbol FUND:123456 --display-name <fund name> --max-singl
 the symbol otherwise. Its price history is Eastmoney's dividend-adjusted NAV (closing values only, so
 there is no volume/RVOL signal). MCP `import_holdings` requires positive units for each position. For an off-exchange fund
 reported only as a holding amount and holding P&L (持有金额 / 持有收益), an approved
-free-text import can derive units from the latest unit NAV. If no usable NAV is available,
+free-text import can derive units from a current CNY unit NAV. A supplied valuation date must match the NAV date. Without holding P&L or a usable matching NAV,
 the fund is skipped. Ask for the actual units and cost price before retrying. Do not guess
 quantities or delete an existing holding to retry an import.
 
