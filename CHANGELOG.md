@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.79.0](https://github.com/longsizhuo/openInvest/compare/v0.78.4...v0.79.0) (2026-12-31)
+
+
+### Features
+
+* **mcp:** add built-in interactive MCP App dashboard (open_dashboard) ([56e7e9c](https://github.com/longsizhuo/openInvest/commit/56e7e9c60ed3f01ba5f68bb33caf2f54e9de95a5))
+* **regime:** 补充均线价差变化，正确标记持平和无效值 ([f186911](https://github.com/longsizhuo/openInvest/commit/f186911cbde80405b4515e8e7247466b0d1e178f))
+
+
+### Bug Fixes
+
+* **backtest:** bind historical macro freshness to the replay clock ([e57c4f0](https://github.com/longsizhuo/openInvest/commit/e57c4f07de79195ff459eb6286a500b6344ca31a))
+* **backtest:** isolate replay state and fill orders at the next eligible quote ([d7f3c1a](https://github.com/longsizhuo/openInvest/commit/d7f3c1ae02794e03018b5801f282c73050a2491b))
+* **backtest:** 按每日持仓估值，隔离回测数据并延后到可成交报价执行 ([9a077da](https://github.com/longsizhuo/openInvest/commit/9a077da7fcc0ce8bf5150c39ba7342cd344b8e94))
+* **backtest:** 用历史决议时间评估宏观快照 ([8eb0d4d](https://github.com/longsizhuo/openInvest/commit/8eb0d4ddb5c23f3e5b30970a2ab4e2f5551a79c7))
+* **cli:** preserve write keys and report uncertain ledger receipts ([2a7dfab](https://github.com/longsizhuo/openInvest/commit/2a7dfab198cddcf93ec6cf33f4f208676d729749))
+* **cli:** 核验远程账本回执，结果未知时保留幂等键 ([5654a0b](https://github.com/longsizhuo/openInvest/commit/5654a0bf02ae9e5191425d0cb865372b9c7fde4d))
+* **discovery:** keep current account data out of historical SEC screens ([6c2c540](https://github.com/longsizhuo/openInvest/commit/6c2c540ac53eca0caaec543f0579f0c5af00d78c))
+* **qmuse:** use the React plugin version compatible with Vite 8 ([2075375](https://github.com/longsizhuo/openInvest/commit/2075375bde41adf83a8e7d2b0836e9109113dacb))
+* **snapshot:** validate ledger archives and preserve originals on restore failure ([24ed20e](https://github.com/longsizhuo/openInvest/commit/24ed20e8c2bd7054a590aa75923abb6399cae5cb))
+
+
+### Docs
+
+* **cli:** explain how to reconcile uncertain remote ledger writes ([e6bd02d](https://github.com/longsizhuo/openInvest/commit/e6bd02dd08cf5e5cc11e9fe1126dd119ed360789))
+* **skill:** keep external market data optional and require explicit consent ([42ff97c](https://github.com/longsizhuo/openInvest/commit/42ff97c7480284c756bed6c0e3df589bbbb9d1bd))
+* **snapshot:** explain offline v2 recovery and interrupted restores ([7e8d2dd](https://github.com/longsizhuo/openInvest/commit/7e8d2ddda10c925321e849ba30eb0e6bf6faf0d3))
+* **tests:** describe isolated and point-in-time replay coverage ([a3a2741](https://github.com/longsizhuo/openInvest/commit/a3a2741756b80f1d863a3430bd47f24992c72cba))
+
 ## [0.78.4](https://github.com/longsizhuo/openInvest/compare/v0.78.3...v0.78.4) (2026-12-28)
 
 
