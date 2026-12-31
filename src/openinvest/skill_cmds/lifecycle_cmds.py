@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from datetime import datetime
@@ -60,6 +61,7 @@ def cmd_doctor(_: argparse.Namespace) -> None:
 from openinvest.services.holdings_import import (  # noqa: E402
     _HOLDINGS_PARSE_SYSTEM_PROMPT,
     _parse_holdings_with_llm,
+    currency_keys,
     importable_holdings,
     require_holdings_consent,
     holdings_origin,
@@ -83,7 +85,7 @@ def _write_v2_portfolio(
 
     store = MemoryStore()
     path = store.path_of("portfolio")
-    incoming = {str(k).strip().upper(): float(v) for k, v in cash.items()}
+    incoming = {ccy: float(cash[key]) for ccy, key in currency_keys(cash).items()}
     rows, rejected = importable_holdings(holdings)
     positions = []
     seen = set()
@@ -130,6 +132,7 @@ def _write_v2_portfolio(
                 or tx.get("ledger_idempotency_keys") or (not fresh and any((tx.get("cash") or {}).values()))):
             raise RuntimeError("portfolio.md 已有持仓、流水或旧版数据，拒绝覆盖。请核对后补录。")
         # Keep omitted currencies and all non-position metadata. Explicit zero is a real balance.
+        currency_keys(tx.get("cash") or {})
         current = validate_portfolio(tx.metadata)
         balances = {**current["cash"], **incoming}
         validate_portfolio({"cash": balances, "holdings": positions})
@@ -200,8 +203,6 @@ def cmd_init(args: argparse.Namespace) -> None:
     }
     """
     import os
-    import shutil
-    import subprocess
 
     collision = _checkout_collision(ROOT)
     if collision:
@@ -338,12 +339,13 @@ def cmd_init(args: argparse.Namespace) -> None:
 
     # 3b) v2 持仓覆盖：如果 profile 带了 holdings_description（自然语言）或
     # holdings_v2（结构化），优先用它们生成完整 v2 portfolio.md。这一步在
-    # migrate_profile.py 之后跑，结果会覆盖 migrate 写的 v1 兜底版本。
+    # migrate_profile.py 之后跑，写入时再次核对 v2 兜底账本。
     holdings_v2: Dict[str, Any] = profile.get("holdings_v2") or {}  # 结构化直传
     holdings_parse_note: str = ""
     _v2_write_error = ""
     _v2_written = False
     _holdings_count = 0
+    cash = {}
     _parse_failed = False
     _rejected: Dict[str, str] = {}
 
@@ -371,39 +373,27 @@ def cmd_init(args: argparse.Namespace) -> None:
                 "只录了 current_assets 现金。配 key 后跑 init --force 重做（还没补录任何仓位时才会写入）。"
             )
 
-    # 没有解析结果的 --force（无 key / 解析失败）：组合还是没动过的 init 兜底时，把这次
-    # current_assets 的现金写进去——migrate 有 run-once 闸不会重跑，否则用户更正的现金不落库。
-    if not holdings_v2 and getattr(args, "force", False) and _portfolio_fresh:
-        _ca = profile.get("current_assets") or {}
-        _force_cash: Dict[str, float] = {}
-        for _ccy, _key in (("CNY", "cash_cny"), ("AUD", "aud_cash")):
-            try:
-                if _ca.get(_key) is not None:
-                    _force_cash[_ccy] = float(_ca[_key])
-            except (TypeError, ValueError):
-                pass
-        if _force_cash:
-            holdings_v2 = {"cash": _force_cash, "holdings": []}
-
-    # 解析只看 holdings_description；用户单独报的现金在 current_assets。覆盖写会整个替换 cash，
-    # 所以解析没给（或给 0）的币种用 current_assets 补，否则报了的现金被清空（#191 同症状）。
-    # --force 重跑时 migrate 被 run-once 闸跳过，这里也是新 current_assets 唯一落库处。
-    # cash 不是 dict（列表/数字/字符串）就不合并，交给下面 try 里的写入校验报 v2 write failed
-    if holdings_v2 and isinstance(holdings_v2.get("cash") or {}, dict):
-        _ca = profile.get("current_assets") or {}
-        _merged_cash = dict(holdings_v2.get("cash") or {})
-        for _ccy, _key in (("CNY", "cash_cny"), ("AUD", "aud_cash")):
-            try:
-                if _ca.get(_key) is not None and (_ccy not in _merged_cash or not profile.get("holdings_v2")):
-                    _merged_cash[_ccy] = float(_ca[_key])
-            except (TypeError, ValueError):
-                pass  # 非数字（"5万"）不猜，照解析结果写
-        holdings_v2 = {**holdings_v2, "cash": _merged_cash}
+    # A parser can insert placeholder zeros. Only structured user input may clear cash.
+    _direct = bool(profile.get("holdings_v2"))
+    _ca = profile.get("current_assets") or {}
+    _reported = {ccy: _ca[key] for ccy, key in (("CNY", "cash_cny"), ("AUD", "aud_cash"))
+                 if _ca.get(key) is not None}
+    if holdings_v2 or (args.force and _portfolio_fresh and _reported):
+        _parsed_cash = holdings_v2.get("cash") or {}
+        if isinstance(_parsed_cash, dict):
+            if _direct:
+                _merged_cash = {**_reported, **_parsed_cash}
+            else:
+                # Manual balances take priority over inferred amounts, including explicit zero.
+                _merged_cash = {**{k: v for k, v in _parsed_cash.items() if v not in (None, "")}, **_reported}
+            holdings_v2 = {**holdings_v2, "cash": _merged_cash}
 
     if holdings_v2 and (holdings_v2.get("cash") or holdings_v2.get("holdings")):
         try:
             rows = holdings_v2.get("holdings") or []
             cash = holdings_v2.get("cash") or {}
+            if not _direct:
+                cash = {k: v for k, v in cash.items() if k in _reported or float(v) != 0}
             _rejected, _holdings_count, _v2_written = _write_v2_portfolio(
                 cash, rows, fresh=_portfolio_fresh, expected=_expected,
             )
@@ -440,13 +430,16 @@ def cmd_init(args: argparse.Namespace) -> None:
     _wrote = _v2_written or (not _portfolio_existed and MemoryStore().path_of("portfolio").exists())
     try:
         _cash = ((MemoryStore().read("portfolio") or {}).get("cash") or {}) if _wrote else {}
-        _cash_recorded = {k: v for k, v in _cash.items() if v}
+        _written_currencies = set(currency_keys(cash)) if _v2_written else set()
+        if not _portfolio_existed:
+            _written_currencies.update(_reported)
+        _cash_recorded = {k: v for k, v in _cash.items() if k in _written_currencies}
     except Exception:  # noqa: BLE001 坏 portfolio.md：init 照样回 JSON
         _cash_recorded = {}
     _cash_text = (
         "已录现金 " + "、".join(f"{k} {v:,.2f}" for k, v in _cash_recorded.items())
         if _cash_recorded else
-        "这次没写现金（portfolio.md 原样保留，现金以 `run.sh status` 为准）" if _portfolio_existed and not _wrote
+        "这次未更改现金，余额以 `run.sh status` 为准" if _portfolio_existed
         else "现金没录上（portfolio 里现金为空）——先跑 `run.sh doctor`，"
         "报 portfolio_schema 就按它的命令转换；否则问用户有多少现金，用 `deposit` 记"
     )
@@ -584,8 +577,8 @@ def _interactive_prompt() -> Dict[str, Any]:
         "risk_tolerance": ask(
             "风险偏好 (Conservative / Balanced / Aggressive)", "Balanced"
         ),
-        # 给 migrate_profile.py 兜底；如果走自然语言路径，3b 步骤会覆盖
-        "current_assets": {"cash_cny": 0.0, "aud_cash": 0.0, "ndq_shares": 0.0},
+        # 空白表示没有报告该币种，只有实际输入 0 才能清零。
+        "current_assets": {},
         "investment_strategy": {
             "target_allocation_stock": 0.7,
             "target_allocation_cash": 0.3,
@@ -607,17 +600,19 @@ def _interactive_prompt() -> Dict[str, Any]:
             profile["holdings_description"] = desc
         else:
             # 没填自然语言也至少问下现金，避免 portfolio.md 全空
-            profile["current_assets"]["cash_cny"] = float(
-                ask("CNY 现金（用于跑委员会算 dry_powder）", "0")
-            )
+            amount = ask("CNY 现金（留空保留原余额）")
+            if amount:
+                profile["current_assets"]["cash_cny"] = float(amount)
     else:
         print(
             "\n--- 持仓字段（手动模式 —— 没给 DeepSeek key 没法解析自然语言）---\n"
             "持仓只问现金；已持有的仓位之后用 `buy ... --existing-position` 补（不扣现金）。",
             file=sys.stderr,
         )
-        profile["current_assets"]["cash_cny"] = float(ask("CNY 现金", "0"))
-        profile["current_assets"]["aud_cash"] = float(ask("AUD 现金", "0"))
+        for key, label in (("cash_cny", "CNY"), ("aud_cash", "AUD")):
+            amount = ask(f"{label} 现金（留空保留原余额）")
+            if amount:
+                profile["current_assets"][key] = float(amount)
 
     env = {
         "DEEPSEEK_API_KEY": deepseek_key,

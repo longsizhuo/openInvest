@@ -300,6 +300,16 @@ def test_fund_conversion_requires_compatible_inputs(monkeypatch, fields, nav_dat
 def test_zero_pnl_is_valid_with_matching_valuation_date(monkeypatch):
     nav = FundNavSnapshot(code="123456", nav=2.0, nav_date="2026-01-05", is_stale=False)
     monkeypatch.setattr("openinvest.utils.eastmoney_fund.fetch_fund_nav", lambda _: nav)
-    row = {"symbol": "123456", "kind": "fund", "market_value": 42, "pnl": 0, "market_value_date": nav.nav_date}
+    row = {"symbol": "123456", "kind": "fund", "market_value": 42, "pnl": 0, "market_value_date": nav.nav_date, "unit_label": "元"}
     enriched = enrich_fund_holdings({"holdings": [row]})["holdings"][0]
-    assert enriched["units"] == 21 and enriched["avg_cost"] == 2
+    assert enriched["units"] == 21 and enriched["avg_cost"] == 2 and enriched["unit_label"] == "份"
+
+
+def test_import_matches_old_currency_alias_without_rewriting_debt():
+    pm = FakePM({"cash": {" aud ": -100}, "holdings": []})
+    report = commit_parsed(pm, {"cash": {"AUD": 5}, "holdings": [{"symbol": "ETF", "units": 1}]})
+    assert report["cash_skipped"] == {"AUD": 5}
+    assert pm.state["cash"] == {" aud ": -100}
+    ambiguous = FakePM({"cash": {"aud": -100, "AUD": 5}, "holdings": []})
+    with pytest.raises(ValueError, match="AUD"):
+        commit_parsed(ambiguous, {"cash": {"AUD": 5}})

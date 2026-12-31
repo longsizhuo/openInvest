@@ -299,6 +299,7 @@ def enrich_fund_holdings(parsed: Dict[str, Any]) -> Dict[str, Any]:
             avg_cost = cost_basis / units if units > 0 else 0.0
             if (math.isfinite(units) and round(units, 6) > 0 and math.isfinite(avg_cost)
                     and round(avg_cost, 6) > 0):
+                h["unit_label"] = "份"
                 h["units"] = round(units, 6)
                 h["avg_cost"] = round(avg_cost, 6)
                 h["nav_at_import"] = snap.nav
@@ -347,6 +348,17 @@ def _apply_gold_booking(holding: Dict[str, Any]) -> None:
                                 None, existing=True) or {})
 
 
+def currency_keys(cash: dict[str, Any]) -> dict[str, str]:
+    """Match legacy currency aliases without collapsing distinct stored balances."""
+    keys = {}
+    for key in cash:
+        currency = str(key).strip().upper()
+        if not currency or currency in keys:
+            raise ValueError(f"现金币种为空或重复，无法安全合并 {currency}")
+        keys[currency] = key
+    return keys
+
+
 def _plan_import(
     portfolio: Any, rows: list[tuple[int, dict[str, Any]]], cash_input: dict[str, Any],
     rejected: dict[str, str],
@@ -384,16 +396,18 @@ def _plan_import(
     cash = dict(portfolio.get("cash") or {})
     cash_set: Dict[str, float] = {}
     cash_skipped: Dict[str, float] = {}
-    for ccy, amt in cash_input.items():
-        c = str(ccy).strip().upper()
-        if float(cash.get(c, 0) or 0) != 0:
+    stored_keys = currency_keys(cash)
+    for c, raw_key in currency_keys(cash_input).items():
+        amt = cash_input[raw_key]
+        key = stored_keys.get(c, c)
+        if float(cash.get(key, 0) or 0) != 0:
             cash_skipped[c] = float(amt or 0)
         else:
             amount = round(float(amt or 0), 2)
             if amount == 0 and (rejected or zero_conflicts):
                 continue
-            cash[c] = amount
-            cash_set[c] = cash[c]
+            cash[key] = amount
+            cash_set[c] = amount
 
     summary: Dict[str, Any] = {
         "added_holdings": [h["symbol"] for h in additions],

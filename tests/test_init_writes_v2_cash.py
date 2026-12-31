@@ -524,3 +524,35 @@ def test_init_counts_only_booked_positions_and_retains_each_rejection(tmp_path):
     assert out["holdings_count"] == 1 and len(out["rejected_holdings"]) == 2
     pm = PortfolioManager(MemoryStore(tmp_path / "memory"))
     assert [(h["symbol"], h["units"]) for h in pm.holdings] == [("510300.SS", 1)]
+
+
+def test_interactive_cash_distinguishes_unanswered_and_zero(monkeypatch):
+    from openinvest.skill_cmds.lifecycle_cmds import _interactive_prompt
+
+    for answers, expected in [
+        (["test", "", "", "", "余额宝5万、AUD现金800", "", ""], {}),
+        (["", "", "", "", "", "0", "", ""], {"aud_cash": 0}),
+        (["test", "", "", "", "", "", "", ""], {}),
+    ]:
+        replies = iter(answers)
+        monkeypatch.setattr("builtins.input", lambda _: next(replies))
+        assert _interactive_prompt()["profile"]["current_assets"] == expected
+
+
+def test_force_model_placeholder_cannot_erase_balance(tmp_path, fake_llm, monkeypatch):
+    payload = {"profile": {"name": "T", "holdings_description": "现金 910 元，AUD 800"},
+               "env": {"LLM_API_KEY": "sk-fake", "LLM_BASE_URL": fake_llm}}
+    flags = ("--allow-llm-origin", fake_llm.removesuffix("/v1"))
+    monkeypatch.setitem(_LLM_REPLY, "value", {"cash": {"CNY": 910, "AUD": 800}, "holdings": []})
+    first = _json(_run_init(tmp_path, payload, *flags))
+    assert first["cash_recorded"] == {"CNY": 910, "AUD": 800}
+    store = MemoryStore(tmp_path / "memory")
+    before = store.path_of("portfolio").read_bytes()
+    payload["profile"]["holdings_description"] = "ETF 市值 10000 元"
+    monkeypatch.setitem(_LLM_REPLY, "value", {"cash": {"CNY": 0, "AUD": "0"}, "holdings": [{"symbol": "ETF"}]})
+    retry = _json(_run_init(tmp_path, payload, "--force", *flags))
+    assert retry["cash_recorded"] == {} and store.path_of("portfolio").read_bytes() == before
+    explicit = {"profile": {"name": "T", "current_assets": {"cash_cny": 0}}}
+    cleared = _json(_run_init(tmp_path, explicit, "--force"))
+    assert cleared["cash_recorded"] == {"CNY": 0}
+    assert PortfolioManager(store).cash_amount("AUD") == 800

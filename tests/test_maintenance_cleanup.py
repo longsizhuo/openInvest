@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from pathlib import Path
 
 import pytest
@@ -151,3 +150,11 @@ def test_maintenance_stays_local_in_remote_mode(monkeypatch):
     monkeypatch.setenv("INVEST_API_BASE", "https://hub.example")
     ns = cli.build_parser().parse_args(["maintenance", "cleanup"])
     assert maybe_dispatch_remote(ns) is False  # 本地白名单：不被转发、也不报"未支持远端"
+
+
+def test_init_subsecond_backups_share_the_existing_retention_policy(mem):
+    newer = _bak(mem, "portfolio.md", 11, age_days=15)
+    older = _bak(mem, "portfolio.md", 1, age_days=45)
+    precise = older.rename(mem / (older.name + "-012345"))
+    keep, expired = maintenance.plan_bak(mem, keep=1, days=7, now=NOW)
+    assert precise in expired and newer in keep
