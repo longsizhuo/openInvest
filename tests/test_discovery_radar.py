@@ -5,6 +5,7 @@ import json
 import sys
 
 import pytest
+import requests
 
 from openinvest.services import discovery_radar as radar
 
@@ -135,3 +136,182 @@ def test_restricted_modes_do_not_create_database(monkeypatch, mode):
         cli.main()
     assert exc.value.code == 1
     assert not radar._database().exists()
+
+
+def submission(seq=1, owner=1, accepted="20261230160000", day="20261230", **kwargs):
+    """模拟一份 EDGAR 完整申报，保留头部与 XML 中两套独立的身份信息。"""
+    row = filing(seq, owner, **kwargs)
+    return f"""<SEC-DOCUMENT>{row['accession']}.txt : {day}
+<SEC-HEADER>{row['accession']}.hdr.sgml : {day}
+<ACCEPTANCE-DATETIME>{accepted}
+ACCESSION NUMBER:\t{row['accession']}
+CONFORMED SUBMISSION TYPE:\t4
+PUBLIC DOCUMENT COUNT:\t1
+FILED AS OF DATE:\t{day}
+REPORTING-OWNER:
+    CENTRAL INDEX KEY: {owner:010d}
+ISSUER:
+    CENTRAL INDEX KEY: 0000000088
+</SEC-HEADER>
+<DOCUMENT>
+<TYPE>4
+<SEQUENCE>1
+<FILENAME>form4.xml
+<TEXT>
+<XML>
+<?xml version="1.0"?>
+{row['xml']}
+</XML>
+</TEXT>
+</DOCUMENT>
+</SEC-DOCUMENT>"""
+
+
+def test_native_file_replay_and_cross_format_identity(tmp_path):
+    source = tmp_path / "filing.txt"
+    source.write_bytes(submission().replace("\n", "\r\n").encode("utf-8-sig"))
+    report = radar.import_edgar_form4(STAMP, path=source)
+    assert report["accepted_at"] == report["filed_at"] == "2026-12-30T21:00:00+00:00"
+    assert report["issuer_cik"] == "0000000088"
+    assert load(filing())["duplicate_filings"] == 1
+    source.write_text(submission(2, 2, accepted="20261230160100"), encoding="utf-8")
+    delayed = "2026-12-30T16:04:00-05:00"
+    assert radar.import_edgar_form4(delayed, path=source)["inserted_filings"] == 1
+    assert radar.import_edgar_form4(delayed, path=source)["duplicate_filings"] == 1
+    assert radar.get_discovery_radar(as_of="2026-12-30T21:03:59Z")["candidates"] == []
+    row, = radar.get_discovery_radar(as_of=delayed)["candidates"]
+    assert row["score"] == 2 and row["reported_value"] == "420.00"
+    with pytest.raises(ValueError, match="冲突"):
+        radar.import_edgar_form4("2026-12-30T21:01:00Z", path=source)
+    assert radar.get_discovery_radar(as_of="2026-12-30T21:03:59Z")["candidates"] == []
+
+
+@pytest.mark.parametrize("old,new", [
+    ("000001.txt", "000002.txt"), ("000001.hdr", "000002.hdr"),
+    ("SUBMISSION TYPE:\t4", "SUBMISSION TYPE:\t4/A"), ("<TYPE>4", "<TYPE>4/A"),
+    ("<documentType>4", "<documentType>4/A"), ("DOCUMENT COUNT:\t1", "DOCUMENT COUNT:\t2"),
+    ("<XML>", "<XML><XML>"), ("</SEC-DOCUMENT>", ""), ("</XML>", ""),
+    ("<ACCEPTANCE-DATETIME>", ""), ("20261230160000", "20261230160001"),
+    ("FILED AS OF DATE:\t20261230", "FILED AS OF DATE:\t20261231"),
+    ("CENTRAL INDEX KEY: 0000000088", "CENTRAL INDEX KEY: 0000000089"),
+    ("CENTRAL INDEX KEY: 0000000001", "CENTRAL INDEX KEY: 0000000002"),
+    ("<ownershipDocument>", "<!DOCTYPE x><ownershipDocument>"),
+    ("</ownershipDocument>", ""), ("<issuerCik>88", "<issuerCik>89"),
+])
+def test_wrong_or_incomplete_edgar_files_are_rejected(tmp_path, old, new):
+    source = tmp_path / "filing.txt"
+    assert old in submission()
+    source.write_text(submission().replace(old, new), encoding="utf-8")
+    with pytest.raises(ValueError):
+        radar.import_edgar_form4(STAMP, path=source)
+    assert not radar._database().exists()
+
+
+def test_limits_and_summer_time(tmp_path):
+    source = tmp_path / "filing.txt"
+    source.write_bytes(b"X" * (radar.MAX_LINE + 1))
+    with pytest.raises(ValueError, match="2 MiB"):
+        radar.import_edgar_form4(STAMP, path=source)
+    source.write_text(submission(accepted="20260701160000", day="20260701", date="2026-06-30"), encoding="utf-8")
+    result = radar.import_edgar_form4("2026-07-01T20:01:00Z", path=source)
+    assert result["accepted_at"] == "2026-07-01T20:00:00+00:00"
+
+
+@pytest.fixture
+def sec_download(monkeypatch):
+    from openinvest.services import supply_chain_discovery as sec
+
+    calls = []
+    reply = requests.Response()
+    reply.status_code = 200
+    reply._content = submission().encode()
+    reply._content_consumed = True
+
+    def get(session, url, **kwargs):
+        calls.append((url, dict(session.headers), kwargs))
+        return reply
+
+    monkeypatch.setattr(sec, "_SEC_PACER", sec._SecPacer())
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setenv("OPENINVEST_SEC_USER_AGENT", "DiscoveryTests/1.0 filings@issue642-fixture.dev")
+    return calls, reply
+
+
+def test_cli_download_only_from_edgar_and_match_local_file(sec_download, monkeypatch, capfd, tmp_path):
+    from openinvest import cli
+
+    calls, _ = sec_download
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "argv", ["openinvest", "import-form4", "--from-sec", "88",
+                                      filing()["accession"], "--filed-at", STAMP])
+    cli.main()
+    result = json.loads(capfd.readouterr().out)
+    url = "https://www.sec.gov/Archives/edgar/data/88/000000008826000001/0000000088-26-000001.txt"
+    assert result["source_url"] == url and result["inserted_filings"] == 1
+    (source, headers, options), = calls
+    assert source == url and headers["User-Agent"].startswith("DiscoveryTests/")
+    assert headers["Accept"] == "text/plain" and not options["allow_redirects"]
+    assert options["stream"] and max(options["timeout"]) <= 4
+    path = tmp_path / "local.txt"
+    path.write_text(submission(), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["openinvest", "import-form4", "--edgar", str(path), "--filed-at", STAMP])
+    cli.main()
+    assert json.loads(capfd.readouterr().out)["duplicate_filings"] == 1
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("issuer,accession,stamp", [
+    ("../88", "0000000088-26-000001", STAMP), ("88", "https://example.invalid", STAMP),
+    ("88", "0000000088-26-000001", None), ("88", "0000000088-26-000001", "2026-12-30"),
+])
+def test_invalid_download_parameters_make_no_requests(sec_download, issuer, accession, stamp):
+    calls, _ = sec_download
+    with pytest.raises(ValueError):
+        radar.import_edgar_form4(stamp, from_sec=(issuer, accession))
+    assert calls == [] and not radar._database().exists()
+
+
+def test_download_requires_declared_contact(sec_download, monkeypatch):
+    monkeypatch.delenv("OPENINVEST_SEC_USER_AGENT")
+    with pytest.raises(ValueError, match="OPENINVEST_SEC_USER_AGENT"):
+        radar.import_edgar_form4(STAMP, from_sec=("88", filing()["accession"]))
+    assert not sec_download[0] and not radar._database().exists()
+
+
+@pytest.mark.parametrize("mode", ["INVEST_ADVISORY_MODE", "INVEST_API_BASE"])
+def test_download_unavailable_in_restricted_modes(sec_download, monkeypatch, mode, capfd):
+    from openinvest import cli
+
+    monkeypatch.setenv(mode, "1" if mode == "INVEST_ADVISORY_MODE" else "https://example.invalid")
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "argv", ["openinvest", "import-form4", "--from-sec", "88",
+                                      filing()["accession"], "--filed-at", STAMP])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1 and not sec_download[0] and not radar._database().exists()
+
+
+def test_no_ambiguous_selection_of_file_or_network(sec_download, tmp_path):
+    with pytest.raises(ValueError, match="输入源"):
+        radar.import_edgar_form4(STAMP)
+    with pytest.raises(ValueError, match="输入源"):
+        radar.import_edgar_form4(STAMP, path=tmp_path / "bad", from_sec=("88", filing()["accession"]))
+    assert not sec_download[0] and not radar._database().exists()
+
+
+@pytest.mark.parametrize("problem", ["issuer", "accession", "redirect", "oversize", "rate_limit"])
+def test_untrusted_downloads_cannot_create_database(sec_download, problem):
+    calls, reply = sec_download
+    if problem == "redirect":
+        reply.status_code = 302
+        reply.headers["Location"] = "https://example.invalid/redirect"
+    if problem == "rate_limit":
+        reply.status_code = 429
+        reply.headers["Retry-After"] = "600"
+    if problem == "oversize":
+        reply._content = b"X" * (radar.MAX_LINE + 1)
+    with pytest.raises(ValueError):
+        radar.import_edgar_form4(STAMP, from_sec=(
+            "89" if problem == "issuer" else "88", filing(2 if problem == "accession" else 1)["accession"],
+        ))
+    assert len(calls) == 1 and not radar._database().exists()

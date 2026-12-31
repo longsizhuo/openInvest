@@ -179,7 +179,10 @@ def _retry_after(value: str) -> float:
     return 0.0
 
 
-def _sec_json(session: requests.Session, url: str, source: str, deadline: float, *, params=None):
+def _sec_request(session: requests.Session, url: str, source: str, deadline: float, *,
+                 params=None, raw_limit: int | None = None):
+    """检索和原始申报共用进程限速、重试与超时。只在指定上限时返回原始字节。"""
+    limit = _MAX_RESPONSE_BYTES if raw_limit is None else min(raw_limit, _MAX_RESPONSE_BYTES)
     failure = _SourceFailure(source, "deadline_exceeded")
     for attempt in (1, 2):
         if not _SEC_PACER.wait(deadline):
@@ -197,8 +200,10 @@ def _sec_json(session: requests.Session, url: str, source: str, deadline: float,
                         if monotonic() >= deadline:
                             raise _SourceFailure(source, "deadline_exceeded", attempts=attempt)
                         body.extend(chunk)
-                        if len(body) > _MAX_RESPONSE_BYTES:
+                        if len(body) > limit:
                             raise _SourceFailure(source, "response_too_large", attempts=attempt)
+                    if raw_limit is not None:
+                        return bytes(body)
                     try:
                         return json.loads(body)
                     except (ValueError, RecursionError) as exc:
@@ -213,6 +218,28 @@ def _sec_json(session: requests.Session, url: str, source: str, deadline: float,
             raise _SourceFailure(source, "transport_error", attempts=attempt) from exc
         _SEC_PACER.defer(backoff)
     raise failure
+
+
+def fetch_sec_submission(issuer: str, accession: str, *, max_bytes: int) -> bytes:
+    """只获取指定发行人的单份 SEC 申报。下载线程只返回字节，超时后不会写入数据库。"""
+    if not re.fullmatch(r"[0-9]{1,10}", issuer) or not int(issuer) or not _ACCESSION.fullmatch(accession):
+        raise ValueError("需要发行人 CIK 和带连字符的 SEC 申报编号")
+    url = f"{_ARCHIVE}/{int(issuer)}/{accession.replace('-', '')}/{accession}.txt"
+    deadline = monotonic() + _SEC_BUDGET
+
+    def download(agent: str) -> bytes:
+        with requests.Session() as session:
+            session.trust_env = False
+            session.headers.update({"Accept": "text/plain", "User-Agent": agent})
+            return _sec_request(session, url, "sec_filing", deadline, raw_limit=max_bytes)
+
+    try:
+        return _result(_submit(download, _sec_user_agent()), deadline, "sec_filing")
+    except _SourceFailure as exc:
+        if "hint" in exc.error:
+            raise ValueError("请先配置 OPENINVEST_SEC_USER_AGENT，包含应用名称及有效联系邮箱") from exc
+        code = exc.error.get("http_status", exc.error["code"])
+        raise ValueError(f"SEC 申报下载失败（{code}）") from exc
 
 
 class _Cutoff(NamedTuple):
@@ -341,7 +368,7 @@ def _load_directory(session, cache: MarketCache, deadline: float, errors: list[d
     if cached is not None and stamp - cached[1] < _DIRECTORY_FRESHNESS:
         return *cached, "cached"
     try:
-        payload = _sec_json(session, _TICKERS_URL, "sec_tickers", deadline)
+        payload = _sec_request(session, _TICKERS_URL, "sec_tickers", deadline)
         try:
             index = _ticker_index(payload)
         except ValueError as exc:
@@ -487,7 +514,7 @@ def _search(theme: str, cutoff: _Cutoff, exclude: bool, maximum: int, deadline: 
         with requests.Session() as session:
             session.headers.update({"Accept": "application/json", "User-Agent": agent})
             for _ in range(_MAX_PAGES):
-                payload = _sec_json(session, _EFTS_URL, "sec_efts", deadline, params={**params, "from": offset})
+                payload = _sec_request(session, _EFTS_URL, "sec_efts", deadline, params={**params, "from": offset})
                 hits, total, incomplete = _page(payload)
                 result["pages_searched"] += 1
                 if incomplete:

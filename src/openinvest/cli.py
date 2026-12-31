@@ -727,8 +727,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", dest=argparse.SUPPRESS, help="输出 JSON（默认）")
     p.set_defaults(func=cmd_discover_supply_chain)
 
-    p = sub.add_parser("import-form4", help="导入本地 SEC Form 4 JSONL，不访问网络或账本")
-    p.add_argument("file", help="每行包括 accession、带时区的 filed_at 和原始 xml")
+    p = sub.add_parser("import-form4", help="导入 Form 4，只有 --from-sec 联网，不访问账本")
+    inputs = p.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("file", nargs="?", help="本地 JSONL，每行包括 accession、filed_at 和 xml")
+    inputs.add_argument("--edgar", metavar="FILE", help="本地 EDGAR 完整申报 .txt")
+    inputs.add_argument("--from-sec", nargs=2, metavar=("CIK", "ACCESSION"),
+                        help="从 SEC 获取一份完整申报，需配置 OPENINVEST_SEC_USER_AGENT")
+    p.add_argument("--filed-at", help="导入完整申报时必填，已核实的公开时间，须带时区")
     p.set_defaults(func=cmd_import_form4)
 
     p = sub.add_parser("discovery-radar", help="检索本地 Form 4 集中买入记录，结果仅供研究")

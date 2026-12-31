@@ -155,10 +155,18 @@ def cmd_import_form4(args: argparse.Namespace) -> None:
     """文件只允许由本机用户显式指定，不给 MCP 暴露任意路径读取能力。"""
     if is_advisory_mode():
         _fail("import-form4 is blocked in advisory mode")
-    from openinvest.services.discovery_radar import import_form4
+    from openinvest.services.discovery_radar import import_edgar_form4, import_form4
 
     try:
-        _print_json(import_form4(Path(args.file)))
+        if args.file is not None:
+            if args.filed_at is not None:
+                _fail("JSONL 须逐条提供 filed_at，不能用命令行参数覆盖")
+            _print_json(import_form4(Path(args.file)))
+        else:
+            _print_json(import_edgar_form4(
+                args.filed_at, path=Path(args.edgar) if args.edgar else None,
+                from_sec=tuple(args.from_sec) if args.from_sec else None,
+            ))
     except ValueError as exc:
         _fail(str(exc))
     except (OSError, sqlite3.Error):

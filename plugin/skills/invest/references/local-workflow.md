@@ -227,7 +227,7 @@ place_fund_order / confirm_fund_order / cancel_fund_order /
 set_allocations / track_asset / untrack_asset / news_sources / add_news_source / remove_news_source /
 run_committee / prepare_committee / submit_committee / collect_news / event_history / pending_news / pending_committees / daily_report / quality_status / kb_search / kb_ingest_note / radar_brief / discover_supply_chain / get_discovery_radar — schemas auto-discovered; call them directly, no table lookup needed.
 
-`get_discovery_radar` reads only local Form 4 filings previously loaded with `openinvest import-form4 FILE.jsonl`. The score is the number of distinct officers and directors. Missing data or an empty result says nothing about the entire market. Keep these leads separate from committee decisions.
+`get_discovery_radar` reads only Form 4 filings previously loaded with the local `openinvest import-form4` CLI. Import supports JSONL or a complete EDGAR submission. Use `--from-sec` only for a specifically requested issuer and accession with a declared SEC contact. Complete submissions require a verified, timezone-aware public timestamp. Never infer it from the trade date or acceptance time. The score counts distinct officers and directors. Missing data or an empty result says nothing about the entire market. Keep these leads separate from committee decisions.
 
 Before running `discover_supply_chain` or `openinvest discover-supply-chain`, set `OPENINVEST_SEC_USER_AGENT` in the CLI or local MCP server environment. Use printable ASCII with an application identifier and a monitored contact email address for SEC EDGAR Fair Access.
 
