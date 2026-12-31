@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.2](https://github.com/longsizhuo/openInvest/compare/invest-setup-skill-v0.7.1...invest-setup-skill-v0.7.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* **backtest:** bind historical macro freshness to the replay clock ([e57c4f0](https://github.com/longsizhuo/openInvest/commit/e57c4f07de79195ff459eb6286a500b6344ca31a))
+
+
+### Docs
+
+* **skill:** keep external market data optional and require explicit consent ([42ff97c](https://github.com/longsizhuo/openInvest/commit/42ff97c7480284c756bed6c0e3df589bbbb9d1bd))
+
 ## [0.7.1](https://github.com/longsizhuo/openInvest/compare/invest-setup-skill-v0.7.0...invest-setup-skill-v0.7.1) (2026-12-20)
 
 
