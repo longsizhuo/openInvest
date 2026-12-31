@@ -251,7 +251,7 @@ def scan_form4(day: str, *, index: Path | None = None, filings_dir: Path | None 
         cap_report = market.refresh_caps(radar.get_discovery_radar()["candidates"])
     filtered = radar.get_discovery_radar(as_of=as_of, min_cap_usd=min_cap_usd, max_cap_usd=max_cap_usd)
     counts = filtered["market_cap_filter"]
-    incomplete = (stats["remaining"] or counts["missing"] or counts["stale"]
+    incomplete = (stats["remaining"] or counts["missing"] or counts["stale"] or counts["ambiguous_symbol"]
                   or cap_report.get("unavailable") or cap_report.get("unverified"))
     return {"status": "partial" if incomplete else "ok", "filing_day": day,
             "index_source": "local" if index is not None else "sec_daily_master",

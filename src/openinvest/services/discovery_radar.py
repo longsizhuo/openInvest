@@ -327,10 +327,10 @@ def _candidates(conn: sqlite3.Connection, end: datetime, window_days: int, min_s
         clock = basis or "unverified"
         if (clock in {"observed", "unverified"} and not include_observed) or (clock == "indexed" and not include_indexed):
             continue
-        group = groups.setdefault(issuer, {"buyers": set(), "amount": Decimal(0), "evidence": {}})
+        group = groups.setdefault(issuer, {"buyers": set(), "symbols": set(), "amount": Decimal(0), "evidence": {}})
         group["buyers"].add(buyer)
         group["amount"] += Decimal(amount)
-        group["symbol"] = symbol
+        group["symbols"].add(symbol)
         group["evidence"][accession] = {
             {"observed": "observed_at", "indexed": "indexed_at", "unverified": "unverified_at"}.get(clock, "filed_at"): filed,
             "url": f"https://www.sec.gov/Archives/edgar/data/{int(issuer)}/{accession.replace('-', '')}/{accession}-index.html",
@@ -339,8 +339,11 @@ def _candidates(conn: sqlite3.Connection, end: datetime, window_days: int, min_s
     for issuer, group in groups.items():
         score = len(group["buyers"])
         if score >= min_score:
+            # 改名、不同证券类别或申报笔误都可能使代码冲突。保留主体信号，不靠输入顺序猜证券。
+            symbols = sorted(group["symbols"])
             candidates.append({
-                "signal_type": SIGNAL, "issuer_cik": issuer, "symbol": group["symbol"],
+                "signal_type": SIGNAL, "issuer_cik": issuer, "symbol": symbols[0] if len(symbols) == 1 else None,
+                **({"reported_symbols": symbols} if len(symbols) > 1 else {}),
                 "score": score, "reported_value": str(group["amount"]),
                 "evidence": list(group["evidence"].values()),
             })

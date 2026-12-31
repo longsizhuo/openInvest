@@ -133,6 +133,10 @@ def backtest_form4(start: date, end: date, as_of: date, *, sessions: Path, price
     histories = _caps(caps) if caps is not None else {}
     selected = []
     for event in events:
+        if event["symbol"] is None:
+            # 即便不筛市值也必须先确认同一证券，不能拼接不同股票的入场和退出价。
+            event["cap_status"] = "ambiguous_symbol"
+            continue
         key = (event["issuer_cik"], event["symbol"])
         status = "unfiltered" if all_caps else _match(event, histories.get(key, []), bounds)
         event["cap_status"] = status

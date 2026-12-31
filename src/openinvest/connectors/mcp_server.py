@@ -667,7 +667,10 @@ def get_discovery_radar(
     min_cap_usd: Optional[Annotated[int, Field(strict=True, ge=1)]] = None,
     max_cap_usd: Optional[Annotated[int, Field(strict=True, ge=1)]] = None,
 ) -> Dict[str, Any]:
-    """查本地 Form 4，按独立买家计分。as_of 须带时区。美元市值下限含、上限不含，启用后排除缺失或超过 24 小时的快照。只读，不联网。"""
+    """查本地 Form 4，按独立买家计分。as_of 须带时区。美元市值下限含、上限不含，排除缺失或超过 24 小时的快照。
+
+    同一发行人代码冲突时 symbol 为空，详见 reported_symbols。启用市值筛选后单列此类信号。只读，不联网。
+    """
     _check_advisory()
     from openinvest.services.discovery_radar import get_discovery_radar as query
 

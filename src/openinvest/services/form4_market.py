@@ -29,7 +29,8 @@ def cap_filter(lower: int | None, upper: int | None) -> dict:
         raise ValueError("市值下限须小于上限")
     return {"min_usd_inclusive": lower, "max_usd_exclusive": upper,
             "max_age_hours": int(MAX_AGE.total_seconds() // 3600),
-            "matched": 0, "missing": 0, "stale": 0, "out_of_range": 0, "below_min": 0, "at_or_above_max": 0}
+            "matched": 0, "missing": 0, "stale": 0, "ambiguous_symbol": 0,
+            "out_of_range": 0, "below_min": 0, "at_or_above_max": 0}
 
 
 def _snapshot(item: dict) -> tuple:
@@ -101,12 +102,15 @@ def cap_status(amount: int, at: str, cutoff: datetime, counts: dict) -> str:
 def screen(db: Path, candidates: list[dict], end: datetime, counts: dict) -> list[dict]:
     """同一个 CIK 和代码下，只使用截止时刻之前最近的快照。缺失、失效和越界分别计数。"""
     matches = []
+    counts["ambiguous_symbol"] = sum(c["symbol"] is None for c in candidates)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         conn.execute("BEGIN")
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='form4_caps'").fetchone():
-            counts["missing"] = len(candidates)
+            counts["missing"] = len(candidates) - counts["ambiguous_symbol"]
             return []
         for candidate in candidates:
+            if candidate["symbol"] is None:
+                continue
             row = conn.execute(
                 """SELECT amount,observed_at,source FROM form4_caps WHERE issuer=? AND symbol=?
                    AND observed_at<=? ORDER BY observed_at DESC LIMIT 1""",
@@ -143,12 +147,14 @@ def _live_directory():
 def refresh_caps(candidates: list[dict]) -> dict:
     """只为当前窗口中已达人数门槛的发行人采集市值，核对代码归属后才查价。"""
     report = {"requested": len(candidates), "received": 0, "inserted": 0, "unverified": 0, "unavailable": 0}
+    candidates = [entry for entry in candidates if entry["symbol"] is not None]
+    report["unverified"] = report["requested"] - len(candidates)
     if not candidates:
         return report
     try:
         directory = _live_directory()
     except sec._SourceFailure:
-        return {**report, "unverified": len(candidates)}
+        return {**report, "unverified": report["requested"]}
     snapshots = []
     for entry in candidates:
         issuer, symbol = entry["issuer_cik"], entry["symbol"]

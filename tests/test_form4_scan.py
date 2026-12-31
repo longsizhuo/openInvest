@@ -107,6 +107,19 @@ def test_resume_and_boundaries(archive, tmp_path):
     assert run["radar"] == final["radar"]
 
 
+def test_conflicting_symbols_keep_receipts_but_skip_cap_match(archive, tmp_path):
+    other = tmp_path / (accession(1) + ".txt")
+    other.write_text(body(1).replace("DEMO", "OTHER"), encoding="utf8")
+    quotes = jsonl(tmp_path / "caps.jsonl", cap(), cap(symbol="OTHER"))
+    for _ in range(2):
+        result = scan.scan_form4(DAY, caps=quotes, **archive)
+        assert result["status"] == "partial"
+        assert result["collection"]["remaining"] == 0
+        assert result["radar"]["market_cap_filter"]["ambiguous_symbol"] == 1
+        assert result["radar"]["candidates"] == []
+    assert result["collection"]["already_processed"] == 3
+
+
 def test_partial_failures_are_retryable(archive, tmp_path):
     file = tmp_path / (accession(1) + ".txt")
     file.unlink()

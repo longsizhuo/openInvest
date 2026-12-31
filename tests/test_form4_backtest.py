@@ -11,6 +11,7 @@ import requests
 from openinvest.calc.discovery_returns import distribution
 from openinvest.services import discovery_radar as radar
 from openinvest.services import form4_backtest as replay
+from openinvest.services import form4_market as market
 from tests.test_discovery_radar import filing
 
 DAY = date(2024, 1, 4)
@@ -68,6 +69,38 @@ def data(tmp_path):
     save(paper(1, 1), paper(2, 2), paper(3, 2))
     return dict(start=DAY, end=DAY + timedelta(days=6), as_of=LAST, sessions=calendar, prices=prices,
                 caps=caps, details=True)
+
+
+@pytest.mark.parametrize("all_caps", [True, False])
+def test_conflicting_symbols_do_not_pick_the_last_filing(data, all_caps):
+    # 同一发行人有两种申报代码。最后一笔恰好有完整报价，也不能据此替整组选择证券。
+    save(filing(4, 3, symbol="OTHER", date="2024-01-03", filed_at=BEFORE))
+    if all_caps:
+        data.pop("caps")
+    result = replay.backtest_form4(**data, all_caps=all_caps)
+    assert result["signals"] == 1 and result["selected"] == 0
+    assert result["cap_status_counts"] == {"ambiguous_symbol": 1}
+    event, = result["events"]
+    assert event["symbol"] is None and event["reported_symbols"] == ["DEMO", "OTHER"]
+    assert event["score"] == 3 and len(event["evidence"]) == 4
+    assert "entry_day" not in event and "market_cap_usd" not in event
+    assert all(item["n"] == 0 for item in result["horizons"].values())
+
+
+def test_conflicting_symbols_never_request_quotes(data, monkeypatch):
+    save(filing(4, 3, symbol="OTHER", date="2024-01-03", filed_at=BEFORE))
+    result = radar.get_discovery_radar(as_of=TIME)
+    event, = result["candidates"]
+    assert event["symbol"] is None and event["reported_symbols"] == ["DEMO", "OTHER"]
+    monkeypatch.setattr(market, "_live_directory", lambda: pytest.fail("代码不唯一时不应外查"))
+    assert market.refresh_caps(result["candidates"])["unverified"] == 1
+    for with_caps in (False, True):
+        if with_caps:
+            market.import_caps(data["caps"])
+        view = radar.get_discovery_radar(as_of=TIME, min_cap_usd=1)
+        assert view["candidates"] == []
+        assert view["market_cap_filter"]["ambiguous_symbol"] == 1
+        assert view["market_cap_filter"]["missing"] == 0
 
 
 def test_signal_event_return_and_calendar_alignment(data):
