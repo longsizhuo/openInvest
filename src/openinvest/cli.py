@@ -128,11 +128,11 @@ def main() -> None:
 
 
 def _add_idempotency_key(p: argparse.ArgumentParser) -> None:
-    """动钱子命令共用（ADR-016）：同 key 的第二笔返回 {"status": "duplicate"} 不入账。"""
+    """账本写入共用幂等键（ADR-016）。键仍在去重记录中时，同键请求返回 duplicate。"""
     p.add_argument("--idempotency-key", default=None, metavar="KEY",
-                   help="幂等键：超时 / 结果未知时重试同一笔请复用同一个 key，账本只记一次；"
-                        "只比对 key 不比对参数，另一笔（换标的/数量/金额）必须换新 key；"
-                        "远端模式不传会自动生成 uuid4，出错时回显供重试")
+                   help="幂等键只比对键值，不比对参数。同一笔请求保留原键，另一笔（换标的、数量或金额）换新键。"
+                        "远端存入、取出、买入、卖出未指定键时自动生成。结果未知时请保留原请求和回显的键，"
+                        "先核对同一账本，勿自动重发。当前 hub 仅保留最近 500 个键。")
 
 
 def _trade_ids(value: str) -> list[int | str]:

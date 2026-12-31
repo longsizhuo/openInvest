@@ -208,6 +208,13 @@ REST forwarding only backfills the long tail MCP doesn't cover.
 If the hub sets `INVEST_API_TOKEN`, every `/api/*` call (except `/api/health`) must carry
 `-H "Authorization: Bearer $INVEST_API_TOKEN"` — loopback included; otherwise it returns 401.
 
+For remote CLI `deposit`, `withdraw`, `buy` and `sell`, `write_outcome: "unknown"`
+means the hub may already have recorded the transaction. Keep the original request
+and `idempotency_key`, check the same ledger with the user, and never retry automatically.
+The hub remembers only the last 500 keys and does not compare parameters. Even a
+retry with the original key can post twice after that key expires. Use a new key
+for a different transaction.
+
 Call these when the user says "record a trade" (记一笔交易) / "I plan to buy X" (我打算买 X) /
 "mark as executed" (标记成交) / "add a new asset" (加新资产):
 
