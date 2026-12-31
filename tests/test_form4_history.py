@@ -4,7 +4,9 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 import zipfile
 from contextlib import closing
@@ -25,6 +27,21 @@ PUBLIC = "2024-01-04T18:00:00Z"
 
 def acc(n):
     return f"0000000088-24-{n:06}"
+
+
+def test_discovery_modules_import_in_fresh_process(tmp_path):
+    # 复用 CI 的完整测试步骤，避免模块间互相预加载掩盖循环依赖和导入时写库。
+    code = """
+import openinvest.services.discovery_radar
+import openinvest.services.form4_scan
+import openinvest.services.form4_market
+import openinvest.services.form4_history
+import openinvest.services.form4_backtest
+import openinvest.calc.discovery_returns
+"""
+    env = dict(os.environ, INVEST_HOME=str(tmp_path), PYTHON_DOTENV_DISABLED="1")
+    subprocess.run([sys.executable, "-B", "-c", code], env=env, check=True, timeout=30)
+    assert not (tmp_path / "db" / "form4-radar.sqlite3").exists()
 
 
 @pytest.fixture(autouse=True)
