@@ -223,9 +223,23 @@ def test_unconfigured_or_ambiguous_input_does_not_download(archive):
     assert not radar._database().exists()
 
 
-@pytest.mark.parametrize("attachment", ["EX-24", "EX-24.1"])
-def test_power_of_attorney_is_not_an_extra_purchase(attachment, archive, tmp_path):
-    # 真实申报可能带授权书。即使附件里出现另一段 XML，也只能计算主文档。
+@pytest.mark.parametrize("suffix", ["-05:00", "+14:00", "Z"])
+def test_xml_date_keeps_declared_calendar_day(suffix):
+    row, = radar._parse(filing(date="2025-12-22" + suffix, filed_at=AT))
+    assert row[3] == "2025-12-22"
+
+
+@pytest.mark.parametrize("value", [
+    "2025-12-22+14:01", "2025-12-22-05:60", "2025-12-22T23:59:00Z", "2025-02-29Z", "2025-12-24-05:00",
+])
+def test_invalid_or_future_transaction_date(value):
+    with pytest.raises(ValueError):
+        radar._parse(filing(date=value, filed_at=AT))
+
+
+@pytest.mark.parametrize("attachment", ["EX-24", "EX-24.1", "GRAPHIC"])
+def test_attachment_is_not_an_extra_purchase(attachment, archive, tmp_path):
+    # 真实申报可能带授权书和图片。即使附件里出现另一段 XML，也只能计算主文档。
     extra = f"<DOCUMENT>\n<TYPE>{attachment}\n<TEXT>\n<XML>{filing(7)['xml']}</XML>\n</TEXT>\n</DOCUMENT>"
     raw = body(1).replace("COUNT:\t1", "COUNT:\t2").replace("</SEC-DOCUMENT>", extra + "\n</SEC-DOCUMENT>")
     file = tmp_path / (accession(1) + ".txt")

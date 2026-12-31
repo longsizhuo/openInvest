@@ -48,6 +48,16 @@ def _positive(value: str) -> Decimal | None:
     return number if number > 0 else None
 
 
+def _trade_date(value: str) -> date:
+    # XML 日期可附时区，但没有具体时刻。保留申报中的交易日，不转换到其他时区。
+    match = re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2})(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))?", value
+    )
+    if not match:
+        raise ValueError("交易日期格式无效")
+    return date.fromisoformat(match[1])
+
+
 def _parse(record: dict, *, identity: tuple[str, str] | None = None,
            accepted: datetime | None = None) -> list[tuple]:
     if not isinstance(record, dict):
@@ -93,7 +103,7 @@ def _parse(record: dict, *, identity: tuple[str, str] | None = None,
         shares = _positive(tx.findtext("transactionAmounts/transactionShares/value", "").strip())
         if price is None or shares is None:
             continue
-        traded = date.fromisoformat(tx.findtext("transactionDate/value", "").strip())
+        traded = _trade_date(tx.findtext("transactionDate/value", "").strip())
         if traded > filed.astimezone(EASTERN).date() or (accepted and traded > accepted.date()):
             raise ValueError("交易日期晚于申报日期")
         rows.append((accession, len(rows), filed.isoformat(timespec="microseconds"),
@@ -118,7 +128,7 @@ def _primary_xml(body: str, declared: str) -> str:
         if (not mark or len(kinds) != 1 or not text.strip().endswith("</DOCUMENT>")
                 or text.count("</DOCUMENT>") != 1):
             raise ValueError("EDGAR 文档类型或边界异常")
-        if re.fullmatch(r"EX-[0-9]+(?:\.[0-9]+)?", kinds[0]):
+        if kinds[0] == "GRAPHIC" or re.fullmatch(r"EX-[0-9]+(?:\.[0-9]+)?", kinds[0]):
             continue
         if kinds[0] != "4" or primary is not None:
             raise ValueError("只接受唯一的原始 Form 4 主文档")
