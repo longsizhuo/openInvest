@@ -1,4 +1,4 @@
-"""Form 4 发现器。仅显式按编号导入时联网，查询只用本地申报，不读持仓。"""
+"""Form 4 发现器。仅显式导入或采集时联网，查询只用本地申报和市值快照，不读持仓。"""
 from __future__ import annotations
 
 import json
@@ -105,7 +105,36 @@ def _database() -> Path:
     return INVEST_ROOT / "db" / "form4-radar.sqlite3"
 
 
-def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | None):
+def _primary_xml(body: str, declared: str) -> str:
+    """只读唯一的 Form 4 主文档。授权书等附件不参与交易解析，不打开其中的链接。"""
+    content = body.removesuffix("</SEC-DOCUMENT>").strip()
+    parts = content.split("<DOCUMENT>")
+    if parts[0] or declared != str(len(parts) - 1) or content.count("</DOCUMENT>") != len(parts) - 1:
+        raise ValueError("申报文档数量或边界不匹配")
+    primary = None
+    for part in parts[1:]:
+        metadata, mark, text = part.partition("<TEXT>")
+        kinds = [line.strip()[6:].strip() for line in metadata.splitlines() if line.strip().startswith("<TYPE>")]
+        if (not mark or len(kinds) != 1 or not text.strip().endswith("</DOCUMENT>")
+                or text.count("</DOCUMENT>") != 1):
+            raise ValueError("EDGAR 文档类型或边界异常")
+        if re.fullmatch(r"EX-[0-9]+(?:\.[0-9]+)?", kinds[0]):
+            continue
+        if kinds[0] != "4" or primary is not None:
+            raise ValueError("只接受唯一的原始 Form 4 主文档")
+        prefix, xml, suffix = text.partition("<XML>")
+        value, close, tail = suffix.partition("</XML>")
+        if (prefix.strip() or not xml or not close or "<XML>" in value
+                or tail.split() != ["</TEXT>", "</DOCUMENT>"]):
+            raise ValueError("EDGAR 主文档的 XML 边界异常")
+        primary = value.strip()
+    if not primary:
+        raise ValueError("缺少原始 Form 4 主文档")
+    return primary
+
+
+def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | None,
+                  *, indexed: tuple[date, str, set[str]] | None = None):
     """接收时间只作下限。不能用提交、交易或签字时间推断文件何时公开。"""
     if len(payload) > MAX_LINE:
         raise ValueError("EDGAR 文件超过 2 MiB")
@@ -126,16 +155,9 @@ def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | N
             or field(header, "<SEC-DOCUMENT>").split()[0] != accession + ".txt"
             or field(header, "<SEC-HEADER>").split()[0] != accession + ".hdr.sgml"):
         raise ValueError("EDGAR 申报编号不一致")
-    if (field(header, "CONFORMED SUBMISSION TYPE:") != "4" or field(header, "PUBLIC DOCUMENT COUNT:") != "1"
-            or body.count("<DOCUMENT>") != 1 or body.count("</DOCUMENT>") != 1
-            or body.count("<XML>") != 1 or body.count("</XML>") != 1):
-        raise ValueError("只接受单份原始 Form 4，不接受修订版或多文档申报")
-    prefix, xml_body = body.split("<XML>")
-    xml, suffix = xml_body.split("</XML>")
-    if (not prefix.strip().startswith("<DOCUMENT>") or field(prefix, "<TYPE>") != "4"
-            or not prefix.strip().endswith("<TEXT>")
-            or suffix.split() != ["</TEXT>", "</DOCUMENT>", "</SEC-DOCUMENT>"]):
-        raise ValueError("EDGAR 申报的文档类型或结构异常")
+    if field(header, "CONFORMED SUBMISSION TYPE:") != "4":
+        raise ValueError("不接受 Form 4 修订版")
+    xml = _primary_xml(body, field(header, "PUBLIC DOCUMENT COUNT:"))
 
     identities = {}
     for part in re.split(r"(?m)(?=^(?:ISSUER|REPORTING-OWNER):[ \t]*$)", header):
@@ -154,6 +176,12 @@ def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | N
     filing_day = field(header, "FILED AS OF DATE:")
     if not re.fullmatch(r"[0-9]{14}", stamp) or not re.fullmatch(r"[0-9]{8}", filing_day):
         raise ValueError("EDGAR 接收时间或申报日期格式无效")
+    if indexed is not None:
+        day, requested, ids = indexed
+        # 日索引可能把同一份文件列在申报人和发行人两个 CIK 下。
+        if (requested != accession or not ids or not ids.issubset(identities.values())
+                or day != date.fromisoformat(filing_day)):
+            raise ValueError("日索引与申报文件的编号、主体或申报日不一致")
     accepted = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=EASTERN)
     if filed < accepted or filed.astimezone(EASTERN).date() < date.fromisoformat(filing_day):
         raise ValueError("公开时刻不得早于 SEC 接收时刻或申报日")
@@ -204,7 +232,7 @@ def import_form4(path: Path) -> dict:
         return _store(_json_records(stream))
 
 
-def _store(records: Iterable[tuple[str, list[tuple]]]) -> dict:
+def _store(records: Iterable[tuple[str, list[tuple]]], *, receipt: tuple | None = None) -> dict:
     """整批事务导入。重放同一申报不累加，同编号内容冲突时回滚并报告行号。"""
     db = _database()
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -216,6 +244,12 @@ def _store(records: Iterable[tuple[str, list[tuple]]]) -> dict:
             traded TEXT NOT NULL, issuer TEXT NOT NULL, symbol TEXT NOT NULL,
             buyer TEXT NOT NULL, amount TEXT NOT NULL, PRIMARY KEY(accession, seq))""")
         conn.execute("CREATE INDEX IF NOT EXISTS filing_time ON discovery_candidates(filed_at)")
+        if receipt is not None:
+            conn.execute("""CREATE TABLE IF NOT EXISTS form4_scans (
+                accession TEXT PRIMARY KEY, filing_day TEXT NOT NULL, issuer TEXT NOT NULL,
+                visible_at TEXT NOT NULL, basis TEXT NOT NULL, accepted_at TEXT NOT NULL,
+                outcome TEXT NOT NULL)""")
+            conn.execute("CREATE INDEX IF NOT EXISTS form4_visibility ON form4_scans(basis, visible_at)")
         conn.execute("BEGIN IMMEDIATE")
         for line_no, (accession, rows) in enumerate(records, 1):
             previous = conn.execute(
@@ -230,11 +264,15 @@ def _store(records: Iterable[tuple[str, list[tuple]]]) -> dict:
             else:
                 conn.executemany("INSERT INTO discovery_candidates VALUES (?,?,?,?,?,?,?,?)", rows)
                 inserted += 1
+        if receipt is not None:
+            # 无有效买入的申报也要记录，断点续跑时不再反复下载。
+            conn.execute("INSERT OR IGNORE INTO form4_scans VALUES (?,?,?,?,?,?,?)", receipt)
     return {"status": "ok", "inserted_filings": inserted, "duplicate_filings": duplicate, "skipped_filings": skipped}
 
 
 def get_discovery_radar(signal_types: list[str] | None = None, min_score: int = 2, *,
-                        as_of: str | None = None, window_days: int = 7) -> dict:
+                        as_of: str | None = None, window_days: int = 7,
+                        min_cap_usd: int | None = None, max_cap_usd: int | None = None) -> dict:
     """仅回放本地申报。分数是去重后的高管及董事数，同一人的多次买入只计一票。"""
     if signal_types is not None and signal_types != [SIGNAL]:
         raise ValueError("当前仅支持 form4_cluster")
@@ -249,12 +287,26 @@ def get_discovery_radar(signal_types: list[str] | None = None, min_score: int = 
     result = {"status": "ok", "scope": "local_filings_only", "as_of": end.isoformat(),
               "window_days": window_days, "min_score": min_score, "score_unit": "distinct_buyers",
               "candidates": []}
+    filtered = min_cap_usd is not None or max_cap_usd is not None
+    if filtered:
+        from openinvest.services.form4_market import cap_filter, screen
+        result["market_cap_filter"] = cap_filter(min_cap_usd, max_cap_usd)
     db = _database()
     if not db.exists():
         return {**result, "status": "no_data"}
     groups = {}
     # 披露时间精确到时区和秒。交易日已发生但文件尚未公开时，回放不可见。
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "discovery_candidates" not in tables:
+            return {**result, "status": "no_data"}
+        observed = set()
+        if "form4_scans" in tables:
+            observed = {row[0] for row in conn.execute(
+                "SELECT accession FROM form4_scans WHERE basis='observed' AND visible_at BETWEEN ? AND ?",
+                (start.isoformat(timespec="microseconds"), end.isoformat(timespec="microseconds")),
+            )}
         for accession, issuer, symbol, buyer, amount, filed in conn.execute(
             """SELECT accession, issuer, symbol, buyer, amount, filed_at FROM discovery_candidates
                WHERE filed_at BETWEEN ? AND ? AND traded BETWEEN ? AND ? ORDER BY filed_at, accession, seq""",
@@ -266,7 +318,7 @@ def get_discovery_radar(signal_types: list[str] | None = None, min_score: int = 
             group["amount"] += Decimal(amount)
             group["symbol"] = symbol
             group["evidence"][accession] = {
-                "filed_at": filed,
+                ("observed_at" if accession in observed else "filed_at"): filed,
                 "url": f"https://www.sec.gov/Archives/edgar/data/{int(issuer)}/{accession.replace('-', '')}/{accession}-index.html",
             }
     for issuer, group in groups.items():
@@ -278,4 +330,6 @@ def get_discovery_radar(signal_types: list[str] | None = None, min_score: int = 
                 "evidence": list(group["evidence"].values()),
             })
     result["candidates"].sort(key=lambda item: (-item["score"], item["issuer_cik"]))
+    if filtered:
+        result["candidates"] = screen(db, result["candidates"], end, result["market_cap_filter"])
     return result

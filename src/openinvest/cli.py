@@ -736,11 +736,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--filed-at", help="导入完整申报时必填，已核实的公开时间，须带时区")
     p.set_defaults(func=cmd_import_form4)
 
+    p = sub.add_parser("scan-form4", help="按美东申报日扫描 SEC 全市场 Form 4，默认筛选 3 亿至 100 亿美元（不含上限）")
+    p.add_argument("day", help="已结束的美东申报日 YYYY-MM-DD")
+    p.add_argument("--index", help="本地 EDGAR master 日索引，与 --filings-dir 配套；省略时从 SEC 下载")
+    p.add_argument("--filings-dir", help="存放完整申报的本地目录，文件名为申报编号.txt")
+    p.add_argument("--filed-times", help="已核实的公开时间 JSONL，每行含 accession、filed_at")
+    p.add_argument("--limit", type=int, help="本轮最多尝试的未处理申报数，默认处理整个索引")
+    p.add_argument("--as-of", help="用于查询本地候选的带时区截止时间，禁止实时补价")
+    price = p.add_mutually_exclusive_group()
+    price.add_argument("--caps", help="本地历史市值快照 JSONL，必须标明 USD、观测时刻和来源")
+    price.add_argument("--refresh-caps", action="store_true", help="核对当前 SEC 代码归属后用 yfinance 查询候选市值")
+    p.add_argument("--min-cap-usd", type=int, help="市值下限（含，默认 300000000）")
+    p.add_argument("--max-cap-usd", type=int, help="市值上限（不含，默认 10000000000）")
+    p.set_defaults(func=cmd_scan_form4)
+
     p = sub.add_parser("discovery-radar", help="检索本地 Form 4 集中买入记录，结果仅供研究")
     p.add_argument("--as-of", help="带时区的披露截止时间（含该时刻）")
     p.add_argument("--window-days", type=int, default=7, help="美东交易和披露日历窗口（1–90）")
     p.add_argument("--min-score", type=int, default=2, help="最少独立高管或董事人数（2–100）")
     p.add_argument("--signal-type", action="append", choices=["form4_cluster"], dest="signal_types")
+    p.add_argument("--min-cap-usd", type=int, help="美元市值下限（含），启用后排除缺失或过期快照")
+    p.add_argument("--max-cap-usd", type=int, help="美元市值上限（不含），启用后排除缺失或过期快照")
     p.set_defaults(func=cmd_discovery_radar)
 
     p = sub.add_parser(

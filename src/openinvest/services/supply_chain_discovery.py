@@ -182,7 +182,7 @@ def _retry_after(value: str) -> float:
 def _sec_request(session: requests.Session, url: str, source: str, deadline: float, *,
                  params=None, raw_limit: int | None = None):
     """检索和原始申报共用进程限速、重试与超时。只在指定上限时返回原始字节。"""
-    limit = _MAX_RESPONSE_BYTES if raw_limit is None else min(raw_limit, _MAX_RESPONSE_BYTES)
+    limit = _MAX_RESPONSE_BYTES if raw_limit is None else min(raw_limit, 16 * 1024 * 1024)
     failure = _SourceFailure(source, "deadline_exceeded")
     for attempt in (1, 2):
         if not _SEC_PACER.wait(deadline):
@@ -225,6 +225,25 @@ def fetch_sec_submission(issuer: str, accession: str, *, max_bytes: int) -> byte
     if not re.fullmatch(r"[0-9]{1,10}", issuer) or not int(issuer) or not _ACCESSION.fullmatch(accession):
         raise ValueError("需要发行人 CIK 和带连字符的 SEC 申报编号")
     url = f"{_ARCHIVE}/{int(issuer)}/{accession.replace('-', '')}/{accession}.txt"
+    return _fetch_archive(url, min(max_bytes, _MAX_RESPONSE_BYTES))
+
+
+class SecArchiveError(ValueError):
+    """单份申报不可用时可继续，限流、认证或全局服务异常应停止本轮。"""
+
+    def __init__(self, code: str | int, message: str):
+        self.code = code
+        super().__init__(message)
+
+
+def fetch_sec_master(day: date) -> bytes:
+    """每日总索引采用固定路径，不跟随重定向或接受用户指定的主机。"""
+    quarter = (day.month - 1) // 3 + 1
+    url = f"https://www.sec.gov/Archives/edgar/daily-index/{day.year}/QTR{quarter}/master.{day:%Y%m%d}.idx"
+    return _fetch_archive(url, 16 * 1024 * 1024)
+
+
+def _fetch_archive(url: str, max_bytes: int) -> bytes:
     deadline = monotonic() + _SEC_BUDGET
 
     def download(agent: str) -> bytes:
@@ -237,9 +256,9 @@ def fetch_sec_submission(issuer: str, accession: str, *, max_bytes: int) -> byte
         return _result(_submit(download, _sec_user_agent()), deadline, "sec_filing")
     except _SourceFailure as exc:
         if "hint" in exc.error:
-            raise ValueError("请先配置 OPENINVEST_SEC_USER_AGENT，包含应用名称及有效联系邮箱") from exc
+            raise SecArchiveError(exc.error["code"], "请先配置 OPENINVEST_SEC_USER_AGENT，包含应用名称及有效联系邮箱") from exc
         code = exc.error.get("http_status", exc.error["code"])
-        raise ValueError(f"SEC 申报下载失败（{code}）") from exc
+        raise SecArchiveError(code, f"SEC 申报下载失败（{code}）") from exc
 
 
 class _Cutoff(NamedTuple):
@@ -628,6 +647,12 @@ def _market_quote(symbol: str, anchor: datetime, live: bool, deadline: float) ->
     return quote, issues
 
 
+def market_cap_band(cap: int | float | None) -> str:
+    """美元总市值，分段采用左闭右开区间，供应链和 Form 4 使用同一口径。"""
+    return ("unknown" if cap is None else "micro" if cap < 300_000_000
+            else "small" if cap < 2_000_000_000 else "mid" if cap < 10_000_000_000 else "large")
+
+
 def _screen(quote: dict) -> dict:
     cap = _positive(quote.get("market_cap"))
     volume = _positive(quote.get("avg_dollar_volume"))
@@ -635,8 +660,7 @@ def _screen(quote: dict) -> dict:
         "price": _positive(quote.get("price")), "market_cap": cap, "avg_dollar_volume": volume,
         "market_currency": "USD" if quote else None, "market_observed_at": quote.get("market_observed_at"),
         "liquidity_basis": "quote_price_times_average_share_volume" if volume is not None else None,
-        "market_cap_band": ("unknown" if cap is None else "micro" if cap < 300_000_000
-                            else "small" if cap < 2_000_000_000 else "mid" if cap < 10_000_000_000 else "large"),
+        "market_cap_band": market_cap_band(cap),
         "liquidity_screen": ("unknown" if volume is None else "liquid" if volume >= _MIN_DOLLAR_VOLUME
                              else "thin"),
     }

@@ -1,0 +1,371 @@
+"""公开索引结构的离线回归。所有原文、时间与报价均为合成样本。"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+from datetime import date
+
+import pytest
+import requests
+
+from openinvest.services import discovery_radar as radar
+from openinvest.services import form4_market as market
+from openinvest.services import form4_scan as scan
+from openinvest.services import supply_chain_discovery as sec
+from tests.test_discovery_radar import filing, submission
+
+DAY = "2025-12-23"
+AT = "2025-12-23T21:10:00Z"
+BEFORE = "2025-12-23T21:09:59Z"
+HEADER = "CIK|Company Name|Form Type|Date Filed|File Name\n" + "-" * 76 + "\n"
+
+
+def accession(i):
+    return filing(i)["accession"]
+
+
+def entry(seq, cik=88, kind="4", stamp="20251223"):
+    return f"{cik}|Company|{kind}|{stamp}|edgar/data/{cik}/{accession(seq)}.txt\n"
+
+
+def body(i, code="P"):
+    return submission(i, i, accepted="20251223160000", day="20251223", date="2025-12-22", code=code)
+
+
+def jsonl(path, *values):
+    path.write_text("".join(json.dumps(v) + "\n" for v in values), encoding="utf-8")
+    return path
+
+
+def cap(value=300_000_000, **kw):
+    return {"issuer_cik": "88", "symbol": "DEMO", "currency": "USD", "market_cap_usd": value,
+            "source": "offline_test", "observed_at": BEFORE, **kw}
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    monkeypatch.setattr(radar, "INVEST_ROOT", tmp_path / "state")
+    for key in ("INVEST_ADVISORY_MODE", "INVEST_API_BASE", "OPENINVEST_SEC_USER_AGENT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(requests.Session, "get", lambda *a, **kw: pytest.fail("意外联网"))
+
+
+@pytest.fixture
+def archive(tmp_path):
+    index = tmp_path / "master.idx"
+    index.write_text(HEADER + entry(1) + entry(1, 1) + entry(2) + entry(3) + entry(4, kind="4/A")
+                     + entry(5, kind="3") + entry(6) + entry(6, 1) + entry(6, 2), encoding="utf8")
+    for i in (1, 2, 3):
+        (tmp_path / (accession(i) + ".txt")).write_text(body(i, "M" if i == 3 else "P"), encoding="utf8")
+    times = jsonl(tmp_path / "times.jsonl", *[
+        {"accession": accession(i), "filed_at": BEFORE if i == 1 else AT} for i in (1, 2, 3)
+    ])
+    return {"index": index, "filings_dir": tmp_path, "filed_times": times, "as_of": AT}
+
+
+def test_index_dedup_dated_header_and_delayed_forms():
+    preamble = "Last Data Received:   Dec 23, 2025\n"
+    data = (preamble + HEADER + entry(1) + entry(1, 1) + entry(2, stamp="20251222")
+            + entry(3, kind="8-K", stamp="20251212")).encode()
+    entries, stats = scan.parse_master(data, date.fromisoformat(DAY))
+    assert entries[accession(1)].ids == {"0000000001", "0000000088"}
+    assert stats["duplicate_rows"] == 1 and stats["earlier_filing_dates"] == 1
+    with pytest.raises(ValueError):
+        scan.parse_master(data, date(2025, 12, 24))
+
+
+@pytest.mark.parametrize("invalid", [
+    "rate limited", HEADER, HEADER + "truncated", HEADER + entry(1).replace("edgar/data", "https://host"),
+    HEADER + entry(1).replace("edgar/data/88", "edgar/data/7"),
+    HEADER + entry(1, stamp="20251224"), HEADER + entry(1) + entry(1, kind="4/A"),
+])
+def test_invalid_index_not_empty_results(invalid):
+    with pytest.raises(ValueError):
+        scan.parse_master(invalid.encode(), date.fromisoformat(DAY))
+
+
+def test_resume_and_boundaries(archive, tmp_path):
+    caps = jsonl(tmp_path / "caps.jsonl", cap())
+    run = scan.scan_form4(DAY, **archive, limit=1, caps=caps)
+    assert run["status"] == "partial"
+    assert run["collection"]["remaining"] == 2
+    assert run["collection"]["original_filings"] == 4
+    assert run["collection"]["joint_excluded"] == run["collection"]["amendments_excluded"] == 1
+    run = scan.scan_form4(DAY, **archive, caps=caps)
+    assert run["status"] == "ok" and run["cap_import"]["inserted"] == 0
+    counts = run["collection"]
+    assert counts["already_processed"] == counts["no_purchase"] == counts["inserted"] == 1
+    row, = run["radar"]["candidates"]
+    assert row["market_cap_band"] == "small" and row["market_cap_usd"] == 300_000_000
+    assert row["score"] == 2
+    assert not radar.get_discovery_radar(as_of=BEFORE)["candidates"]
+    for path in tmp_path.glob("*.txt"):
+        path.unlink()
+    final = scan.scan_form4(DAY, **archive)
+    assert final["collection"]["already_processed"] == 3 and final["collection"]["remaining"] == 0
+    assert run["radar"] == final["radar"]
+
+
+def test_partial_failures_are_retryable(archive, tmp_path):
+    file = tmp_path / (accession(1) + ".txt")
+    file.unlink()
+    other = tmp_path / (accession(2) + ".txt")
+    other.write_text(body(12), encoding="utf8")
+    first = scan.scan_form4(DAY, **archive)
+    assert first["status"] == "partial"
+    assert first["collection"]["failed"] == 2 and first["collection"]["no_purchase"] == 1
+    file.write_text(body(1), encoding="utf8")
+    other.write_text(body(2), encoding="utf8")
+    retry = scan.scan_form4(DAY, **archive)
+    assert retry["collection"]["remaining"] == 0 and retry["collection"]["inserted"] == 2
+    assert retry["status"] == "partial" and retry["radar"]["market_cap_filter"]["missing"] == 1
+
+
+def test_observation_time_never_backdated(archive):
+    params = dict(archive)
+    params.pop("filed_times")
+    result = scan.scan_form4(DAY, **params)
+    assert result["collection"]["observed_only"] == 3
+    assert not result["radar"]["candidates"]
+    assert not radar.get_discovery_radar(as_of=AT)["candidates"]
+    with sqlite3.connect(radar._database()) as db:
+        receipt = db.execute("SELECT visible_at,basis FROM form4_scans LIMIT 1").fetchone()
+        assert receipt[1] == "observed" and radar._instant(receipt[0]) > radar._instant(AT)
+    with pytest.raises(ValueError, match="冲突"):
+        scan.scan_form4(DAY, **archive)
+
+
+@pytest.mark.parametrize("amount,category", [
+    (299_999_999, None), (300_000_000, "small"), (1_999_999_999, "small"),
+    (2_000_000_000, "mid"), (9_999_999_999, "mid"), (10_000_000_000, None),
+])
+def test_market_bands(archive, tmp_path, amount, category):
+    run = scan.scan_form4(DAY, **archive, caps=jsonl(tmp_path / "prices", cap(amount)))
+    result = run["radar"]
+    assert result["market_cap_filter"]["out_of_range"] == int(category is None)
+    assert [r["market_cap_band"] for r in result["candidates"]] == ([category] if category else [])
+    assert len(radar.get_discovery_radar(as_of=AT)["candidates"]) == 1
+
+
+def test_no_future_stale_symbol_or_issuer_fallback(archive, tmp_path):
+    quotes = jsonl(tmp_path / "caps", cap(issuer_cik="89"), cap(symbol="OTHER"),
+                   cap(observed_at="2025-12-23T21:10:01Z"))
+    run = scan.scan_form4(DAY, **archive, caps=quotes)
+    assert run["radar"]["market_cap_filter"]["missing"] == 1
+    market.import_caps(jsonl(tmp_path / "caps", cap(observed_at="2025-12-22T21:09:59Z")))
+    assert radar.get_discovery_radar(as_of=AT, min_cap_usd=1)["market_cap_filter"]["stale"] == 1
+    market.import_caps(jsonl(tmp_path / "caps", cap(123, observed_at="2025-12-22T21:10:00Z")))
+    assert radar.get_discovery_radar(as_of=AT, min_cap_usd=1)["candidates"][0]["market_cap_usd"] == 123
+    assert not radar.get_discovery_radar(as_of=AT, min_cap_usd=124)["candidates"]
+    assert radar.get_discovery_radar(as_of="2025-12-23T21:10:01Z", max_cap_usd=400_000_000)["candidates"]
+
+
+@pytest.mark.parametrize("bad", [
+    cap(0), cap(-1), cap(True), cap(1.2), cap(currency="CNY"), cap(source="bad\nsource"),
+    cap(issuer_cik=""), cap(observed_at="2025-12-23"),
+])
+def test_invalid_quotes_rollback(tmp_path, archive, bad):
+    scan.scan_form4(DAY, **archive)
+    with pytest.raises(ValueError):
+        market.import_caps(jsonl(tmp_path / "caps", cap(), bad))
+    assert radar.get_discovery_radar(min_cap_usd=1, as_of=AT)["market_cap_filter"]["missing"] == 1
+
+
+def test_snapshot_conflict_and_time_integrity(tmp_path, archive):
+    scan.scan_form4(DAY, **archive, caps=jsonl(tmp_path / "caps", cap()))
+    with pytest.raises(ValueError, match="冲突"):
+        market.import_caps(jsonl(tmp_path / "caps", cap(4, observed_at=AT), cap(2)))
+    assert radar.get_discovery_radar(as_of=AT, max_cap_usd=10**10)["candidates"][0]["market_cap_usd"] == 300_000_000
+    with pytest.raises(ValueError):
+        scan.scan_form4(DAY, **archive, refresh_caps=True)
+    with pytest.raises(ValueError):
+        scan.scan_form4(DAY, **archive, min_cap_usd=321, max_cap_usd=123)
+
+
+def test_live_cap_quotes_require_matching_current_cik(monkeypatch, tmp_path):
+    monkeypatch.setattr(market, "_live_directory", lambda: {88: sec._Issuer("Demo", ["DEMO"])})
+    calls = []
+    def quote(ticker, now, live, deadline):
+        calls.append(ticker)
+        return {"market_cap": 456_000_000, "market_observed_at": now.isoformat()}, []
+    monkeypatch.setattr(sec, "_market_quote", quote)
+    report = market.refresh_caps([{"issuer_cik":"88", "symbol":"DEMO"}, {"issuer_cik":"77", "symbol":"DEMO"}])
+    assert calls == ["DEMO"] and report["unverified"] == 1 and report["inserted"] == 1
+    assert radar.get_discovery_radar()["status"] == "no_data"
+
+
+def test_download_index_transport_and_rate_limit(monkeypatch):
+    urls = []
+    def fake(session, url, **kwargs):
+        urls.append(url)
+        assert not kwargs["allow_redirects"] and session.headers["User-Agent"].startswith("Testing/")
+        r = requests.Response()
+        r.status_code = 200 if url.endswith(".idx") else 429
+        r.headers["Retry-After"] = "600"
+        r._content = (HEADER + entry(1)).encode()
+        r._content_consumed = True
+        return r
+    monkeypatch.setattr(sec, "_SEC_PACER", sec._SecPacer())
+    monkeypatch.setenv("OPENINVEST_SEC_USER_AGENT", "Testing/1.0 filings@issue642-fixture.dev")
+    monkeypatch.setattr(requests.Session, "get", fake)
+    run = scan.scan_form4(DAY)
+    assert urls == ["https://www.sec.gov/Archives/edgar/daily-index/2025/QTR4/master.20251223.idx",
+                    "https://www.sec.gov/Archives/edgar/data/88/000000008826000001/0000000088-26-000001.txt"]
+    assert run["status"] == "partial" and run["collection"]["stopped_on"] == "429"
+
+
+def test_unconfigured_or_ambiguous_input_does_not_download(archive):
+    with pytest.raises(ValueError, match="OPENINVEST_SEC_USER_AGENT"):
+        scan.scan_form4(DAY)
+    with pytest.raises(ValueError):
+        scan.scan_form4(DAY, index=archive["index"])
+    assert not radar._database().exists()
+
+
+@pytest.mark.parametrize("attachment", ["EX-24", "EX-24.1"])
+def test_power_of_attorney_is_not_an_extra_purchase(attachment, archive, tmp_path):
+    # 真实申报可能带授权书。即使附件里出现另一段 XML，也只能计算主文档。
+    extra = f"<DOCUMENT>\n<TYPE>{attachment}\n<TEXT>\n<XML>{filing(7)['xml']}</XML>\n</TEXT>\n</DOCUMENT>"
+    raw = body(1).replace("COUNT:\t1", "COUNT:\t2").replace("</SEC-DOCUMENT>", extra + "\n</SEC-DOCUMENT>")
+    file = tmp_path / (accession(1) + ".txt")
+    file.write_text(raw, encoding="utf-8")
+    result = scan.scan_form4(DAY, **archive, caps=jsonl(tmp_path / "caps", cap()))
+    assert result["collection"]["remaining"] == 0
+    row, = result["radar"]["candidates"]
+    assert row["reported_value"] == "420.00" and row["score"] == 2
+    file.write_text(raw.replace("<TYPE>" + attachment, "<TYPE>4"), encoding="utf-8")
+    with pytest.raises(ValueError, match="唯一"):
+        radar.import_edgar_form4(AT, path=file)
+
+
+def test_replay_of_results_in_a_new_index_keeps_original_time(archive, tmp_path):
+    scan.scan_form4(DAY, **archive)
+    delayed = "Last Data Received: Dec 24, 2025\n" + HEADER + entry(3)
+    archive["index"].write_text(delayed, encoding="utf8")
+    (tmp_path / (accession(3) + ".txt")).unlink()
+    stats = scan.scan_form4("2025-12-24", index=archive["index"], filings_dir=tmp_path, as_of=AT)["collection"]
+    assert stats["earlier_filing_dates"] == stats["already_processed"] == 1
+    assert not stats["failed"] and not stats["remaining"]
+
+
+def test_first_seen_without_external_times_never_claims_verified_filing(monkeypatch, archive):
+    from datetime import datetime
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat("2025-12-24T20:01:01+00:00").astimezone(tz)
+
+    monkeypatch.setattr(scan, "datetime", Clock)
+    del archive["filed_times"]
+    scan.scan_form4(DAY, **archive)
+    assert not radar.get_discovery_radar(as_of="2025-12-24T20:01:00Z")["candidates"]
+    row, = radar.get_discovery_radar(as_of="2025-12-24T20:01:01Z")["candidates"]
+    for evidence in row["evidence"]:
+        assert "filed_at" not in evidence and evidence["observed_at"].startswith("2025-12-24T20:01:01")
+
+
+def test_bad_file_times_cannot_override_existing_records(archive):
+    scan.scan_form4(DAY, **archive)
+    times = archive["filed_times"]
+    for invalid in [
+        {"accession": accession(1), "filed_at": AT},
+        {"accession": accession(4), "filed_at": AT},
+        {"accession": accession(2), "filed_at": "2025-12-23"},
+    ]:
+        jsonl(times, invalid)
+        with pytest.raises(ValueError):
+            scan.scan_form4(DAY, **archive)
+    assert radar.get_discovery_radar(as_of=AT)["candidates"][0]["score"] == 2
+
+
+@pytest.mark.parametrize("status,expected", [(404, 2), (403, 1), (429, 1)])
+def test_secondary_archive_path_for_missing_files_only(monkeypatch, status, expected):
+    tried = []
+    def fetch(cik, key, *, max_bytes):
+        tried.append(cik)
+        raise sec.SecArchiveError(status, "模拟下载响应")
+    monkeypatch.setattr(sec, "fetch_sec_submission", fetch)
+    with pytest.raises(sec.SecArchiveError):
+        scan._download(accession(1), {"1", "88"})
+    assert len(tried) == expected
+
+
+def test_connection_failure_is_retried_without_reloading_successes(monkeypatch, archive):
+    requested = []
+    payload = archive["index"].read_bytes()
+    monkeypatch.setattr(sec, "fetch_sec_master", lambda day: payload)
+
+    def download(key, ids):
+        requested.append(key)
+        if key == accession(1):
+            raise sec.SecArchiveError("transport_error", "模拟连接中断")
+        return body(int(key[-1])).encode()
+
+    monkeypatch.setattr(scan, "_download", download)
+    result = scan.scan_form4(DAY, as_of=AT, filed_times=archive["filed_times"])
+    assert result["collection"]["remaining"] == 1 and result["collection"]["inserted"] == 2
+    assert len(requested) == 3
+    requested.clear()
+    monkeypatch.setattr(scan, "_download", lambda key, ids: requested.append(key) or body(1).encode())
+    result = scan.scan_form4(DAY, as_of=AT, filed_times=archive["filed_times"])
+    assert not result["collection"]["remaining"] and requested == [accession(1)]
+
+
+def test_consecutive_failures_stop_before_full_market_is_requested(monkeypatch):
+    payload = HEADER + "".join(entry(i) for i in range(1, 20))
+    monkeypatch.setattr(sec, "fetch_sec_master", lambda day: payload.encode())
+    def offline(key, ids):
+        raise sec.SecArchiveError("transport_error", "模拟离线")
+    monkeypatch.setattr(scan, "_download", offline)
+    result = scan.scan_form4(DAY)["collection"]
+    assert result["stopped_on"] == "transport_error" and result["failed"] == 3
+    assert result["remaining"] == 19
+
+
+def test_late_disclosures_outside_trading_window_are_not_clusters(archive, tmp_path):
+    original = body(1).replace("2025-12-22", "2025-12-16")
+    (tmp_path / (accession(1) + ".txt")).write_text(original, encoding="utf-8")
+    result = scan.scan_form4(DAY, **archive, caps=jsonl(tmp_path / "caps", cap()))
+    assert result["collection"]["inserted"] == 2
+    assert not result["radar"]["candidates"]
+    assert len(radar.get_discovery_radar(as_of=AT, window_days=8)["candidates"]) == 1
+
+
+def test_missing_cap_is_a_partial_cli_result(archive, tmp_path, monkeypatch, capfd):
+    from openinvest import cli
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "argv", [
+        "openinvest", "scan-form4", DAY, "--index", str(archive["index"]), "--filings-dir", str(tmp_path),
+        "--filed-times", str(archive["filed_times"]), "--as-of", AT,
+    ])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    response = json.loads(capfd.readouterr().out)
+    assert exc.value.code == 2 and response["status"] == "partial"
+    assert response["radar"]["market_cap_filter"]["missing"] == 1
+
+
+@pytest.mark.parametrize("mode", ["INVEST_ADVISORY_MODE", "INVEST_API_BASE"])
+def test_cli_access_modes(monkeypatch, capfd, mode):
+    from openinvest import cli
+    monkeypatch.setenv(mode, "1" if mode == "INVEST_ADVISORY_MODE" else "https://example.invalid")
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "argv", ["openinvest", "scan-form4", DAY])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1 and not radar._database().exists()
+
+
+def test_cli_and_mcp_read_same_snapshot(archive, tmp_path, monkeypatch, capfd):
+    from openinvest import cli
+    from openinvest.connectors.mcp_server import get_discovery_radar
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "argv", [
+        "openinvest", "scan-form4", DAY, "--index", str(archive["index"]), "--filings-dir", str(tmp_path),
+        "--filed-times", str(archive["filed_times"]), "--as-of", AT, "--caps", str(jsonl(tmp_path/"caps", cap())),
+    ])
+    cli.main()
+    expected = json.loads(capfd.readouterr().out)["radar"]
+    assert get_discovery_radar(as_of=AT, min_cap_usd=market.MIN_CAP, max_cap_usd=market.MAX_CAP) == expected

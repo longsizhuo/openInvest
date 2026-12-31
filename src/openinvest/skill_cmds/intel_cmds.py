@@ -21,7 +21,7 @@ from openinvest.services.radar_adapter import _discover_db_files, build_radar_br
 from openinvest.skill_cmds._helpers import _print_json
 from openinvest.utils.advisory import is_advisory_mode
 
-__all__ = ["cmd_kb", "cmd_radar", "cmd_discover_supply_chain", "cmd_import_form4", "cmd_discovery_radar"]
+__all__ = ["cmd_kb", "cmd_radar", "cmd_discover_supply_chain", "cmd_import_form4", "cmd_discovery_radar", "cmd_scan_form4"]
 
 
 def _fail(msg: str) -> None:
@@ -173,6 +173,32 @@ def cmd_import_form4(args: argparse.Namespace) -> None:
         _fail("无法读取申报文件或写入发现数据库。")
 
 
+def cmd_scan_form4(args: argparse.Namespace) -> None:
+    """同一天重复运行会跳过已处理的编号。文件读取和联网功能仅在本地 CLI 提供。"""
+    if is_advisory_mode():
+        _fail("scan-form4 is blocked in advisory mode")
+    from openinvest.services.form4_market import MIN_CAP, MAX_CAP
+    from openinvest.services.form4_scan import scan_form4
+
+    try:
+        result = scan_form4(
+            args.day, index=Path(args.index) if args.index is not None else None,
+            filings_dir=Path(args.filings_dir) if args.filings_dir is not None else None,
+            filed_times=Path(args.filed_times) if args.filed_times is not None else None,
+            limit=args.limit, caps=Path(args.caps) if args.caps is not None else None,
+            refresh_caps=args.refresh_caps, as_of=args.as_of,
+            min_cap_usd=MIN_CAP if args.min_cap_usd is None else args.min_cap_usd,
+            max_cap_usd=MAX_CAP if args.max_cap_usd is None else args.max_cap_usd,
+        )
+    except ValueError as exc:
+        _fail(str(exc))
+    except (OSError, sqlite3.Error):
+        _fail("无法读取日索引、申报、市值文件或本地数据库，请核对权限和路径后重跑")
+    _print_json(result)
+    if result["status"] == "partial":
+        sys.exit(2)
+
+
 def cmd_discovery_radar(args: argparse.Namespace) -> None:
     """与本地 MCP 共用回放和查询逻辑。"""
     if is_advisory_mode():
@@ -180,8 +206,9 @@ def cmd_discovery_radar(args: argparse.Namespace) -> None:
     from openinvest.services.discovery_radar import get_discovery_radar
 
     try:
-        _print_json(get_discovery_radar(args.signal_types, args.min_score,
-                                       as_of=args.as_of, window_days=args.window_days))
+        _print_json(get_discovery_radar(args.signal_types, args.min_score, as_of=args.as_of,
+                                         window_days=args.window_days, min_cap_usd=args.min_cap_usd,
+                                         max_cap_usd=args.max_cap_usd))
     except ValueError as exc:
         _fail(str(exc))
     except (OSError, sqlite3.Error):
