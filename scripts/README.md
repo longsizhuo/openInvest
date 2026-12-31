@@ -66,6 +66,8 @@ python -m scripts.backtest_runner --workspace /tmp/invest-study --skip-warmup \
 - **数据边界**。默认严格模式校验提供的价格版本及时间顺序，不验证外部来源真实性、决策文本的历史可得性或模型记忆。无 JSONL 时仅从工作区 `db/market_data.db` 读取带时间的版本，成交还需匹配的原生收盘时间及接收证据。可选的 `db/kb_versions.jsonl` 每行包含相对 `memory/kb` 的 `path`、原文件 `sha256`、`visible_at`、`source`。历史检索同时检查页面发布时间、取得与编译时间、归档版本和可见时间。无凭据的内容不参与检索。
 - **研究限制**。只有显式 `--exploratory` 才读工作区 SQLite 最终快照，输出标为 `unverified_final_snapshot`，禁止用于严格排名。此模式需单独工作区，不与 `replay.jsonl` 混用。默认不下载行情。仅显式 `--warmup --exploratory` 会请求外部数据。训练和留出验证使用分开的已初始化目录，旧研究、缺失决策、时段重叠和协议不一致均不得作为合格结果。历史实验脚本的旧成交规则不会自动变为新时钟。
 
+历史回测中，`get_macro_snapshot` 按决议日 UTC 日末判断数据是否过期，保留每条行情原有的观测时间和来源校验。缺少日线来源证据时，美元指数和 TIP 回报仍不可用。前瞻模式（`--prospective`）和常规调用继续使用实时采集时钟。
+
 ## research/（离线研究 / 验证，standalone）
 
 | 脚本 | 用途 |

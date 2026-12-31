@@ -328,11 +328,14 @@ def _bind_tools(stack, decision_date, tape):
         return ef._apply_period(df, period)
 
     stack.enter_context(patch.object(ef, "get_history_data", patched_get_history))
+    import openinvest.capabilities.tools as tools
     if tape is not None:
         # FX imports the history function by value and has a live, undated cache.
         # Neither may participate in historical decisions.
         import openinvest.utils.fx as fx
         from scripts.backtest_market import cutoff, stamp
+
+        decision_end = cutoff(decision_date)
 
         def latest(symbol):
             df = tape.history(symbol, decision_date, days=1)
@@ -350,7 +353,7 @@ def _bind_tools(stack, decision_date, tape):
             raise ValueError("unversioned raw price access during historical replay")
 
         def versions(_store, symbol, available_at):
-            return tape.versions_at(symbol, min(cutoff(decision_date), stamp(available_at)))
+            return tape.versions_at(symbol, min(decision_end, stamp(available_at)))
 
         stack.enter_context(patch.object(fx, "get_history_data", patched_get_history))
         stack.enter_context(patch.object(fx, "_cache_get", lambda *_: None))
@@ -363,6 +366,14 @@ def _bind_tools(stack, decision_date, tape):
             stack.enter_context(patch.object(cls, "get_close_pair_df", unavailable))
         stack.enter_context(patch.object(_ms.MarketStore, "get_raw_close_on", unavailable))
 
+        # Historical freshness uses the same UTC cutoff as the tape. Prospective
+        # runs keep the live clock and callers cannot override either clock.
+        def historical_macro():
+            return tools._macro_snapshot_at(decision_end, historical=True)
+
+        stack.enter_context(patch.object(tools, "_impl_get_macro_snapshot", historical_macro))
+        stack.enter_context(patch.dict(tools.TOOL_IMPL, {"get_macro_snapshot": historical_macro}))
+
     # === 2. Preserve baseline comparisons without literal historical dates.
     # This closes only the calendar fingerprint channel, not model-memory bias.
     real_analysis = ef.analyze_multi_timeframe
@@ -371,11 +382,7 @@ def _bind_tools(stack, decision_date, tape):
         return real_analysis(frame, title, **kwargs)
     stack.enter_context(patch.object(ef, "analyze_multi_timeframe", historical_analysis))
 
-    # === 3. get_macro_snapshot 内部用 get_history_data，已自动截断 ===
-
     # === 4. query_dreaming_insights：filter insight 写入时间 ===
-    import openinvest.capabilities.tools as tools
-
     def patched_dreaming(asset_symbol: str, top_k: int = 3):
         # backtest 阶段先简化为'不返回任何 insight'，避免过去用真实 insight 污染
         # 真实 backtest 应该按 mtime 过滤，但当前 insights/ 数据少，先用空集兜底
