@@ -250,6 +250,50 @@ def test_invalid_or_future_transaction_date(value):
         radar._parse(filing(date=value, filed_at=AT))
 
 
+def add_purchase(raw, day):
+    transaction = raw.split("<nonDerivativeTransaction>")[1].split("</nonDerivativeTransaction>")[0]
+    extra = "<nonDerivativeTransaction>" + transaction.replace("2025-12-22", day) + "</nonDerivativeTransaction>"
+    return raw.replace("</nonDerivativeTable>", extra + "</nonDerivativeTable>")
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_future_trade_excludes_whole_filing_once(archive, tmp_path, verified):
+    # 已核对原文，交易日却晚于接收日。整份排除，连同之前的正常交易也不能计入。
+    if not verified:
+        archive.pop("filed_times")
+    path = tmp_path / (accession(1) + ".txt")
+    path.write_text(add_purchase(body(1), "2025-12-24"), encoding="utf-8")
+    first = scan.scan_form4(DAY, **archive)
+    counts = first["collection"]
+    assert first["status"] == "ok" and counts["failed"] == counts["remaining"] == 0
+    assert counts["inserted"] == 1 and counts["no_purchase"] == 2
+    assert counts["excluded_future"] == 1 and counts["excluded_future_examples"] == [accession(1)]
+    assert not first["radar"]["candidates"]
+    with sqlite3.connect(radar._database()) as db:
+        row = db.execute("SELECT issuer,filing_day,accepted_at,outcome,basis FROM form4_scans WHERE accession=?",
+                         (accession(1),)).fetchone()
+        assert row == ("0000000088", DAY, "2025-12-23T21:00:00+00:00", "excluded", "verified" if verified else "observed")
+        assert not db.execute("SELECT 1 FROM discovery_candidates WHERE accession=?", (accession(1),)).fetchone()
+    path.unlink()
+    again = scan.scan_form4(DAY, **archive)["collection"]
+    assert again["already_processed"] == 3 and again["excluded_future"] == again["remaining"] == 0
+
+
+@pytest.mark.parametrize("bad", [
+    body(1).replace("2025-12-22", "2025-02-30"),
+    body(2).replace("2025-12-22", "2025-12-24"),
+    add_purchase(add_purchase(body(1), "2025-12-24"), "2025-02-30"),
+], ids=["invalid-date", "mismatched-accession", "malformed-after-future"])
+def test_invalid_date_or_identity_still_requires_retry(archive, tmp_path, bad):
+    path = tmp_path / (accession(1) + ".txt")
+    path.write_text(bad, encoding="utf-8")
+    counts = scan.scan_form4(DAY, **archive)["collection"]
+    assert counts["failed"] == counts["remaining"] == 1 and counts["excluded_future"] == 0
+    path.write_text(body(1), encoding="utf-8")
+    again = scan.scan_form4(DAY, **archive)["collection"]
+    assert again["inserted"] == 1 and again["remaining"] == 0
+
+
 @pytest.mark.parametrize("attachment", [
     "EX-24", "EX-24.1", "EX-24.TXT", "EX-24.HTM", "EX-24.POA", "EX-24.POA SIGNER", "GRAPHIC",
 ])

@@ -190,7 +190,7 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
     report = {"already_processed": len(entries) - len(pending) - len(joint), "joint_excluded": len(joint),
               "inserted": 0, "no_purchase": 0,
               "observed_only": 0, "verified": 0, "failed": 0, "remaining": len(pending),
-              "failure_examples": []}
+              "failure_examples": [], "excluded_future": 0, "excluded_future_examples": []}
     transport_failures = 0
     for accession, task in _prefetch(entries, pending[:limit], directory):
         item = entries[accession]
@@ -205,9 +205,17 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
             # 未核实的快照仅从下载完成后可见。绝不把日期零点、接收时间当成披露时刻。
             visible = times.get(accession) or datetime.now(UTC)
             basis = "verified" if accession in times else "observed"
-            _, rows, accepted, issuer = radar._edgar_record(
-                payload, visible, None, indexed=(item.filed, accession, ids),
-            )
+            future = False
+            try:
+                _, rows, accepted, issuer = radar._edgar_record(
+                    payload, visible, None, indexed=(item.filed, accession, ids),
+                )
+            except radar.FutureTradeDate as exc:
+                # 仅核过身份和原件时间的异常交易日可与历史回填一样整份排除，不反复下载。
+                if exc.accepted is None:
+                    raise
+                future = True
+                rows, accepted, issuer = [], exc.accepted, exc.issuer
             # 补发索引日期可能更晚，回执必须保留文件头里核对过的原始申报日。
             receipt = radar._Receipt(accession, item.filed.isoformat(), issuer, visible.isoformat(timespec="microseconds"),
                                      basis, accepted.astimezone(UTC).isoformat(), "eligible" if rows else "excluded")
@@ -229,6 +237,10 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
             report["inserted"] += saved["inserted_filings"]
             report["already_processed"] += saved["duplicate_filings"]
             report["no_purchase"] += saved["skipped_filings"]
+            if future:
+                report["excluded_future"] += 1
+                if len(report["excluded_future_examples"]) < 10:
+                    report["excluded_future_examples"].append(accession)
             report["verified" if basis == "verified" else "observed_only"] += 1
             report["remaining"] -= 1
             continue

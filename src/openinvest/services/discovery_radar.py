@@ -26,9 +26,10 @@ MAX_SUBMISSION = 4 * 1024 * 1024
 class FutureTradeDate(ValueError):
     """原始申报中包含晚于接收或公开日期的买入。"""
 
-    def __init__(self, accepted: datetime | None):
+    def __init__(self, accepted: datetime | None, issuer: str):
         super().__init__("交易日期晚于申报日期")
         self.accepted = accepted
+        self.issuer = issuer
 
 
 class _Receipt(NamedTuple):
@@ -129,6 +130,7 @@ def _parse(record: dict, *, identity: tuple[str, str] | None = None,
         return issuer, []
 
     rows = []
+    future = False
     for tx in root.findall("nonDerivativeTable/nonDerivativeTransaction"):
         # 仅表一的 P 类买入。排除行权、赠与、衍生品、互换以及卖出。
         if (tx.findtext("transactionCoding/transactionCode", "").strip() != "P"
@@ -141,9 +143,13 @@ def _parse(record: dict, *, identity: tuple[str, str] | None = None,
             continue
         traded = _trade_date(tx.findtext("transactionDate/value", "").strip())
         if traded > filed.astimezone(EASTERN).date() or (accepted and traded > accepted.date()):
-            raise FutureTradeDate(accepted)
+            # 继续核对剩余交易。若另有无法解析的日期，不得为损坏的文件写入排除回执。
+            future = True
+            continue
         rows.append((accession, len(rows), filed.isoformat(timespec="microseconds"),
                      traded.isoformat(), issuer, symbol, buyer, str(price * shares)))
+    if future:
+        raise FutureTradeDate(accepted, issuer)
     return issuer, rows
 
 
