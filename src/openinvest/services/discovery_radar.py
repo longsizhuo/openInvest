@@ -322,10 +322,17 @@ def _store(records: Iterable[tuple[_Receipt, list[tuple]]]) -> dict:
                 conn.executemany("INSERT INTO discovery_candidates VALUES (?,?,?,?,?,?,?,?)", rows)
                 inserted += 1
             # 同一批也可能先出现排除记录再出现买入。逐份写回执，任一冲突回滚整批。
-            if existing and not receipt.agrees_with(_Receipt(*existing)):
-                raise ValueError("历史回执和已有记录冲突，请在独立数据目录复核")
             if not existing:
                 conn.execute("INSERT INTO form4_scans VALUES (?,?,?,?,?,?,?)", receipt)
+                continue
+            stored = _Receipt(*existing)
+            if not receipt.agrees_with(stored):
+                raise ValueError("历史回执和已有记录冲突，请在独立数据目录复核")
+            # 同编号的原件可补齐 JSONL 或季度表没有的文件头。不得改变时间依据、买入结论或已有字段。
+            header = (stored.filing_day or receipt.filing_day, stored.accepted_at or receipt.accepted_at)
+            if header != (stored.filing_day, stored.accepted_at):
+                conn.execute("UPDATE form4_scans SET filing_day=?, accepted_at=? WHERE accession=?",
+                             (*header, accession))
     return {"status": "ok", "inserted_filings": inserted, "duplicate_filings": duplicate, "skipped_filings": skipped}
 
 

@@ -314,6 +314,42 @@ def test_first_seen_without_external_times_never_claims_verified_filing(monkeypa
         assert "filed_at" not in evidence and evidence["observed_at"].startswith("2025-12-24T20:01:01")
 
 
+@pytest.mark.parametrize("changed", [
+    entry(1, 99), entry(1) + entry(1, 99), entry(1, stamp="20251222"),
+    entry(3, stamp="20251222"), entry(3, 99) + entry(3, 100),
+])
+def test_resume_rechecks_identity_and_original_day(archive, tmp_path, changed):
+    scan.scan_form4(DAY, **archive)
+    old = radar._database().read_bytes()
+    # 新索引里的同一编号不能换主体或修改申报日。检查失败时连附带市值也不落库。
+    archive["index"].write_text("Last Data Received: Dec 24, 2025\n" + HEADER + changed, encoding="utf8")
+    caps = jsonl(tmp_path / "caps.jsonl", cap())
+    with pytest.raises(ValueError, match="冲突"):
+        scan.scan_form4("2025-12-24", index=archive["index"], filings_dir=tmp_path, caps=caps)
+    assert radar._database().read_bytes() == old
+
+
+def test_resume_accepts_only_buyer_in_reissued_index(archive, tmp_path):
+    scan.scan_form4(DAY, **archive)
+    archive["index"].write_text("Last Data Received: Dec 24, 2025\n" + HEADER + entry(1, 1), encoding="utf8")
+    result = scan.scan_form4("2025-12-24", index=archive["index"], filings_dir=tmp_path)
+    assert result["collection"]["already_processed"] == 1
+    assert result["collection"]["inserted"] == 0
+
+
+@pytest.mark.parametrize("broken", [
+    "DELETE FROM discovery_candidates WHERE seq=0",
+    "UPDATE form4_scans SET visible_at='2025-12-23T21:01:00.000000+00:00'",
+    "UPDATE form4_scans SET outcome='excluded'",
+])
+def test_resume_fails_closed_on_inconsistent_records(archive, tmp_path, broken):
+    scan.scan_form4(DAY, **archive)
+    with sqlite3.connect(radar._database()) as db:
+        db.execute(broken)
+    with pytest.raises(ValueError, match="冲突"):
+        scan.scan_form4(DAY, index=archive["index"], filings_dir=tmp_path)
+
+
 def test_bad_file_times_cannot_override_existing_records(archive):
     scan.scan_form4(DAY, **archive)
     times = archive["filed_times"]

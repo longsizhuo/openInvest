@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 
 import pytest
@@ -214,6 +215,23 @@ ISSUER:
 </TEXT>
 </DOCUMENT>
 </SEC-DOCUMENT>"""
+
+
+@pytest.mark.parametrize("code", ["P", "M"])
+def test_native_replay_completes_missing_header_once(tmp_path, code):
+    # 先导入无文件头的 JSONL，再由相同原件补全。第三次提交不能悄悄换接收时间。
+    load(filing(code=code))
+    path = tmp_path / "filing.txt"
+    path.write_text(submission(code=code), encoding="utf-8")
+    radar.import_edgar_form4(STAMP, path=path)
+    load(filing(code=code))
+    with sqlite3.connect(radar._database()) as db:
+        assert db.execute("SELECT filing_day, accepted_at, basis FROM form4_scans").fetchall() == [
+            ("2026-12-30", "2026-12-30T21:00:00+00:00", "verified"),
+        ]
+    path.write_text(submission(code=code, accepted="20261230155959"), encoding="utf-8")
+    with pytest.raises(ValueError, match="冲突"):
+        radar.import_edgar_form4(STAMP, path=path)
 
 
 def test_native_file_replay_and_cross_format_identity(tmp_path):

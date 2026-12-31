@@ -111,6 +111,7 @@ def _processed(entries: dict[str, Filing], times: dict) -> set[str]:
     if not db.exists():
         return set()
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         # 按本轮编号查已有记录，不在每次日采集时把历年申报全部读入内存。
         known = {}
@@ -118,16 +119,37 @@ def _processed(entries: dict[str, Filing], times: dict) -> set[str]:
         for offset in range(0, len(keys), 500):
             batch = keys[offset:offset + 500]
             clause = ",".join("?" for _ in batch)
+            receipts = {}
             if "form4_scans" in tables:
-                known.update(conn.execute(
-                    f"SELECT accession,visible_at FROM form4_scans WHERE accession IN ({clause})", batch,
-                ))
-            # 同时兼容单独导入的文件，避免用今天的下载时间覆盖原披露时间。
+                for row in conn.execute(f"SELECT * FROM form4_scans WHERE accession IN ({clause})", batch):
+                    receipt = radar._Receipt(*row)
+                    key = receipt.accession
+                    item = entries[key]
+                    # 补发索引可以只列申报人。若列出双方，则必须包含已核实的发行人。
+                    if ((receipt.filing_day and receipt.filing_day != item.filed.isoformat())
+                            or item.filed > radar._instant(receipt.visible_at).astimezone(radar.EASTERN).date()
+                            or (len(item.ids) > 1 and receipt.issuer not in item.ids)
+                            or receipt.basis not in {"verified", "indexed", "observed"}
+                            or receipt.outcome not in {"eligible", "excluded"}):
+                        raise ValueError(f"日索引与已有回执冲突（{key}）")
+                    receipts[key] = receipt
+                    known[key] = receipt.visible_at
+            # 单独导入的旧数据可能没有回执。只核对已有证据，不能将旧的本地时间升级为已核实时间。
+            purchases = set()
             if "discovery_candidates" in tables:
-                known.update(conn.execute(
-                    f"SELECT DISTINCT accession,filed_at FROM discovery_candidates WHERE accession IN ({clause})",
-                    batch,
-                ))
+                for key, stamp, issuer, buyer in conn.execute(
+                    f"SELECT DISTINCT accession,filed_at,issuer,buyer FROM discovery_candidates "
+                    f"WHERE accession IN ({clause})", batch,
+                ):
+                    if (not entries[key].ids.issubset({issuer, buyer})
+                            or known.get(key, stamp) != stamp
+                            or (key in receipts and receipts[key].issuer != issuer)
+                            or entries[key].filed > radar._instant(stamp).astimezone(radar.EASTERN).date()):
+                        raise ValueError(f"日索引或回执与已有买入冲突（{key}）")
+                    known[key] = stamp
+                    purchases.add(key)
+            if any((r.outcome == "eligible") != (k in purchases) for k, r in receipts.items()):
+                raise ValueError("日采集回执与已有买入结论冲突，请检查研究库")
     if any(key in known and radar._instant(known[key]) != stamp for key, stamp in times.items()):
         raise ValueError("提供的时间与已有可见时刻冲突，请单独核实，未覆盖历史数据")
     return set(known)
@@ -161,8 +183,7 @@ def _prefetch(entries: dict, pending: list[str], directory: Path | None):
                 jobs.append((key, pool.submit(_download, key, entries[key].ids)))
 
 
-def _collect(entries: dict, directory: Path | None, times: dict, limit: int | None) -> dict:
-    done = _processed(entries, times)
+def _collect(entries: dict, directory: Path | None, times: dict, limit: int | None, done: set[str]) -> dict:
     # 一份申报出现两个以上不同 CIK 时，不属于单一发行人和单一申报人的筛选范围。
     joint = {key for key, entry in entries.items() if len(entry.ids) > 2}
     pending = sorted(set(entries) - done - joint)
@@ -245,8 +266,10 @@ def scan_form4(day: str, *, index: Path | None = None, filings_dir: Path | None 
     data = _read(index, _INDEX_LIMIT) if index is not None else sec.fetch_sec_master(session_day)
     entries, stats = parse_master(data, session_day)
     times = _verified_times(filed_times, entries)
+    # 先复核旧编号，避免续采冲突时已经导入本次配套的市值。
+    done = _processed(entries, times)
     cap_report = {"inserted": market.import_caps(caps)} if caps is not None else {}
-    stats.update(_collect(entries, filings_dir, times, limit))
+    stats.update(_collect(entries, filings_dir, times, limit, done))
     if refresh_caps and "stopped_on" not in stats:
         cap_report = market.refresh_caps(radar.get_discovery_radar()["candidates"])
     filtered = radar.get_discovery_radar(as_of=as_of, min_cap_usd=min_cap_usd, max_cap_usd=max_cap_usd)
