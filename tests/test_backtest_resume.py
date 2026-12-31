@@ -9,8 +9,8 @@ from __future__ import annotations
 
 def test_resume_true_skips_when_md_exists(monkeypatch, tmp_path):
     """resume=True + 已存在 <symbol>.md → 返回 {skipped:True}，不跑委员会（无 LLM）。"""
-    import openinvest.core.memory_store as ms
-    monkeypatch.setattr(ms, "MEMORY_ROOT", tmp_path / "memory")
+    from tests.backtest_workspace import bind_workspace
+    bind_workspace(monkeypatch, tmp_path)
 
     from openinvest.core.committee.persist import safe_symbol
     d = "2024-03-15"

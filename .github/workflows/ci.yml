@@ -197,6 +197,7 @@ jobs:
           uv run python -c "from openinvest.db.insights_db import InsightsDB"
           uv run python -c "import scripts.export_accuracy"
           uv run python -c "import scripts.snapshot"
+          uv run python -c "import scripts.backtest_market"
           uv run python -c "from openinvest.db.event_store import EventStore, claim_to_event_id"
           uv run python -c "from openinvest.services.embeddings import embed_text, DEFAULT_DIM"
           uv run python -c "from openinvest.services.event_normalizer import normalize, NormalizedEvent"
