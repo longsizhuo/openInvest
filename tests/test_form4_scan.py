@@ -237,7 +237,7 @@ def test_invalid_or_future_transaction_date(value):
         radar._parse(filing(date=value, filed_at=AT))
 
 
-@pytest.mark.parametrize("attachment", ["EX-24", "EX-24.1", "GRAPHIC"])
+@pytest.mark.parametrize("attachment", ["EX-24", "EX-24.1", "EX-24.TXT", "EX-24.HTM", "GRAPHIC"])
 def test_attachment_is_not_an_extra_purchase(attachment, archive, tmp_path):
     # 真实申报可能带授权书和图片。即使附件里出现另一段 XML，也只能计算主文档。
     extra = f"<DOCUMENT>\n<TYPE>{attachment}\n<TEXT>\n<XML>{filing(7)['xml']}</XML>\n</TEXT>\n</DOCUMENT>"

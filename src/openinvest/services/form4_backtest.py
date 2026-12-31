@@ -1,0 +1,159 @@
+"""回放本地 Form 4 多人买入。行情、市值和日历由用户显式提供，读取过程不联网。"""
+from __future__ import annotations
+
+import csv
+import math
+import re
+import sqlite3
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
+
+from openinvest.calc.discovery_returns import HORIZONS, distribution, event_returns
+from openinvest.services import discovery_radar as radar
+from openinvest.services import form4_market as market
+
+_SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}")
+
+
+def _calendar(path: Path, start: date, as_of: date) -> list[date]:
+    sessions = [date.fromisoformat(line) for line in path.read_text(encoding="utf-8-sig").splitlines() if line]
+    if (not sessions or any(d.weekday() >= 5 for d in sessions)
+            or any(not 1 <= (b - a).days <= 7 for a, b in zip(sessions, sessions[1:]))
+            or sessions[0] > start + timedelta(days=6) or sessions[-1] < as_of - timedelta(days=6)):
+        raise ValueError("请提供完整、有序、无重复的美股交易日历")
+    return sessions
+
+
+def _prices(path: Path, sessions: list[date], as_of: date, benchmark: str) -> dict:
+    import pandas as pd
+
+    dates = set(sessions)
+    values = defaultdict(dict)
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f)
+        if next(reader, None) != ["date", "issuer_cik", "symbol", "adj_close_usd"]:
+            raise ValueError("复权收盘价表头有误")
+        for n, row in enumerate(reader, 2):
+            try:
+                day, issuer, symbol, amount = row
+                d = date.fromisoformat(day)
+                if d > as_of:
+                    continue
+                value = float(amount)
+                if d not in dates or not _SYMBOL.fullmatch(symbol) or not (math.isfinite(value) and 0 < value <= 1e12):
+                    raise ValueError
+                key = (radar._cik(issuer) if issuer else "", symbol)
+                if d in values[key]:
+                    raise ValueError
+                values[key][d] = value
+            except (ValueError, OverflowError) as exc:
+                raise ValueError(f"第 {n} 行复权价无效、重复或不在交易日历中") from exc
+    if ("", benchmark) not in values:
+        raise ValueError("行情中缺少指定基准")
+    return {k: pd.Series(list(v.values()), index=pd.to_datetime(list(v))).sort_index() for k, v in values.items()}
+
+
+def _caps(path: Path) -> dict:
+    histories = defaultdict(dict)
+    for issuer, symbol, at, value, source in market.read_caps(path):
+        quotes = histories[issuer, symbol]
+        if at in quotes and quotes[at] != (value, source):
+            raise ValueError("同一主体同时刻存在冲突的市值快照")
+        quotes[at] = value, source
+    return {key: sorted(values.items()) for key, values in histories.items()}
+
+
+def _match(event: dict, history: list, bounds: dict) -> str:
+    cutoff = radar._instant(event["signal_at"])
+    pos = bisect_right(history, cutoff.isoformat(timespec="microseconds"), key=lambda row: row[0])
+    if not pos:
+        return "missing"
+    observed, (value, source) = history[pos - 1]
+    event.update(market_cap_usd=value, market_observed_at=observed, market_cap_source=source)
+    return market.cap_status(value, observed, cutoff, bounds)
+
+
+def signals(start: date, end: date, *, allow_index_times: bool = False, min_score: int = 2,
+            window_days: int = 7) -> tuple[list[dict], dict]:
+    """美东日末首次达标才计一次。先回放前一日，避免把跨区间的持续信号重复当作新事件。"""
+    if (start > end or start < date(1994, 1, 1) or (end - start).days > 366 * 35
+            or type(min_score) is not int or not 2 <= min_score <= 100
+            or type(window_days) is not int or not 1 <= window_days <= 90):
+        raise ValueError("日期范围、人数或窗口无效")
+    db = radar._database()
+    if not db.exists():
+        return [], {}
+    events = []
+    previous = set()
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "discovery_candidates" not in tables:
+            return [], {}
+        first = datetime.combine(start - timedelta(days=window_days), time.min, radar.EASTERN)
+        last = datetime.combine(end, time.max, radar.EASTERN)
+        interval = [d.astimezone(UTC).isoformat(timespec="microseconds") for d in (first, last)]
+        join = "LEFT JOIN form4_scans s USING(accession)" if "form4_scans" in tables else ""
+        clock = "COALESCE(s.basis,'verified')" if join else "'verified'"
+        coverage = dict(conn.execute(
+            f"""SELECT {clock}, COUNT(DISTINCT accession) FROM discovery_candidates {join}
+                WHERE filed_at BETWEEN ? AND ? GROUP BY 1""", interval,
+        ))
+        for offset in range(-1, (end - start).days + 1):
+            day = start + timedelta(days=offset)
+            cutoff = datetime.combine(day, time.max, radar.EASTERN).astimezone(UTC)
+            candidates = radar._candidates(conn, cutoff, window_days, min_score, include_observed=False,
+                                           include_indexed=allow_index_times)
+            for row in candidates:
+                if offset >= 0 and row["issuer_cik"] not in previous:
+                    events.append({**row, "signal_day": day.isoformat(), "signal_at": cutoff.isoformat()})
+            previous = {row["issuer_cik"] for row in candidates}
+    return events, coverage
+
+
+def backtest_form4(start: date, end: date, as_of: date, *, sessions: Path, prices: Path, benchmark: str = "IWM",
+                   caps: Path | None = None, all_caps: bool = False, min_cap_usd: int = market.MIN_CAP,
+                   max_cap_usd: int = market.MAX_CAP, allow_index_times: bool = False, details: bool = False,
+                   min_score: int = 2, window_days: int = 7) -> dict:
+    """按事件归因。默认仅纳入已核实公开时刻，只有显式选择才允许日索引时间。"""
+    if end > as_of or as_of >= datetime.now(radar.EASTERN).date() or not _SYMBOL.fullmatch(benchmark):
+        raise ValueError("请使用已结束的美东日期，信号区间不可超过结算日，基准代码须有效")
+    if all_caps != (caps is None):
+        raise ValueError("请选择历史市值文件或显式指定不筛选市值")
+    if all_caps and (min_cap_usd != market.MIN_CAP or max_cap_usd != market.MAX_CAP):
+        raise ValueError("不筛选市值时不能指定区间")
+    bounds = market.cap_filter(min_cap_usd, max_cap_usd)
+    events, clocks = signals(start, end, allow_index_times=allow_index_times,
+                             min_score=min_score, window_days=window_days)
+    calendar = _calendar(sessions, start, as_of)
+    quotes = _prices(prices, calendar, as_of, benchmark)
+    histories = _caps(caps) if caps is not None else {}
+    selected = []
+    for event in events:
+        key = (event["issuer_cik"], event["symbol"])
+        status = "unfiltered" if all_caps else _match(event, histories.get(key, []), bounds)
+        event["cap_status"] = status
+        if status not in {"matched", "unfiltered"}:
+            continue
+        event.update(event_returns(date.fromisoformat(event["signal_day"]), calendar, as_of,
+                                   quotes.get(key), quotes["", benchmark]))
+        selected.append(event)
+    coverage = Counter(row["cap_status"] for row in events)
+    usable = clocks.get("verified", 0) + (clocks.get("indexed", 0) if allow_index_times else 0)
+    report = {
+        "signal_type": radar.SIGNAL, "status": "ok" if usable else "no_eligible_timestamps",
+        "start": start.isoformat(), "end": end.isoformat(), "as_of": as_of.isoformat(),
+        "benchmark": benchmark, "entry": "next_session_close", "exit": "first_session_on_or_after_calendar_target",
+        "return_basis": "adjusted_close_usd_gross", "window_days": window_days, "min_score": min_score,
+        "filing_clocks_including_warmup": clocks, "allow_index_times": allow_index_times,
+        "signals": len(events), "selected": len(selected), "cap_status_counts": dict(sorted(coverage.items())),
+        "cap_bounds": None if all_caps else {"min_inclusive": min_cap_usd, "max_exclusive": max_cap_usd,
+                                             "max_age_hours": bounds["max_age_hours"]},
+        "horizons": {f"{days}d": distribution(selected, days) for days in HORIZONS},
+    }
+    if details:
+        report["events"] = events
+    return report

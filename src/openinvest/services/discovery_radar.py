@@ -20,6 +20,10 @@ EASTERN = ZoneInfo("America/New_York")
 MAX_LINE = 2 * 1024 * 1024
 
 
+class FutureTradeDate(ValueError):
+    """原始申报中包含晚于接收或公开日期的买入。"""
+
+
 def _instant(value: str) -> datetime:
     if not isinstance(value, str) or not re.fullmatch(
         r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})", value
@@ -42,6 +46,9 @@ def _cik(value: str) -> str:
 
 def _positive(value: str) -> Decimal | None:
     # 限制位数后再做十进制运算。不把缺价格的转让或象征性零价格计入买入金额。
+    # EDGAR 原文允许省略小数点前的零，例如 .4254。只补零，不截断小数。
+    if value.startswith("."):
+        value = "0" + value
     if not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,8})?", value):
         return None
     number = Decimal(value)
@@ -105,7 +112,7 @@ def _parse(record: dict, *, identity: tuple[str, str] | None = None,
             continue
         traded = _trade_date(tx.findtext("transactionDate/value", "").strip())
         if traded > filed.astimezone(EASTERN).date() or (accepted and traded > accepted.date()):
-            raise ValueError("交易日期晚于申报日期")
+            raise FutureTradeDate("交易日期晚于申报日期")
         rows.append((accession, len(rows), filed.isoformat(timespec="microseconds"),
                      traded.isoformat(), issuer, symbol, buyer, str(price * shares)))
     return rows
@@ -128,7 +135,8 @@ def _primary_xml(body: str, declared: str) -> str:
         if (not mark or len(kinds) != 1 or not text.strip().endswith("</DOCUMENT>")
                 or text.count("</DOCUMENT>") != 1):
             raise ValueError("EDGAR 文档类型或边界异常")
-        if kinds[0] == "GRAPHIC" or re.fullmatch(r"EX-[0-9]+(?:\.[0-9]+)?", kinds[0]):
+        # 授权书在部分申报里以 EX-24.TXT 或 EX-24.HTM 标注，扩展名不改变文档类型。
+        if kinds[0] == "GRAPHIC" or re.fullmatch(r"EX-[0-9]+(?:\.[0-9]+)?(?:\.(?:TXT|HTML?))?", kinds[0], re.I):
             continue
         if kinds[0] != "4" or primary is not None:
             raise ValueError("只接受唯一的原始 Form 4 主文档")
@@ -242,19 +250,21 @@ def import_form4(path: Path) -> dict:
         return _store(_json_records(stream))
 
 
-def _store(records: Iterable[tuple[str, list[tuple]]], *, receipt: tuple | None = None) -> dict:
+def _store(records: Iterable[tuple[str, list[tuple]]], *, receipt: tuple | None = None,
+           receipts: Iterable[tuple] = ()) -> dict:
     """整批事务导入。重放同一申报不累加，同编号内容冲突时回滚并报告行号。"""
     db = _database()
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     db.touch(mode=0o600, exist_ok=True)
     inserted = skipped = duplicate = 0
+    audits = [receipt] if receipt is not None else list(receipts)
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("""CREATE TABLE IF NOT EXISTS discovery_candidates (
             accession TEXT NOT NULL, seq INTEGER NOT NULL, filed_at TEXT NOT NULL,
             traded TEXT NOT NULL, issuer TEXT NOT NULL, symbol TEXT NOT NULL,
             buyer TEXT NOT NULL, amount TEXT NOT NULL, PRIMARY KEY(accession, seq))""")
         conn.execute("CREATE INDEX IF NOT EXISTS filing_time ON discovery_candidates(filed_at)")
-        if receipt is not None:
+        if audits:
             conn.execute("""CREATE TABLE IF NOT EXISTS form4_scans (
                 accession TEXT PRIMARY KEY, filing_day TEXT NOT NULL, issuer TEXT NOT NULL,
                 visible_at TEXT NOT NULL, basis TEXT NOT NULL, accepted_at TEXT NOT NULL,
@@ -274,10 +284,58 @@ def _store(records: Iterable[tuple[str, list[tuple]]], *, receipt: tuple | None 
             else:
                 conn.executemany("INSERT INTO discovery_candidates VALUES (?,?,?,?,?,?,?,?)", rows)
                 inserted += 1
-        if receipt is not None:
-            # 无有效买入的申报也要记录，断点续跑时不再反复下载。
-            conn.execute("INSERT OR IGNORE INTO form4_scans VALUES (?,?,?,?,?,?,?)", receipt)
+        for audit in audits:
+            # 交易及其时间依据必须一起提交。同编号不允许改写时间依据或覆盖不同的采集结论。
+            previous = conn.execute(
+                "SELECT issuer,visible_at,basis,outcome FROM form4_scans WHERE accession=?", (audit[0],)
+            ).fetchone()
+            if previous and previous != (audit[2], audit[3], audit[4], audit[6]):
+                raise ValueError("历史回执和已有记录冲突，请在独立数据目录复核")
+            conn.execute("INSERT OR IGNORE INTO form4_scans VALUES (?,?,?,?,?,?,?)", audit)
     return {"status": "ok", "inserted_filings": inserted, "duplicate_filings": duplicate, "skipped_filings": skipped}
+
+
+def _candidates(conn: sqlite3.Connection, end: datetime, window_days: int, min_score: int,
+                *, include_observed: bool = True, include_indexed: bool = True) -> list[dict]:
+    """实时查询和历史回放共用双日期窗口。只在聚合前剔除不满足时间依据的申报。"""
+    day = end.astimezone(EASTERN).date()
+    first = day - timedelta(days=window_days - 1)
+    start = datetime.combine(first, datetime.min.time(), tzinfo=EASTERN).astimezone(UTC)
+    bounds = (start.isoformat(timespec="microseconds"), end.astimezone(UTC).isoformat(timespec="microseconds"))
+    scanned = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='form4_scans'").fetchone()
+    join = "LEFT JOIN form4_scans s USING(accession)" if scanned else ""
+    fields = "s.basis,s.visible_at" if scanned else "NULL,NULL"
+    groups = {}
+    for accession, issuer, symbol, buyer, amount, filed, basis, visible in conn.execute(
+        f"""SELECT d.accession,d.issuer,d.symbol,d.buyer,d.amount,d.filed_at,{fields}
+            FROM discovery_candidates d {join} WHERE d.filed_at BETWEEN ? AND ? AND d.traded BETWEEN ? AND ?
+            ORDER BY d.filed_at, d.accession, d.seq""",
+        (*bounds, first.isoformat(), day.isoformat()),
+    ):
+        # 无采集回执的旧记录来自明确传入 filed_at 的单份导入或 JSONL。
+        if basis is not None and (basis not in {"verified", "observed", "indexed"} or visible != filed):
+            raise ValueError("申报和可见时间回执不一致，请检查研究库")
+        clock = basis or "verified"
+        if (clock == "observed" and not include_observed) or (clock == "indexed" and not include_indexed):
+            continue
+        group = groups.setdefault(issuer, {"buyers": set(), "amount": Decimal(0), "evidence": {}})
+        group["buyers"].add(buyer)
+        group["amount"] += Decimal(amount)
+        group["symbol"] = symbol
+        group["evidence"][accession] = {
+            {"observed": "observed_at", "indexed": "indexed_at"}.get(clock, "filed_at"): filed,
+            "url": f"https://www.sec.gov/Archives/edgar/data/{int(issuer)}/{accession.replace('-', '')}/{accession}-index.html",
+        }
+    candidates = []
+    for issuer, group in groups.items():
+        score = len(group["buyers"])
+        if score >= min_score:
+            candidates.append({
+                "signal_type": SIGNAL, "issuer_cik": issuer, "symbol": group["symbol"],
+                "score": score, "reported_value": str(group["amount"]),
+                "evidence": list(group["evidence"].values()),
+            })
+    return sorted(candidates, key=lambda item: (-item["score"], item["issuer_cik"]))
 
 
 def get_discovery_radar(signal_types: list[str] | None = None, min_score: int = 2, *,
@@ -291,9 +349,6 @@ def get_discovery_radar(signal_types: list[str] | None = None, min_score: int = 
     if type(window_days) is not int or not 1 <= window_days <= 90:
         raise ValueError("window_days 需为 1 至 90 的整数")
     end = _instant(as_of) if as_of is not None else datetime.now(UTC)
-    day = end.astimezone(EASTERN).date()
-    first = day - timedelta(days=window_days - 1)
-    start = datetime.combine(first, datetime.min.time(), tzinfo=EASTERN).astimezone(UTC)
     result = {"status": "ok", "scope": "local_filings_only", "as_of": end.isoformat(),
               "window_days": window_days, "min_score": min_score, "score_unit": "distinct_buyers",
               "candidates": []}
@@ -304,42 +359,13 @@ def get_discovery_radar(signal_types: list[str] | None = None, min_score: int = 
     db = _database()
     if not db.exists():
         return {**result, "status": "no_data"}
-    groups = {}
     # 披露时间精确到时区和秒。交易日已发生但文件尚未公开时，回放不可见。
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         conn.execute("BEGIN")
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "discovery_candidates" not in tables:
             return {**result, "status": "no_data"}
-        observed = set()
-        if "form4_scans" in tables:
-            observed = {row[0] for row in conn.execute(
-                "SELECT accession FROM form4_scans WHERE basis='observed' AND visible_at BETWEEN ? AND ?",
-                (start.isoformat(timespec="microseconds"), end.isoformat(timespec="microseconds")),
-            )}
-        for accession, issuer, symbol, buyer, amount, filed in conn.execute(
-            """SELECT accession, issuer, symbol, buyer, amount, filed_at FROM discovery_candidates
-               WHERE filed_at BETWEEN ? AND ? AND traded BETWEEN ? AND ? ORDER BY filed_at, accession, seq""",
-            (start.isoformat(timespec="microseconds"), end.isoformat(timespec="microseconds"),
-             first.isoformat(), day.isoformat()),
-        ):
-            group = groups.setdefault(issuer, {"buyers": set(), "amount": Decimal(0), "evidence": {}})
-            group["buyers"].add(buyer)
-            group["amount"] += Decimal(amount)
-            group["symbol"] = symbol
-            group["evidence"][accession] = {
-                ("observed_at" if accession in observed else "filed_at"): filed,
-                "url": f"https://www.sec.gov/Archives/edgar/data/{int(issuer)}/{accession.replace('-', '')}/{accession}-index.html",
-            }
-    for issuer, group in groups.items():
-        score = len(group["buyers"])
-        if score >= min_score:
-            result["candidates"].append({
-                "signal_type": SIGNAL, "issuer_cik": issuer, "symbol": group["symbol"],
-                "score": score, "reported_value": str(group["amount"]),
-                "evidence": list(group["evidence"].values()),
-            })
-    result["candidates"].sort(key=lambda item: (-item["score"], item["issuer_cik"]))
+        result["candidates"] = _candidates(conn, end, window_days, min_score)
     if filtered:
         result["candidates"] = screen(db, result["candidates"], end, result["market_cap_filter"])
     return result

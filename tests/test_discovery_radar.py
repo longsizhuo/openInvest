@@ -70,9 +70,16 @@ def test_cutoff_and_duplicate_replay():
 @pytest.mark.parametrize("fields", [
     {"code": "M"}, {"code": "A"}, {"side": "D"}, {"swap": "1"}, {"role": "isTenPercentOwner"},
     {"price": "NaN"}, {"price": "0"}, {"shares": "-1"}, {"shares": "1e90"},
+    {"price": "."}, {"price": ".0"}, {"price": "..2"}, {"shares": ".123456789"},
 ])
 def test_excluded_transactions(fields):
     assert load(filing(**fields))["skipped_filings"] == 1
+
+
+def test_omitted_leading_zero_preserves_original_precision():
+    load(filing(shares="50000", price=".4254"), filing(2, 2, shares=".5", price="3.03"))
+    row, = radar.get_discovery_radar(as_of=STAMP)["candidates"]
+    assert row["reported_value"] == "21271.5150"
 
 
 def test_conflicting_replay_rolls_back():

@@ -68,24 +68,38 @@ def _save(snapshots) -> int:
         return conn.total_changes
 
 
-def import_caps(path: Path) -> int:
+def read_caps(path: Path):
     """来源文件中的时间必须是首次获知该值的时间，不能用交易日零点代替。"""
-    def read():
-        with path.open("rb") as stream:
-            for n, line in enumerate(iter(lambda: stream.readline(4097), b""), 1):
-                try:
-                    if len(line) > 4096:
-                        raise ValueError("行过长")
-                    yield _snapshot(json.loads(line))
-                except (ValueError, TypeError, OverflowError, RecursionError) as exc:
-                    raise ValueError(f"第 {n} 行市值快照无效，请核对币种、来源、时点和金额") from exc
-    return _save(read())
+    with path.open("rb") as stream:
+        for n, line in enumerate(iter(lambda: stream.readline(4097), b""), 1):
+            try:
+                if len(line) > 4096:
+                    raise ValueError("行过长")
+                yield _snapshot(json.loads(line))
+            except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+                raise ValueError(f"第 {n} 行市值快照无效，请核对币种、来源、时点和金额") from exc
+
+
+def import_caps(path: Path) -> int:
+    return _save(read_caps(path))
+
+
+def cap_status(amount: int, at: str, cutoff: datetime, counts: dict) -> str:
+    """实时查询和历史回放共用市值区间和有效期规则。"""
+    age = cutoff - radar._instant(at)
+    if age < timedelta(0):
+        raise ValueError("市值快照晚于信号时间")
+    if age > MAX_AGE:
+        return "stale"
+    if counts["min_usd_inclusive"] is not None and amount < counts["min_usd_inclusive"]:
+        return "below_min"
+    if counts["max_usd_exclusive"] is not None and amount >= counts["max_usd_exclusive"]:
+        return "at_or_above_max"
+    return "matched"
 
 
 def screen(db: Path, candidates: list[dict], end: datetime, counts: dict) -> list[dict]:
     """同一个 CIK 和代码下，只使用截止时刻之前最近的快照。缺失、失效和越界分别计数。"""
-    lower = counts["min_usd_inclusive"]
-    upper = counts["max_usd_exclusive"]
     matches = []
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         conn.execute("BEGIN")
@@ -102,13 +116,11 @@ def screen(db: Path, candidates: list[dict], end: datetime, counts: dict) -> lis
                 counts["missing"] += 1
                 continue
             cap, at, source = row
-            if end - radar._instant(at) > MAX_AGE:
-                counts["stale"] += 1
-            elif (lower is not None and cap < lower) or (upper is not None and cap >= upper):
+            status = cap_status(cap, at, end, counts)
+            counts[status] += 1
+            if status in {"below_min", "at_or_above_max"}:
                 counts["out_of_range"] += 1
-                counts["below_min" if lower is not None and cap < lower else "at_or_above_max"] += 1
-            else:
-                counts["matched"] += 1
+            if status == "matched":
                 matches.append({**candidate, "market_cap_usd": cap, "market_observed_at": at,
                                 "market_cap_source": source, "market_cap_band": sec.market_cap_band(cap)})
     return matches

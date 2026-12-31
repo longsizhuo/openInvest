@@ -1,0 +1,217 @@
+"""离线构造季度表与真实格式的日索引，防止将下载日、交易日或修订误作信号。"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import sqlite3
+import sys
+import zipfile
+from contextlib import closing
+from datetime import date, timedelta
+
+import pytest
+import requests
+
+from openinvest.services import discovery_radar as radar
+from openinvest.services.form4_backtest import signals
+from openinvest.services.form4_history import backfill_form4
+from tests.test_discovery_radar import submission
+
+DAY = date(2024, 1, 4)
+INDEXED = "2024-01-05T03:10:00Z"
+PUBLIC = "2024-01-04T18:00:00Z"
+
+
+def acc(n):
+    return f"0000000088-24-{n:06}"
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    monkeypatch.setattr(radar, "INVEST_ROOT", tmp_path / "home")
+    monkeypatch.delenv("INVEST_ADVISORY_MODE", raising=False)
+    monkeypatch.delenv("INVEST_API_BASE", raising=False)
+    monkeypatch.setattr(requests.Session, "get", lambda *a, **k: pytest.fail("测试不应联网"))
+
+
+@pytest.fixture
+def source(tmp_path):
+    q = tmp_path / "2024q1.zip"
+    with zipfile.ZipFile(q, "w") as z:
+        table = "ACCESSION_NUMBER\tFILING_DATE\tDOCUMENT_TYPE\tISSUERCIK\tISSUERTRADINGSYMBOL\n"
+        owners = "ACCESSION_NUMBER\tRPTOWNERCIK\tRPTOWNER_RELATIONSHIP\n"
+        trades = ("ACCESSION_NUMBER\tTRANS_DATE\tTRANS_CODE\tEQUITY_SWAP_INVOLVED\tTRANS_ACQUIRED_DISP_CD"
+                  "\tTRANS_PRICEPERSHARE\tTRANS_SHARES\n")
+        for i in range(1, 12):
+            kind = "4/A" if i == 3 else "4"
+            role = "Director,Officer" if i == 2 else "TenPercentOwner" if i == 4 else "Officer"
+            table += f"{acc(i)}\t04-JAN-2024\t{kind}\t88\tDEMO\n"
+            owners += f"{acc(i)}\t{i}\t{role}\n"
+            stamp = "05-JAN-2024" if i == 6 else "03-JAN-2024"
+            code = "M" if i == 7 else "P"
+            price = 0 if i == 8 else 10
+            direction = "D" if i == 9 else "A"
+            swap = "1" if i == 10 else "" if i == 11 else "false"
+            trades += f"{acc(i)}\t{stamp}\t{code}\t{swap}\t{direction}\t{price}\t20\n"
+        z.writestr("SUBMISSION.tsv", table)
+        z.writestr("REPORTINGOWNER.tsv", owners + f"{acc(5)}\t22\tDirector\n")
+        z.writestr("NONDERIV_TRANS.tsv", trades + f"{acc(2)}\t04-JAN-2024\tP\t0\tA\t5.5\t1\n")
+    raw = ("Description: Daily Index of EDGAR Dissemination Feed\nLast Data Received: Jan 4, 2024\n"
+           "CIK|Company Name|Form Type|Date Filed|File Name\n")
+    for i in (1, 2):
+        for cik in (88, i):
+            raw += f"{cik}|Company|4|20240104|edgar/data/{cik}/{acc(i)}.txt\n"
+    path = tmp_path / "2024-01-04.idx.gz"
+    path.write_bytes(gzip.compress(raw.encode()))
+    path.with_suffix(".json").write_text(json.dumps({
+        "date": "2024-01-04", "last_modified": INDEXED,
+        "sha256": hashlib.sha256(raw.encode()).hexdigest(),
+        "url": "https://www.sec.gov/Archives/edgar/daily-index/2024/QTR1/master.20240104.idx",
+    }))
+    return q
+
+
+def clocks(tmp_path, *pairs):
+    path = tmp_path / "times.jsonl"
+    path.write_text("".join(json.dumps({"accession": acc(n), "filed_at": t}) + "\n" for n, t in pairs))
+    return path
+
+
+def test_indexed_backfill_is_idempotent_and_requires_opt_in(tmp_path, source):
+    report = backfill_form4([source], DAY, DAY, index_dir=tmp_path)
+    assert report["status"] == "ok"
+    assert report["counts"]["original_filings"] == 10
+    assert report["counts"]["amendments_excluded"] == 1
+    assert report["counts"]["invalid_amount_rows"] == report["counts"]["invalid_trade_date_rows"] == 1
+    assert report["counts"]["indexed"] == report["inserted_filings"] == 2
+    assert backfill_form4([source], DAY, DAY, index_dir=tmp_path)["duplicate_filings"] == 2
+    assert radar.get_discovery_radar(as_of="2024-01-05T03:09:59Z")["candidates"] == []
+    row, = radar.get_discovery_radar(as_of=INDEXED)["candidates"]
+    assert row["reported_value"] == "405.5" and row["score"] == 2
+    assert all("indexed_at" in e and "filed_at" not in e for e in row["evidence"])
+    assert not signals(DAY, DAY)[0]
+    assert signals(DAY, DAY, allow_index_times=True)[0][0]["score"] == 2
+    assert not signals(DAY + timedelta(days=1), DAY + timedelta(days=2), allow_index_times=True)[0]
+
+
+def test_verified_times_missing_and_conflict(tmp_path, source):
+    report = backfill_form4([source], DAY, DAY, filed_times=clocks(tmp_path, (2, PUBLIC)))
+    assert report["status"] == "partial" and report["missing_time"] == 1
+    # 第二条时间冲突时，第一条即使已写入也须回滚。
+    with pytest.raises(ValueError, match="冲突"):
+        backfill_form4([source], DAY, DAY, index_dir=tmp_path)
+    assert not signals(DAY, DAY, allow_index_times=True)[0]
+    times = clocks(tmp_path, (1, PUBLIC), (2, PUBLIC))
+    backfill_form4([source], DAY, DAY, filed_times=times, index_dir=tmp_path)
+    assert signals(DAY, DAY)[0][0]["score"] == 2
+
+
+@pytest.mark.parametrize("stamp", ["2024-01-03T22:00:00Z", "2024-01-04", "2024-01-06T00:00:00Z"])
+def test_bad_clocks_do_not_write(tmp_path, source, stamp):
+    with pytest.raises(ValueError):
+        backfill_form4([source], DAY, DAY, index_dir=tmp_path, filed_times=clocks(tmp_path, (1, stamp)))
+    assert not radar._database().exists()
+
+
+@pytest.mark.parametrize("field", ["url", "date", "last_modified", "sha256", "listing_time"])
+def test_invalid_master_receipt(tmp_path, source, field):
+    path = tmp_path / "2024-01-04.idx.json"
+    data = json.loads(path.read_text())
+    data[field] = "invalid"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        backfill_form4([source], DAY, DAY, index_dir=tmp_path)
+    assert not radar._database().exists()
+
+
+def test_missing_source_and_duplicate_quarters(tmp_path, source):
+    with pytest.raises(ValueError):
+        backfill_form4([source], DAY, DAY)
+    with pytest.raises(ValueError):
+        backfill_form4([source] * 2, DAY, DAY, index_dir=tmp_path)
+    with pytest.raises(ValueError):
+        backfill_form4([source], DAY, DAY, filed_times=clocks(tmp_path, (1, PUBLIC), (1, PUBLIC)))
+    assert not radar._database().exists()
+
+
+def test_verified_clock_preceding_acceptance(tmp_path, source):
+    proof = tmp_path / "clocks.jsonl"
+    proof.write_text(json.dumps({"accession": acc(1), "filed_at": PUBLIC, "accepted_at": INDEXED}))
+    with pytest.raises(ValueError, match="接收时刻"):
+        backfill_form4([source], DAY, DAY, filed_times=proof)
+    assert not radar._database().exists()
+
+
+def test_inconsistent_receipt_never_becomes_verified(tmp_path, source):
+    backfill_form4([source], DAY, DAY, index_dir=tmp_path)
+    with closing(sqlite3.connect(radar._database())) as db, db:
+        db.execute("UPDATE form4_scans SET visible_at='2000-01-01'")
+    with pytest.raises(ValueError, match="回执"):
+        signals(DAY, DAY)
+
+
+def test_backfill_cli_partial(tmp_path, source, monkeypatch, capfd):
+    from openinvest import cli
+    times = clocks(tmp_path, (1, PUBLIC))
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "argv", [
+        "openinvest", "backfill-form4", str(source), "--start", str(DAY), "--end", str(DAY), "--filed-times", str(times),
+    ])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert json.loads(capfd.readouterr().out)["missing_examples"] == [acc(2)]
+
+
+def original(n, **fields):
+    data = submission(n, n, accepted="20240104124500", day="20240104", date=fields.pop("date", "2024-01-03"), **fields)
+    return data.replace(f"0000000088-26-{n:06}", acc(n)).encode()
+
+
+def test_raw_rechecks_zero_and_uses_unrounded_amount(tmp_path, source):
+    times = clocks(tmp_path, *((n, PUBLIC) for n in (1, 2, 6, 8)))
+    (tmp_path / (acc(1) + ".txt")).write_bytes(original(1, price=".4254", shares="50000"))
+    (tmp_path / (acc(2) + ".txt.gz")).write_bytes(gzip.compress(original(2, price="0")))
+    (tmp_path / (acc(6) + ".txt")).write_bytes(original(6, date="2024-01-05"))
+    (tmp_path / (acc(8) + ".txt.gz")).write_bytes(gzip.compress(original(8, price=".002", shares="250000")))
+    opts = {"filed_times": times, "filings_dir": tmp_path}
+    report = backfill_form4([source], DAY, DAY, **opts)
+    assert report["status"] == "ok" and report["purchase_candidates"] == 4
+    assert report["inserted_filings"] == report["eligible_filings"] == 2
+    assert report["counts"]["recovered_from_originals"] == report["counts"]["no_original_purchase"] == 1
+    assert report["excluded_future_examples"] == [acc(6)]
+    assert backfill_form4([source], DAY, DAY, **opts)["duplicate_filings"] == 2
+    row, = signals(DAY, DAY)[0]
+    assert row["reported_value"] == "21770.0000"
+    assert [t["filed_at"] for t in row["evidence"]] == ["2024-01-04T18:00:00.000000+00:00"] * 2
+    with closing(sqlite3.connect(radar._database())) as db:
+        assert db.execute("SELECT DISTINCT accepted_at FROM form4_scans").fetchall() == [("2024-01-04T17:45:00+00:00",)]
+
+
+def test_missing_original_never_falls_back_to_quarter(tmp_path, source):
+    (tmp_path / (acc(1) + ".txt")).write_bytes(original(1))
+    report = backfill_form4([source], DAY, DAY, index_dir=tmp_path, filings_dir=tmp_path)
+    assert report["status"] == "partial" and report["missing_original_examples"] == [acc(2)]
+    assert report["missing_time"] == 2 and report["inserted_filings"] == 1
+    assert not signals(DAY, DAY, allow_index_times=True)[0]
+
+
+@pytest.mark.parametrize("mode", ["wrong_number", "wrong_symbol", "broken_gzip", "two_files", "before_accepted"])
+def test_bad_original_aborts_the_whole_batch(tmp_path, source, mode):
+    (tmp_path / (acc(1) + ".txt")).write_bytes(original(1))
+    path = tmp_path / (acc(2) + ".txt")
+    if mode == "wrong_number":
+        path.write_bytes(original(1))
+    elif mode == "wrong_symbol":
+        path.write_bytes(original(2, symbol="OTHER"))
+    elif mode == "broken_gzip":
+        path.with_suffix(".txt.gz").write_bytes(gzip.compress(original(2))[:-1])
+    else:
+        path.write_bytes(original(2))
+        if mode == "two_files":
+            path.with_suffix(".txt.gz").write_bytes(gzip.compress(original(2)))
+    stamp = "2024-01-04T17:44:59Z" if mode == "before_accepted" else PUBLIC
+    with pytest.raises(ValueError, match="原件校验失败"):
+        backfill_form4([source], DAY, DAY, filed_times=clocks(tmp_path, (1, PUBLIC), (2, stamp)), filings_dir=tmp_path)
+    assert not radar._database().exists()

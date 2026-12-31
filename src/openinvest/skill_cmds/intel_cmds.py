@@ -5,6 +5,7 @@ import argparse
 import shutil
 import sqlite3
 import sys
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict
 
@@ -21,7 +22,8 @@ from openinvest.services.radar_adapter import _discover_db_files, build_radar_br
 from openinvest.skill_cmds._helpers import _print_json
 from openinvest.utils.advisory import is_advisory_mode
 
-__all__ = ["cmd_kb", "cmd_radar", "cmd_discover_supply_chain", "cmd_import_form4", "cmd_discovery_radar", "cmd_scan_form4"]
+__all__ = ["cmd_kb", "cmd_radar", "cmd_discover_supply_chain", "cmd_import_form4", "cmd_discovery_radar",
+           "cmd_scan_form4", "cmd_backfill_form4", "cmd_backtest_form4"]
 
 
 def _fail(msg: str) -> None:
@@ -197,6 +199,53 @@ def cmd_scan_form4(args: argparse.Namespace) -> None:
     _print_json(result)
     if result["status"] == "partial":
         sys.exit(2)
+
+
+def cmd_backfill_form4(args: argparse.Namespace) -> None:
+    """仅由本机明确传入文件路径，不在远程或咨询模式中读取。"""
+    if is_advisory_mode():
+        _fail("backfill-form4 is blocked in advisory mode")
+    from openinvest.services.form4_history import backfill_form4
+
+    try:
+        report = backfill_form4(
+            [Path(name) for name in args.quarters], date.fromisoformat(args.start), date.fromisoformat(args.end),
+            index_dir=Path(args.index_dir) if args.index_dir else None,
+            filed_times=Path(args.filed_times) if args.filed_times else None,
+            filings_dir=Path(args.filings_dir) if args.filings_dir else None,
+        )
+        _print_json(report)
+        if report["status"] == "partial":
+            sys.exit(2)
+    except ValueError as exc:
+        _fail(str(exc))
+    except (OSError, sqlite3.Error):
+        _fail("无法读取季度文件、时间依据或写入本地数据库")
+
+
+def cmd_backtest_form4(args: argparse.Namespace) -> None:
+    """历史回放不读取账本，不请求当前市值。"""
+    if is_advisory_mode():
+        _fail("backtest-form4 is blocked in advisory mode")
+    from openinvest.services.form4_backtest import backtest_form4
+    from openinvest.services.form4_market import MIN_CAP, MAX_CAP
+
+    try:
+        if args.all_caps and (args.min_cap_usd is not None or args.max_cap_usd is not None):
+            _fail("不筛选市值时不能指定上下限")
+        _print_json(backtest_form4(
+            date.fromisoformat(args.start), date.fromisoformat(args.end), date.fromisoformat(args.as_of),
+            sessions=Path(args.sessions), prices=Path(args.prices), benchmark=args.benchmark,
+            caps=Path(args.caps) if args.caps else None, all_caps=args.all_caps,
+            min_cap_usd=MIN_CAP if args.min_cap_usd is None else args.min_cap_usd,
+            max_cap_usd=MAX_CAP if args.max_cap_usd is None else args.max_cap_usd,
+            allow_index_times=args.allow_index_times, details=args.details,
+            min_score=args.min_score, window_days=args.window_days,
+        ))
+    except ValueError as exc:
+        _fail(str(exc))
+    except (OSError, sqlite3.Error):
+        _fail("无法读取行情、交易日历、市值文件或历史申报库")
 
 
 def cmd_discovery_radar(args: argparse.Namespace) -> None:
