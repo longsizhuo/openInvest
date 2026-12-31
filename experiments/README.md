@@ -25,7 +25,8 @@
 ```
 train_config.py                              ← 训练参数空间（单一可信源）⭐
 optuna_final_summary.json                    ← 2026-05-11 第一轮 30-trial 完整结果
-dspy_trainset_v1_2024_05_to_11.json          ← 66 样本，给 DSPy 用
+archive_dspy/                                ← 历史训练集、评估报告与优化结果
+└── dspy_trainset_v1_2024_05_to_11.json      ← 66 条已冻结的样本，供历史复盘读取
 prompt_variants/
 ├── cio_baseline_v0.py                       ← v0 (100% HOLD 复读机) 原版
 └── cio_v1_cash_opportunity_cost.py          ← v1 (现金机会成本规则) 改后
