@@ -378,7 +378,9 @@ def cmd_init(args: argparse.Namespace) -> None:
     _ca = profile.get("current_assets") or {}
     _reported = {ccy: _ca[key] for ccy, key in (("CNY", "cash_cny"), ("AUD", "aud_cash"))
                  if _ca.get(key) is not None}
-    if holdings_v2 or (args.force and _portfolio_fresh and _reported):
+    if holdings_v2 or (_portfolio_fresh and _reported and (
+        args.force or (not _memory_existed and any(v in (0, "0") for v in _reported.values()))
+    )):
         _parsed_cash = holdings_v2.get("cash") or {}
         if isinstance(_parsed_cash, dict):
             if _direct:
@@ -393,6 +395,7 @@ def cmd_init(args: argparse.Namespace) -> None:
             rows = holdings_v2.get("holdings") or []
             cash = holdings_v2.get("cash") or {}
             if not _direct:
+                currency_keys(cash)
                 cash = {k: v for k, v in cash.items() if k in _reported or float(v) != 0}
             _rejected, _holdings_count, _v2_written = _write_v2_portfolio(
                 cash, rows, fresh=_portfolio_fresh, expected=_expected,

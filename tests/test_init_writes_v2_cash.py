@@ -556,3 +556,22 @@ def test_force_model_placeholder_cannot_erase_balance(tmp_path, fake_llm, monkey
     cleared = _json(_run_init(tmp_path, explicit, "--force"))
     assert cleared["cash_recorded"] == {"CNY": 0}
     assert PortfolioManager(store).cash_amount("AUD") == 800
+
+
+
+def test_first_zero_cash_is_explicit_in_receipt(tmp_path):
+    data = {"profile": {"name": "T", "current_assets": {"cash_cny": 0}}}
+    reply = _json(_run_init(tmp_path, data))
+    assert reply["cash_recorded"] == {"CNY": 0}
+    assert "现金没录上" not in reply["next_step"]
+
+
+def test_init_rejects_boolean_cash_when_ledger_exists():
+    from openinvest.skill_cmds.lifecycle_cmds import _write_v2_portfolio
+
+    store = MemoryStore()
+    store.write("portfolio", "state", {"schema_version": 2, "cash": {"CNY": 100}, "holdings": []}, "")
+    before = store.path_of("portfolio").read_bytes()
+    with pytest.raises(ValueError, match="CNY"):
+        _write_v2_portfolio({"CNY": False}, [], fresh=True)
+    assert store.path_of("portfolio").read_bytes() == before

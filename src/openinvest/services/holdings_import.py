@@ -348,13 +348,27 @@ def _apply_gold_booking(holding: Dict[str, Any]) -> None:
                                 None, existing=True) or {})
 
 
+class CashImportError(ValueError):
+    """Invalid or ambiguous currency data; safe to present as a rejected import."""
+
+
 def currency_keys(cash: dict[str, Any]) -> dict[str, str]:
     """Match legacy currency aliases without collapsing distinct stored balances."""
+    if not isinstance(cash, dict):
+        raise CashImportError("现金应按币种提供。")
     keys = {}
-    for key in cash:
+    for key, amount in cash.items():
         currency = str(key).strip().upper()
         if not currency or currency in keys:
-            raise ValueError(f"现金币种为空或重复，无法安全合并 {currency}")
+            raise CashImportError(f"现金币种为空或重复，无法安全合并 {currency}")
+        if isinstance(amount, bool):
+            raise CashImportError(f"{currency} 现金不能使用布尔值。")
+        try:
+            value = float(amount)
+        except (TypeError, ValueError, OverflowError):
+            raise CashImportError(f"{currency} 现金金额无效。") from None
+        if not math.isfinite(value):
+            raise CashImportError(f"{currency} 现金金额无效。")
         keys[currency] = key
     return keys
 
@@ -406,7 +420,9 @@ def _plan_import(
             amount = round(float(amt or 0), 2)
             if amount == 0 and (rejected or zero_conflicts):
                 continue
-            cash[key] = amount
+            if key != c:
+                del cash[key]  # Only replace the alias when filling its zero balance.
+            cash[c] = amount
             cash_set[c] = amount
 
     summary: Dict[str, Any] = {

@@ -58,7 +58,7 @@ def import_holdings(
     已存在的 symbol / 已有余额的币种跳过并在 summary 里报告，绝不覆盖真实数据（重复导入幂等）。
     需要后端配 LLM key（无 key → 400）。等价 CLI `run.sh import`。
     """
-    from openinvest.services.holdings_import import HoldingsConsentRequired, commit_parsed, parse_holdings
+    from openinvest.services.holdings_import import CashImportError, HoldingsConsentRequired, commit_parsed, parse_holdings
 
     try:
         parsed = parse_holdings(body.content, allow_llm_origin=body.allow_llm_origin)
@@ -69,7 +69,10 @@ def import_holdings(
     except Exception as e:  # noqa: BLE001  LLM 调用/解析失败
         raise HTTPException(status_code=502, detail=f"LLM 解析失败: {e}")
 
-    summary = commit_parsed(pm, parsed) if body.commit else None
+    try:
+        summary = commit_parsed(pm, parsed) if body.commit else None
+    except CashImportError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     committed = summary is not None and summary.get("status") != "validation_failed"
     return HoldingsImportResponse(parsed=parsed, committed=committed, summary=summary)
 

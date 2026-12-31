@@ -313,3 +313,20 @@ def test_import_matches_old_currency_alias_without_rewriting_debt():
     ambiguous = FakePM({"cash": {"aud": -100, "AUD": 5}, "holdings": []})
     with pytest.raises(ValueError, match="AUD"):
         commit_parsed(ambiguous, {"cash": {"AUD": 5}})
+
+
+
+def test_fill_zero_cash_alias_is_visible_after_reload_and_deposit():
+    from openinvest.core.memory_store import MemoryStore
+    from openinvest.core.portfolio_manager import PortfolioManager
+
+    store = MemoryStore()
+    store.write("user", "user", {"display_name": "T"}, "")
+    store.write("strategy", "strategy", {"target_assets": []}, "")
+    store.write("portfolio", "state", {"schema_version": 2, "cash": {" aud ": 0, "EUR": 2}, "holdings": []}, "")
+    result = commit_parsed(PortfolioManager(store), {"cash": {"AUD": 5}}, idempotency_key="cash-alias")
+    assert result["cash_set"] == {"AUD": 5}
+    pm = PortfolioManager(store)
+    assert pm.cash_amount("AUD") == 5 and pm.cash == {"AUD": 5, "EUR": 2}
+    pm.deposit_cash("AUD", 1, idempotency_key="after-fill")
+    assert PortfolioManager(store).cash == {"AUD": 6, "EUR": 2}
