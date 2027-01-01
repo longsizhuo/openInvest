@@ -815,6 +815,36 @@ def archived_master(archive, folder, **changes):
     return path
 
 
+@pytest.mark.parametrize("extra", [
+    '"market_cap_usd":15000000000', '"observed_at":"2025-12-25T21:00:00Z"',
+    '"issuer_cik":"19"', '"currency":"CAD"', '"symbol":"DEMO"',
+])
+def test_unique_json_cap_fields_roll_back_the_batch(tmp_path, extra):
+    path = tmp_path / "caps.jsonl"
+    first = json.dumps(cap(observed_at=AT))
+    path.write_text(first + "\n{" + extra + "," + json.dumps(cap())[1:], encoding="utf-8")
+    with pytest.raises(ValueError, match="第 2 行"):
+        market.import_caps(path)
+    with closing(sqlite3.connect(radar._database())) as db:
+        assert db.execute("SELECT COUNT(*) FROM form4_caps").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("location", ["clock", "last_modified", "sha256", "url"])
+def test_unique_json_index_and_clock_fields_checked_before_caps(archive, tmp_path, location):
+    # 冲突字段在同一行的前面，后面的看似正确值不能替它通过核对。
+    if location == "clock":
+        path, field = archive["filed_times"], "filed_at"
+    else:
+        archive["index_archive"] = archived_master(archive, tmp_path)
+        del archive["index"]
+        path, field = archive["index_archive"].with_suffix(".json"), location
+    content = path.read_text(encoding="utf-8")
+    path.write_text('{"' + field + '":"bad",' + content[1:], encoding="utf-8")
+    with pytest.raises(ValueError, match="重复|唯一"):
+        scan.scan_form4(DAY, **archive, caps=jsonl(tmp_path / "caps", cap()))
+    assert not radar._database().exists()
+
+
 @pytest.mark.parametrize("archived", [False, True])
 @pytest.mark.parametrize("received", ["2025-12-23T21:10:01Z", "2025-12-23", None])
 def test_invalid_declared_acceptance_precedes_cap_import(archive, tmp_path, received, archived):

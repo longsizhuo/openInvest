@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import csv
-import json
 import re
 import zipfile
 import zlib
@@ -135,7 +134,7 @@ def _clocks(records: dict, start: date, index_dir: Path | None, filed_times: Pat
             for line in iter(lambda: stream.readline(4097), b""):
                 if len(line) > 4096:
                     raise ValueError("单行公开时间记录过长")
-                row = json.loads(line)
+                row = radar._json_object(line)
                 key, proof = row["accession"], radar._PublicTime.read(row)
                 stamp = proof.filed_at
                 if not _ACCESSION.fullmatch(key) or key in seen:

@@ -95,6 +95,16 @@ def clocks(tmp_path, *pairs):
     return path
 
 
+@pytest.mark.parametrize("extra", ['"filed_at":"2024-01-06T00:00:00Z"', '"accession":"bad"'])
+def test_unique_json_quarter_clocks_checked_before_import(tmp_path, source, extra):
+    path = clocks(tmp_path, (1, PUBLIC), (2, PUBLIC))
+    first, second = path.read_text(encoding="utf-8").splitlines()
+    path.write_text(first + "\n{" + extra + "," + second[1:], encoding="utf-8")
+    with pytest.raises(ValueError, match="重复"):
+        backfill_form4([source], DAY, DAY, index_dir=tmp_path, filed_times=path)
+    assert not radar._database().exists()
+
+
 def test_indexed_backfill_is_idempotent_and_requires_opt_in(tmp_path, source):
     report = backfill_form4([source], DAY, DAY, index_dir=tmp_path)
     assert report["status"] == "ok"

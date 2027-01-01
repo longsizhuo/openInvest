@@ -1,7 +1,6 @@
 """发现雷达的美元市值快照。联网更新是显式操作，历史查询不触发补价。"""
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 from collections import Counter
@@ -77,9 +76,9 @@ def read_caps(path: Path):
             try:
                 if len(line) > 4096:
                     raise ValueError("行过长")
-                yield _snapshot(json.loads(line))
+                yield _snapshot(radar._json_object(line))
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
-                raise ValueError(f"第 {n} 行市值快照无效，请核对币种、来源、时点和金额") from exc
+                raise ValueError(f"第 {n} 行市值快照无效，请核对字段名是否重复以及币种、来源、时点和金额是否有效") from exc
 
 
 def import_caps(path: Path) -> int:

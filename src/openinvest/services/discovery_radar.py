@@ -52,6 +52,20 @@ class _Receipt(NamedTuple):
                 and (not self.accepted_at or not other.accepted_at or self.accepted_at == other.accepted_at))
 
 
+def _json_object(raw: str | bytes) -> dict:
+    """保留键值对直到核对完字段名。重复的时间或金额不能静默采用末值。"""
+    def unique(pairs: list[tuple[str, object]]) -> dict:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("同一 JSON 对象的字段名重复")
+        return fields
+
+    record = json.loads(raw, object_pairs_hook=unique)
+    if not isinstance(record, dict):
+        raise ValueError("需要 JSON 对象")
+    return record
+
+
 def _instant(value: str) -> datetime:
     if not isinstance(value, str) or not re.fullmatch(
         r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))", value
@@ -343,12 +357,12 @@ def _json_records(stream):
         if len(line) > MAX_LINE:
             raise ValueError(f"第 {line_no} 行超过 2 MiB")
         try:
-            record = json.loads(line)
+            record = _json_object(line)
             proof = _PublicTime.read(record)
             issuer, rows = _parse(record, accepted=proof.accepted_at)
             stamp = proof.filed_at.isoformat(timespec="microseconds")
         except (ValueError, TypeError, OverflowError, RecursionError, etree.XMLSyntaxError) as exc:
-            raise ValueError(f"第 {line_no} 行的申报无效，请核对编号、时间和 XML") from exc
+            raise ValueError(f"第 {line_no} 行的申报无效，请核对字段名是否重复以及编号、时间和 XML 是否有效") from exc
         yield _Receipt(record["accession"], "", issuer, stamp, "verified", "",
                        "eligible" if rows else "excluded"), rows, proof.accepted_at
 

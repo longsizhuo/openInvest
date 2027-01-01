@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import json
 import re
 import sqlite3
 import zlib
@@ -65,10 +64,10 @@ def read_index(path: Path) -> tuple[date, datetime, bytes]:
     if path.name != f"{day}.idx.gz":
         raise ValueError("请使用 YYYY-MM-DD.idx.gz 日索引归档")
     try:
-        info = json.loads(_read(path.with_suffix(".json"), 64 * 1024).decode("utf-8"))
+        info = radar._json_object(_read(path.with_suffix(".json"), 64 * 1024).decode("utf-8"))
     except RecursionError as exc:
         raise ValueError("日索引元数据嵌套过深") from exc
-    if not isinstance(info, dict) or not {"date", "url", "sha256", "last_modified"} <= info.keys():
+    if not {"date", "url", "sha256", "last_modified"} <= info.keys():
         raise ValueError("日索引元数据缺少日期、来源、摘要或修改时间")
     stamp = radar._instant(info["last_modified"])
     if "listing_time" in info or "listing_timezone" in info:
@@ -169,7 +168,7 @@ def _verified_times(path: Path | None, entries: dict) -> dict[str, radar._Public
     result = {}
     try:
         for line in _read(path, _INDEX_LIMIT).splitlines():
-            row = json.loads(line)
+            row = radar._json_object(line)
             accession = row["accession"]
             proof = radar._PublicTime.read(row)
             if accession not in entries or accession in result:
@@ -178,7 +177,7 @@ def _verified_times(path: Path | None, entries: dict) -> dict[str, radar._Public
                 raise ValueError("公开时间早于申报日")
             result[accession] = proof
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
-        raise ValueError("请核对公开时间表的唯一编号、时区、申报日及接收时刻") from exc
+        raise ValueError("请核对公开时间表的字段名和申报编号是否唯一，以及时区、申报日和接收时刻是否有效") from exc
     return result
 
 

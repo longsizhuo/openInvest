@@ -63,6 +63,27 @@ def test_json_declared_acceptance_rejects_bad_order_and_rolls_back(received):
         assert db.execute("SELECT COUNT(*) FROM discovery_candidates").fetchone() == (0,)
 
 
+@pytest.mark.parametrize("extra", [
+    '"filed_at":"2026-12-31T22:00:00Z"', r'"filed\u005fat":"2026-12-29T21:00:00Z"',
+    '"accepted_at":"2026-12-31T22:00:00Z"', '"xml":"invalid"', '"accession":"bad"',
+])
+def test_unique_json_filing_fields_are_required_for_verified_time(extra):
+    # 普通 JSON 解码只留下末值，既可能把披露日提前，也可能抹掉与原件冲突的接收时间。
+    record = {**filing(2, 2), "accepted_at": STAMP}
+    path = radar.INVEST_ROOT / "records.jsonl"
+    path.write_text(json.dumps(filing()) + "\n{" + extra + "," + json.dumps(record)[1:], encoding="utf-8")
+    with pytest.raises(ValueError, match="第 2 行"):
+        radar.import_form4(path)
+    with closing(sqlite3.connect(radar._database())) as db:
+        for table in ("form4_scans", "discovery_candidates"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+
+
+def test_unique_json_allows_same_key_in_separate_objects():
+    info = {"source": "audit", "note": {"source": "nested"}}
+    assert load({**filing(), **info}, {**filing(2, 2), **info})["inserted_filings"] == 2
+
+
 def test_json_declared_acceptance_is_not_an_original_header():
     source = {**filing(), "accepted_at": "2026-12-30T16:00:00-05:00"}
     assert load(source)["inserted_filings"] == 1
