@@ -131,8 +131,20 @@ def test_no_key_or_unmapped_symbol_never_calls(yf_down, monkeypatch):
     assert ef.get_history_data("AAPL").empty and saved == []
 
 
-def test_deep_history_increments_and_refetches_on_basis_shift(yf_down, key, monkeypatch):
+@pytest.mark.parametrize(("today", "full_start"), [
+    ("2026-06-27", "2024-06-27"),
+    ("2027-01-01", "2025-01-01"),
+    ("2028-02-29", "2026-03-01"),
+])
+def test_deep_history_increments_and_refetches_on_basis_shift(yf_down, key, monkeypatch, today, full_start):
     """库里够深 → 只拉最后一根往前 7 天；重叠日整体偏移 >1%（分红后全历史重算）→ 改拉 2 年重写。"""
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = cls.fromisoformat(today + "T12:00:00+00:00")
+            return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
+
+    monkeypatch.setattr(ef, "datetime", FixedDatetime)
     preset = {d.strftime("%Y-%m-%d"): 1300.0 for d in pd.bdate_range(end="2026-06-26", periods=300)}
     saved, calls = [], []
     _fake_store(monkeypatch, saved, preset)
@@ -140,8 +152,7 @@ def test_deep_history_increments_and_refetches_on_basis_shift(yf_down, key, monk
 
     ef.get_history_data("600519.SS")
 
-    assert calls[0][1]["startDate"] == "2026-06-19"
-    assert len(calls) == 2 and calls[1][1]["startDate"] < "2025-01-01"
+    assert [args["startDate"] for _, args in calls] == ["2026-06-19", full_start]
 
 
 def test_prices_cache_by_start_and_utc_day_keeps_source_metadata(key, monkeypatch):
