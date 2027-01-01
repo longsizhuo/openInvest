@@ -8,8 +8,9 @@ from collections.abc import Callable, Iterable
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
-from typing import NamedTuple
+from typing import BinaryIO, NamedTuple
 from zoneinfo import ZoneInfo
 
 from lxml import etree
@@ -50,6 +51,18 @@ class _Receipt(NamedTuple):
                 and self.outcome == other.outcome
                 and (not self.filing_day or not other.filing_day or self.filing_day == other.filing_day)
                 and (not self.accepted_at or not other.accepted_at or self.accepted_at == other.accepted_at))
+
+
+def _read_bounded(stream: BinaryIO, size: int) -> bytes:
+    """分块读取至多 size 字节。调用方多取一字节判断超限，短读时仍须核对后续数据和 gzip 尾部。"""
+    # 原件通常很小。直接按文件上限读取会让 gzip 在解压前就预分配数 MiB 缓冲区。
+    data = BytesIO()
+    while data.tell() < size:
+        part = stream.read(min(64 * 1024, size - data.tell()))
+        if not part:
+            break
+        data.write(part)
+    return data.getvalue()
 
 
 def _json_object(raw: str | bytes) -> dict:
@@ -366,7 +379,7 @@ def import_edgar_form4(filed_at: str | None, *, path: Path | None = None,
         payload = fetch_sec_submission(*from_sec, max_bytes=MAX_SUBMISSION)
     elif path is not None and from_sec is None:
         with path.open("rb") as stream:
-            payload = stream.read(MAX_SUBMISSION + 1)
+            payload = _read_bounded(stream, MAX_SUBMISSION + 1)
     else:
         raise ValueError("需要且只能选择一个 EDGAR 输入源")
     record, rows, accepted, issuer = _edgar_record(payload, filed, from_sec)

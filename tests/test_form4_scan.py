@@ -816,6 +816,76 @@ def archived_master(archive, folder, **changes):
     return path
 
 
+@pytest.mark.parametrize("index", [False, True])
+def test_bounded_gzip_does_not_reserve_the_file_limit(archive, tmp_path, monkeypatch, index):
+    # 即便只有一小段内容，向 gzip 索取整个上限也会按上限分配解压缓冲区。
+    master = archived_master(archive, tmp_path)
+    raw = body(4).encode()
+    (tmp_path / (accession(4) + ".txt.gz")).write_bytes(gzip.compress(raw))
+    read = gzip.GzipFile.read
+    sizes = []
+
+    def tracked(stream, size=-1):
+        sizes.append(size)
+        return read(stream, size)
+
+    monkeypatch.setattr(gzip.GzipFile, "read", tracked)
+    if index:
+        assert scan.read_index(master)[2].endswith(archive["index"].read_bytes())
+    else:
+        assert scan.read_submission(tmp_path, accession(4)) == raw
+    assert sizes and all(0 < n <= 64 * 1024 for n in sizes)
+
+
+@pytest.mark.parametrize("suffix", ["exact", "excess", "checksum", "truncated"])
+def test_bounded_gzip_checks_last_byte_and_members(tmp_path, monkeypatch, suffix):
+    # 两段拼接后刚好到上限，仍须尝试再读一字节以核对尾部与后续成员。
+    payload = b"x" * (128 * 1024)
+    monkeypatch.setattr(radar, "MAX_SUBMISSION", len(payload))
+    path = tmp_path / (accession(1) + ".txt.gz")
+    data = gzip.compress(payload[:100]) + gzip.compress(payload[100:])
+    if suffix == "excess":
+        data += gzip.compress(b"!")
+    elif suffix == "checksum":
+        data = data[:-8] + bytes([data[-8] ^ 1]) + data[-7:]
+    elif suffix == "truncated":
+        data = data[:-1]
+    path.write_bytes(data)
+    if suffix == "exact":
+        assert scan.read_submission(tmp_path, accession(1)) == payload
+    else:
+        with pytest.raises(ValueError, match="超过" if suffix == "excess" else "损坏"):
+            scan.read_submission(tmp_path, accession(1))
+
+
+@pytest.mark.parametrize("mode", ["scan", "import"])
+def test_bounded_plain_short_reads_do_not_truncate_an_original(tmp_path, monkeypatch, mode):
+    from io import BytesIO
+
+    path = tmp_path / (accession(1) + ".txt")
+    original = body(1).encode()
+    path.write_bytes(original)
+    real_open = type(path).open
+    requested = []
+
+    class PartialFile(BytesIO):
+        def read(self, size=-1):
+            requested.append(size)
+            return super().read(min(size, 127))
+
+    def short_file(current, *args, **kwargs):
+        if current == path:
+            return PartialFile(original)
+        return real_open(current, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), "open", short_file)
+    if mode == "import":
+        assert radar.import_edgar_form4(AT, path=path)["inserted_filings"] == 1
+    else:
+        assert scan.read_submission(tmp_path, accession(1)) == original
+    assert requested and all(0 < n <= 64 * 1024 for n in requested)
+
+
 @pytest.mark.parametrize("extra", [
     '"market_cap_usd":15000000000', '"observed_at":"2025-12-25T21:00:00Z"',
     '"issuer_cik":"19"', '"currency":"CAD"', '"symbol":"DEMO"',

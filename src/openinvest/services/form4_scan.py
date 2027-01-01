@@ -32,7 +32,7 @@ class Filing:
 
 def _read(path: Path, limit: int) -> bytes:
     with path.open("rb") as stream:
-        content = stream.read(limit + 1)
+        content = radar._read_bounded(stream, limit + 1)
     if len(content) > limit:
         raise ValueError("文件超出大小限制")
     return content
@@ -50,7 +50,7 @@ def read_submission(folder: Path, accession: str) -> bytes | None:
         return None
     try:
         with gzip.open(zipped, "rb") as raw:
-            payload = raw.read(radar.MAX_SUBMISSION + 1)
+            payload = radar._read_bounded(raw, radar.MAX_SUBMISSION + 1)
     except (gzip.BadGzipFile, zlib.error, EOFError) as exc:
         raise ValueError("申报原件 gzip 归档损坏") from exc
     if len(payload) > radar.MAX_SUBMISSION:
@@ -84,7 +84,7 @@ def read_index(path: Path) -> tuple[date, datetime, bytes]:
            f"QTR{(day.month - 1) // 3 + 1}/master.{day:%Y%m%d}.idx")
     try:
         with gzip.open(path) as raw:
-            data = raw.read(_INDEX_LIMIT + 1)
+            data = radar._read_bounded(raw, _INDEX_LIMIT + 1)
     except (gzip.BadGzipFile, zlib.error, EOFError) as exc:
         raise ValueError("日索引 gzip 归档损坏") from exc
     if (len(data) > _INDEX_LIMIT or info["date"] != day.isoformat() or info["url"] != url
