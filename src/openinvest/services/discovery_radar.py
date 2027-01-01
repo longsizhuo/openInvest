@@ -170,9 +170,9 @@ def _primary_xml(body: str, declared: str) -> str:
         if (not mark or len(kinds) != 1 or not text.strip().endswith("</DOCUMENT>")
                 or text.count("</DOCUMENT>") != 1):
             raise ValueError("EDGAR 文档类型或边界异常")
-        # 附件编号后可带扩展名和短说明，例如 EX-24.POA SIGNER。附件永远不解析为买入。
+        # 附件可带扩展名和短说明。部分授权书重复自身编号（EX-24.EX-24），不能因此放行其他未知类型。
         if kinds[0] == "GRAPHIC" or re.fullmatch(
-            r"EX-[0-9]+(?:\.[A-Za-z0-9]{1,12})?(?:[ \t]+[^<>\r\n]{1,80})?", kinds[0],
+            r"(?P<exhibit>EX-[0-9]+)(?:\.(?:[A-Za-z0-9]{1,12}|(?P=exhibit)))?(?:[ \t]+[^<>\r\n]{1,80})?", kinds[0],
         ):
             continue
         if kinds[0] != "4" or primary is not None:

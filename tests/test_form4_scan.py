@@ -592,7 +592,7 @@ def test_invalid_date_or_identity_still_requires_retry(archive, tmp_path, bad):
 
 
 @pytest.mark.parametrize("attachment", [
-    "EX-24", "EX-24.1", "EX-24.TXT", "EX-24.HTM", "EX-24.POA", "EX-24.POA SIGNER", "GRAPHIC",
+    "EX-24", "EX-24.1", "EX-24.TXT", "EX-24.HTM", "EX-24.POA", "EX-24.POA SIGNER", "EX-24.EX-24", "GRAPHIC",
 ])
 def test_attachment_is_not_an_extra_purchase(attachment, archive, tmp_path):
     # 真实申报可能带授权书和图片。即使附件里出现另一段 XML，也只能计算主文档。
@@ -607,6 +607,30 @@ def test_attachment_is_not_an_extra_purchase(attachment, archive, tmp_path):
     file.write_text(raw.replace("<TYPE>" + attachment, "<TYPE>4"), encoding="utf-8")
     with pytest.raises(ValueError, match="唯一"):
         radar.import_edgar_form4(AT, path=file)
+
+
+def test_repeated_exhibit_type_does_not_block_excluded_receipt(archive, tmp_path):
+    # 有的申报仅含 F 类交易，授权书的扩展名重复类型编号，另带两幅图片。
+    raw = body(1, "F").replace("COUNT:\t1", "COUNT:\t4")
+    extra = "".join(f"<DOCUMENT>\n<TYPE>{kind}\n<TEXT>\nunused\n</TEXT>\n</DOCUMENT>\n"
+                    for kind in ("EX-24.EX-24", "GRAPHIC", "GRAPHIC"))
+    raw = raw.replace("</SEC-DOCUMENT>", extra + "</SEC-DOCUMENT>")
+    path = tmp_path / (accession(1) + ".txt")
+    path.write_text(raw, encoding="utf-8")
+    result = scan.scan_form4(DAY, **archive)["collection"]
+    assert result["remaining"] == 0 and result["inserted"] == 1 and result["no_purchase"] == 2
+    assert not radar.get_discovery_radar(as_of=AT)["candidates"]
+    path.unlink()
+    assert scan.scan_form4(DAY, **archive)["collection"]["already_processed"] == 3
+
+
+@pytest.mark.parametrize("extra_kind", ["EX-24.EX-25", "EX-24.EX-24.1", "EX-24.-", "EX-24.4/A"])
+def test_unknown_hyphenated_attachment_types_are_rejected(extra_kind):
+    main = "<DOCUMENT>\n<TYPE>4\n<TEXT><XML><data/></XML></TEXT>\n</DOCUMENT>"
+    unknown = f"<DOCUMENT>\n<TYPE>{extra_kind}\n<TEXT>unused</TEXT>\n</DOCUMENT>"
+    assert radar._primary_xml(main, "1") == "<data/>"
+    with pytest.raises(ValueError, match="唯一"):
+        radar._primary_xml(main + unknown, "2")
 
 
 def test_large_graphic_in_daily_scan(archive, tmp_path):
