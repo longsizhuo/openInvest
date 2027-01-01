@@ -132,16 +132,17 @@ def test_no_key_or_unmapped_symbol_never_calls(yf_down, monkeypatch):
 
 
 @pytest.mark.parametrize(("today", "full_start"), [
-    (datetime(2026, 6, 27), "2024-06-27"),
-    (datetime(2027, 1, 1), "2025-01-01"),
-    (datetime(2028, 3, 1), "2026-03-02"),  # 跨过闰日，730 天与减两个日历年不同。
+    ("2026-06-27", "2024-06-27"),
+    ("2027-01-01", "2025-01-01"),
+    ("2028-02-29", "2026-03-01"),
 ])
 def test_deep_history_increments_and_refetches_on_basis_shift(yf_down, key, monkeypatch, today, full_start):
-    """先从最后一根日线往前补 7 天，复权基准变化时改为从测试当日回溯 730 天。"""
+    """库里够深 → 只拉最后一根往前 7 天；重叠日整体偏移 >1%（分红后全历史重算）→ 改拉 2 年重写。"""
     class FixedDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
-            return today.replace(tzinfo=tz)
+            instant = cls.fromisoformat(today + "T12:00:00+00:00")
+            return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
 
     monkeypatch.setattr(ef, "datetime", FixedDatetime)
     preset = {d.strftime("%Y-%m-%d"): 1300.0 for d in pd.bdate_range(end="2026-06-26", periods=300)}
