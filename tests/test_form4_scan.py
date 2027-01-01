@@ -210,6 +210,71 @@ def test_live_cap_quotes_require_matching_current_cik(monkeypatch, tmp_path):
     assert radar.get_discovery_radar()["status"] == "no_data"
 
 
+@pytest.mark.parametrize(("failure", "stop"), [
+    ("provider", "rate_limited"), (429, "rate_limited"), (403, "access_denied"),
+    (503, None), ("unavailable", None),
+])
+def test_live_cap_rate_limit_keeps_prior_caps_and_stops_new_requests(monkeypatch, tmp_path, failure, stop):
+    import yfinance
+    from yfinance.exceptions import YFRateLimitError
+
+    cache = sec.MarketCache(path=tmp_path / "q.db")
+    monkeypatch.setattr(sec, "MarketCache", lambda: cache)
+    listing = {i: sec._Issuer(s, [s]) for i, s in ((81, "ALFA"), (82, "BETA"), (83, "GAMMA"))}
+    monkeypatch.setattr(market, "_live_directory", lambda: listing)
+    candidates = [{"issuer_cik": str(i), "symbol": s} for i, s in (
+        (81, "ALFA"), (82, "BETA"), (84, "DEMO"), (83, "GAMMA"), (85, None),
+    )]
+    calls = []
+
+    def quote(ticker):
+        symbol = ticker.ticker
+        calls.append(symbol)
+        if symbol == "BETA" and failure is not None:
+            if failure == "provider":
+                raise YFRateLimitError()
+            if failure == "unavailable":
+                raise OSError("临时断开")
+            response = requests.Response()
+            response.status_code = failure
+            raise requests.HTTPError("不应出现在回执中的原始响应", response=response)
+        return {"currency": "USD", "marketCap": 456_000_000, "symbol": symbol}
+
+    monkeypatch.setattr(yfinance.Ticker, "get_info", quote)
+    report = market.refresh_caps(candidates)
+    assert calls == (["ALFA", "BETA"] if stop else ["ALFA", "BETA", "GAMMA"])
+    assert report.get("stopped_on") == stop
+    assert report.get("skipped_after_stop", 0) == int(bool(stop))
+    assert report["received"] == report["inserted"] == (1 if stop else 2)
+    assert report["requested"] == report["received"] + report["unverified"] + report["unavailable"] == 5
+    assert report["unverified"] == 2 and "原始响应" not in str(report)
+    # 下一次显式刷新重新尝试，已经成功的快照取自缓存，不重复入库。
+    calls.clear()
+    failure = None
+    retried = market.refresh_caps(candidates)
+    assert calls == (["BETA", "GAMMA"] if stop else ["BETA"])
+    assert retried["received"] == 3 and retried["inserted"] == (2 if stop else 1)
+    assert "stopped_on" not in retried and "skipped_after_stop" not in retried
+
+
+def test_live_cap_stop_with_prior_snapshot_still_reports_partial(monkeypatch, archive, tmp_path):
+    as_of = archive.pop("as_of")
+    original = radar.get_discovery_radar
+    monkeypatch.setattr(radar, "get_discovery_radar", lambda **kw: original(**{**kw, "as_of": as_of}))
+    monkeypatch.setattr(market, "_live_directory", lambda: {88: sec._Issuer("Demo", ["DEMO"])})
+    monkeypatch.setattr(sec, "_market_quote", lambda *args: ({}, [
+        sec._error("market_cache", "read_failed"), sec._error("market", "rate_limited"),
+    ]))
+    market.import_caps(jsonl(tmp_path / "caps", cap()))
+    run = scan.scan_form4(DAY, **archive, refresh_caps=True)
+    assert run["collection"]["remaining"] == 0 and run["radar"]["market_cap_filter"]["matched"] == 1
+    assert run["status"] == "partial"
+    assert run["cap_import"] == {
+        "requested": 1, "received": 0, "inserted": 0, "unverified": 0, "unavailable": 1,
+        "stopped_on": "rate_limited", "skipped_after_stop": 0,
+    }
+
+
 def test_download_index_transport_and_rate_limit(monkeypatch):
     urls = []
     def fake(session, url, **kwargs):

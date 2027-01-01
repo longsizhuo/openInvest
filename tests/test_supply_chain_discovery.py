@@ -783,6 +783,24 @@ def test_market_quote_preserves_cache_read_error(sec, monkeypatch, quote_availab
     assert second_issue in result["errors"]
 
 
+def test_market_rate_limit_is_distinct_from_missing_quote(sec, monkeypatch):
+    from yfinance.exceptions import YFRateLimitError
+
+    responses, _ = sec
+    responses[discovery._EFTS_URL].append(_search_page(_hit(11)))
+    responses[discovery._TICKERS_URL].append(_directory((11, "OPT", "Optics Corp")))
+
+    def limited(_ticker):
+        raise YFRateLimitError()
+
+    monkeypatch.setattr(yfinance.Ticker, "get_info", limited)
+    result = discovery.discover_supply_chain(THEME, exclude_watchlist=False)
+    assert result["status"] == "degraded" and result["count"] == 1
+    assert result["candidates"][0]["liquidity_screen"] == "unknown"
+    assert discovery._error("market", "rate_limited", symbol="OPT") in result["errors"]
+    assert not any(err["code"] == "quote_unavailable" for err in result["errors"])
+
+
 def test_malformed_market_provider_response_does_not_lose_candidate(sec, monkeypatch):
     responses, _ = sec
     responses[discovery._EFTS_URL].append(_search_page(_hit(11)))

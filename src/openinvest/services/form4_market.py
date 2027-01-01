@@ -163,11 +163,22 @@ def refresh_caps(candidates: list[dict]) -> dict:
         if not listing or ticker not in listing.symbols:
             report["unverified"] += 1
             continue
+        # 本轮遇到行情限流或拒绝后不再发起报价。保留之前的快照，继续核对其他代码的归属。
+        if "stopped_on" in report:
+            report["unavailable"] += 1
+            report["skipped_after_stop"] += 1
+            continue
         deadline = monotonic() + 12.0
         now = datetime.now(UTC)
         try:
             task = sec._submit(sec._market_quote, ticker, now, True, deadline)
-            quote, _ = sec._result(task, deadline, "market")
+            quote, issues = sec._result(task, deadline, "market")
+            reason = next((e["code"] for e in issues if e["source"] == "market"
+                           and e["code"] in {"rate_limited", "access_denied"}), None)
+            if reason:
+                report.update(stopped_on=reason, skipped_after_stop=0)
+                report["unavailable"] += 1
+                continue
             cap = sec._positive(quote.get("market_cap"))
             observed = radar._instant(quote.get("market_observed_at"))
             if cap is None or not cap.is_integer() or not timedelta(0) <= datetime.now(UTC) - observed <= MAX_AGE:

@@ -620,7 +620,7 @@ def _market_quote(symbol: str, anchor: datetime, live: bool, deadline: float) ->
         return {}, issues
 
     import yfinance as yf
-    from yfinance.exceptions import YFException
+    from yfinance.exceptions import YFException, YFRateLimitError
     from openinvest.utils.market_transport import MARKET_TRANSPORT_ERRORS
 
     if monotonic() >= deadline:
@@ -628,9 +628,15 @@ def _market_quote(symbol: str, anchor: datetime, live: bool, deadline: float) ->
         return {}, issues
     try:
         info = yf.Ticker(symbol).get_info()
-    except (*MARKET_TRANSPORT_ERRORS, YFException, OSError, ValueError, TypeError, AttributeError, KeyError):
-        # The SDK can raise while unpacking malformed quote responses.
-        issues.append(_error("market", "quote_unavailable", symbol=symbol))
+    except (*MARKET_TRANSPORT_ERRORS, YFException, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        # 数据源限制与单只股票缺价要分开。只传递结构化原因，不暴露原始请求或响应。
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        code = "quote_unavailable"
+        if isinstance(exc, YFRateLimitError) or status == 429:
+            code = "rate_limited"
+        elif status == 403:
+            code = "access_denied"
+        issues.append(_error("market", code, symbol=symbol))
         return {}, issues
     quote = _quote_values(info, symbol) if isinstance(info, dict) else {}
     if not any(quote.values()):

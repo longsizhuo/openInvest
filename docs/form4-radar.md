@@ -18,6 +18,7 @@ openinvest discovery-radar --min-cap-usd 300000000 --max-cap-usd 10000000000
 - 续采时核对已有申报日、主体、时间和回执结论，冲突时在导入配套市值之前终止。先手工导入再提供同编号原件时，只有已知字段、时间依据和买入明细一致，才允许补齐缺失的申报日或接收时刻。补录不会提升时间依据。
 - `collection` 描述本次索引和本轮增量。核对时应有 `original_filings = joint_excluded + already_processed + inserted + no_purchase + remaining`。失败数 `failed` 已计入 `remaining`。同一文件在发行人和申报人名下重复出现的行计入 `duplicate_rows`。回执中的 `radar` 是库内最近七个美东自然日的筛选，并不保证窗口每天都已采集。
 - `--refresh-caps` 显式允许通过 SEC 核对代码归属，并用 yfinance 查询已达买家门槛的股票市值。省略时不会请求行情。按同一发行人 CIK 和股票代码取截止时刻已知的最近一条美元快照。超过 24 小时、缺失或晚于截止时刻的市值不能入选。原始申报仍保留，补齐市值后可重查。
+- 行情源限流或拒绝访问时，本轮停止后续报价并保留已取得的快照，返回 `partial`。查看 `cap_import.stopped_on` 中的 `rate_limited` 或 `access_denied`。`skipped_after_stop` 只计因此未查询的已核对代码，已含在 `unavailable` 内。未通过代码归属核对的仍记为 `unverified`。个别股票缺价不会阻止查询下一个代码。待行情访问恢复后可再显式刷新，或提供有时间依据的离线市值快照。
 - 默认区间为 3 亿美元（含）到 100 亿美元（不含），20 亿美元为中盘起点。筛选上下限可调。独立查询 `discovery-radar` 或 MCP 的 `get_discovery_radar` 不传上下限时保留全部已达买家门槛的候选。设定任意一侧即启用筛选，例如 `get_discovery_radar(min_cap_usd=300000000, max_cap_usd=10000000000)`。
 - 扫描退出码 0 表示本轮无未处理申报或缺失市值，2 表示部分完成（包含人为指定的分批上限），1 表示无法启动或完成命令。先检查 `collection.remaining`、`cap_import` 和 `market_cap_filter`，不要把行情不可用解读为没有符合条件的股票。
 
