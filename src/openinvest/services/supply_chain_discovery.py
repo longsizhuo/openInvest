@@ -12,7 +12,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from email.utils import parsedate_to_datetime
 from html import unescape
 from pathlib import Path
-from threading import BoundedSemaphore, Lock, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic, sleep
 from typing import Any, NamedTuple
 from uuid import uuid4
@@ -145,9 +145,11 @@ class _SecPacer:
         self._lock = Lock()
         self._next = 0.0
 
-    def wait(self, deadline: float) -> bool:
+    def wait(self, deadline: float, cancelled: Event | None = None) -> bool:
         while True:
             with self._lock:
+                if cancelled is not None and cancelled.is_set():
+                    return False
                 now = monotonic()
                 if max(now, self._next) >= deadline:
                     return False
@@ -155,7 +157,10 @@ class _SecPacer:
                 if delay <= 0:
                     self._next = now + 0.25
                     return True
-            sleep(delay)
+            if cancelled is None:
+                sleep(delay)
+            elif cancelled.wait(delay):
+                return False
 
     def defer(self, delay: float) -> None:
         with self._lock:
@@ -180,12 +185,15 @@ def _retry_after(value: str) -> float:
 
 
 def _sec_request(session: requests.Session, url: str, source: str, deadline: float, *,
-                 params=None, raw_limit: int | None = None):
+                 params=None, raw_limit: int | None = None, cancelled: Event | None = None):
     """检索和原始申报共用进程限速、重试与超时。只在指定上限时返回原始字节。"""
     limit = _MAX_RESPONSE_BYTES if raw_limit is None else min(raw_limit, 16 * 1024 * 1024)
     failure = _SourceFailure(source, "deadline_exceeded")
     for attempt in (1, 2):
-        if not _SEC_PACER.wait(deadline):
+        allowed = _SEC_PACER.wait(deadline, cancelled)
+        if cancelled is not None and cancelled.is_set():
+            raise _SourceFailure(source, "batch_cancelled")
+        if not allowed:
             raise failure
         remaining = deadline - monotonic()
         if remaining <= 0:
@@ -210,6 +218,12 @@ def _sec_request(session: requests.Session, url: str, source: str, deadline: flo
                         raise _SourceFailure(source, "invalid_json", attempts=attempt) from exc
                 failure = _SourceFailure(source, "rate_limited" if status == 429 else "http_error",
                                          http_status=status, attempts=attempt)
+                if raw_limit is not None and status in (403, 429):
+                    # 原件和主索引遇限流即停。先唤醒仍在排队的同批预取，保留整个进程的退避时间。
+                    if cancelled is not None:
+                        cancelled.set()
+                    _SEC_PACER.defer(max(1.0, _retry_after(response.headers.get("Retry-After", ""))))
+                    raise failure
                 if status != 429 and not 500 <= status < 600:
                     raise failure
                 backoff = max(float(attempt), _retry_after(response.headers.get("Retry-After", "")))
@@ -220,12 +234,12 @@ def _sec_request(session: requests.Session, url: str, source: str, deadline: flo
     raise failure
 
 
-def fetch_sec_submission(issuer: str, accession: str, *, max_bytes: int) -> bytes:
+def fetch_sec_submission(issuer: str, accession: str, *, max_bytes: int, cancelled: Event | None = None) -> bytes:
     """只获取指定发行人的单份 SEC 申报。下载线程只返回字节，超时后不会写入数据库。"""
     if not re.fullmatch(r"[0-9]{1,10}", issuer) or not int(issuer) or not _ACCESSION.fullmatch(accession):
         raise ValueError("需要发行人 CIK 和带连字符的 SEC 申报编号")
     url = f"{_ARCHIVE}/{int(issuer)}/{accession.replace('-', '')}/{accession}.txt"
-    return _fetch_archive(url, min(max_bytes, _MAX_RESPONSE_BYTES))
+    return _fetch_archive(url, min(max_bytes, _MAX_RESPONSE_BYTES), cancelled)
 
 
 class SecArchiveError(ValueError):
@@ -243,14 +257,14 @@ def fetch_sec_master(day: date) -> bytes:
     return _fetch_archive(url, 16 * 1024 * 1024)
 
 
-def _fetch_archive(url: str, max_bytes: int) -> bytes:
+def _fetch_archive(url: str, max_bytes: int, cancelled: Event | None = None) -> bytes:
     deadline = monotonic() + _SEC_BUDGET
 
     def download(agent: str) -> bytes:
         with requests.Session() as session:
             session.trust_env = False
             session.headers.update({"Accept": "text/plain", "User-Agent": agent})
-            return _sec_request(session, url, "sec_filing", deadline, raw_limit=max_bytes)
+            return _sec_request(session, url, "sec_filing", deadline, raw_limit=max_bytes, cancelled=cancelled)
 
     try:
         return _result(_submit(download, _sec_user_agent()), deadline, "sec_filing")

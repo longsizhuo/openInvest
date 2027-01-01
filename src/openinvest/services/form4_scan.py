@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from itertools import islice
 from pathlib import Path
+from threading import Event
 
 from openinvest.services import discovery_radar as radar
 from openinvest.services import form4_market as market
@@ -236,11 +237,13 @@ def _processed(entries: dict[str, Filing], times: dict, indexed_at: datetime | N
     return set(known)
 
 
-def _download(accession: str, ids: set[str]) -> bytes:
+def _download(accession: str, ids: set[str], *, cancelled: Event | None = None) -> bytes:
     paths = sorted(ids)
     for cik in paths:
+        if cancelled is not None and cancelled.is_set():
+            raise sec.SecArchiveError("batch_cancelled", "本批已停止，保留编号待续采")
         try:
-            return sec.fetch_sec_submission(cik, accession, max_bytes=radar.MAX_SUBMISSION)
+            return sec.fetch_sec_submission(cik, accession, max_bytes=radar.MAX_SUBMISSION, cancelled=cancelled)
         except sec.SecArchiveError as exc:
             # 只有 404 可以尝试索引中同一编号的另一路径，拒绝访问和限流均不得换路径重试。
             if exc.code != 404 or cik == paths[-1]:
@@ -248,7 +251,7 @@ def _download(accession: str, ids: set[str]) -> bytes:
     raise ValueError("缺少索引路径")
 
 
-def _prefetch(entries: dict, pending: list[str], directory: Path | None):
+def _prefetch(entries: dict, pending: list[str], directory: Path | None, cancelled: Event):
     """在线最多预取四份，仍共用 SEC 进程级限速器。数据库仅由主线程写入。"""
     if directory is not None:
         for key in pending:
@@ -256,12 +259,17 @@ def _prefetch(entries: dict, pending: list[str], directory: Path | None):
         return
     source = iter(pending)
     with ThreadPoolExecutor(max_workers=4) as pool:
-        jobs = deque((key, pool.submit(_download, key, entries[key].ids)) for key in islice(source, 4))
-        while jobs:
-            yield jobs.popleft()
-            key = next(source, None)
-            if key is not None:
-                jobs.append((key, pool.submit(_download, key, entries[key].ids)))
+        def schedule(key):
+            return key, pool.submit(_download, key, entries[key].ids, cancelled=cancelled)
+
+        try:
+            jobs = deque(schedule(key) for key in islice(source, 4))
+            while jobs:
+                yield jobs.popleft()
+                if not cancelled.is_set() and (key := next(source, None)) is not None:
+                    jobs.append(schedule(key))
+        finally:
+            cancelled.set()
 
 
 def _collect(entries: dict, directory: Path | None, times: dict, limit: int | None, done: set[str],
@@ -274,7 +282,8 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
               "observed_only": 0, "verified": 0, "indexed": 0, "failed": 0, "remaining": len(pending),
               "failure_examples": [], "excluded_future": 0, "excluded_future_examples": []}
     transport_failures = 0
-    for accession, task in _prefetch(entries, pending[:limit], directory):
+    cancelled = Event()
+    for accession, task in _prefetch(entries, pending[:limit], directory, cancelled):
         item = entries[accession]
         ids = item.ids
         stop = False
@@ -309,6 +318,9 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
                                      basis, accepted.astimezone(UTC).isoformat(), "eligible" if rows else "excluded")
             saved = radar._store([(receipt, rows)])
         except sec.SecArchiveError as exc:
+            # 按编号读取结果，实际拒绝可能来自排在后面的请求。未发出的编号留待续采，不计入失败数。
+            if exc.code == "batch_cancelled":
+                continue
             reason = str(exc.code)
             # 单个连接中断留待断点续跑。连续三次网络失败停止本轮，拒绝访问或限流则立即停止。
             if exc.code == "transport_error":
@@ -336,8 +348,11 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
         if len(report["failure_examples"]) < 10:
             report["failure_examples"].append({"accession": accession, "reason": reason})
         if stop:
-            report["stopped_on"] = reason
-            break
+            cancelled.set()
+            report.setdefault("stopped_on", reason)
+            # 拒绝响应已经阻止新的预取。只收完同时在途的结果，避免丢失已成功下载的原件。
+            if reason not in {"403", "429"}:
+                break
     return report
 
 

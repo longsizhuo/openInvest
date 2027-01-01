@@ -8,6 +8,7 @@ import sqlite3
 import sys
 from contextlib import closing
 from datetime import date
+from threading import Barrier, Event
 
 import pytest
 import requests
@@ -360,6 +361,170 @@ def test_download_index_transport_and_rate_limit(monkeypatch):
     assert run["status"] == "partial" and run["collection"]["stopped_on"] == "429"
 
 
+@pytest.mark.parametrize("status,delay", [(403, ""), (429, ""), (429, "600")])
+def test_archive_batch_stops_pending_requests_and_can_resume(monkeypatch, status, delay):
+    """第一个请求收到限流时，其余线程仍在进程限速器中等待，不能再发请求或误报失败编号。"""
+    calls = []
+    payload = HEADER + "".join(entry(i) for i in range(1, 10))
+    monkeypatch.setattr(sec, "fetch_sec_master", lambda day: payload.encode())
+    monkeypatch.setenv("OPENINVEST_SEC_USER_AGENT", "Testing/1.0 filings@issue642-fixture.dev")
+    monkeypatch.setattr(sec, "_SEC_PACER", sec._SecPacer())
+
+    def fake(session, url, **kwargs):
+        calls.append(url.rsplit("/", 1)[1].removesuffix(".txt"))
+        r = requests.Response()
+        r.status_code = status
+        if delay:
+            r.headers["Retry-After"] = delay
+        r._content = b""
+        r._content_consumed = True
+        return r
+
+    monkeypatch.setattr(requests.Session, "get", fake)
+    result = scan.scan_form4(DAY, refresh_caps=True)
+    stats = result["collection"]
+    assert len(calls) == 1
+    assert result["status"] == "partial" and result["cap_import"] == {}
+    assert stats["failed"] == 1 and stats["remaining"] == 9
+    assert stats["stopped_on"] == str(status)
+    assert stats["failure_examples"] == [{"accession": calls[0], "reason": str(status)}]
+    # 仅模拟退避结束后的下一轮，取消标志不得影响新的采集。
+    monkeypatch.setattr(sec, "_SEC_PACER", sec._SecPacer())
+    monkeypatch.setattr(requests.Session, "get", lambda session, url, **kw: _archive_success(url))
+    resumed = scan.scan_form4(DAY, limit=1)["collection"]
+    assert resumed["failed"] == 0 and resumed["inserted"] == 1 and resumed["remaining"] == 8
+
+
+def _archive_success(url):
+    r = requests.Response()
+    r.status_code = 200
+    r._content = body(int(url.rsplit("-", 1)[1].removesuffix(".txt"))).encode()
+    r._content_consumed = True
+    return r
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_archive_batch_keeps_success_already_in_flight(monkeypatch, status):
+    # 第一份拒绝和第二份成功的请求都已发出。回复先后不能决定成功原件是否要重下。
+    ready = Barrier(2, timeout=6)
+    calls = []
+    monkeypatch.setattr(sec, "fetch_sec_master", lambda day: (HEADER + entry(1) + entry(2)).encode())
+    monkeypatch.setenv("OPENINVEST_SEC_USER_AGENT", "Testing/1.0 filings@issue642-fixture.dev")
+    monkeypatch.setattr(sec, "_SEC_PACER", sec._SecPacer())
+
+    def fake(session, url, **kwargs):
+        calls.append(url)
+        ready.wait()
+        r = _archive_success(url)
+        if accession(1) in url:
+            r.status_code = status
+            r.headers["Retry-After"] = "90"
+        return r
+
+    monkeypatch.setattr(requests.Session, "get", fake)
+    outcome = scan.scan_form4(DAY, refresh_caps=True)
+    stats = outcome["collection"]
+    assert len(calls) == 2 and stats["stopped_on"] == str(status)
+    assert stats["inserted"] == 1 and stats["remaining"] == 1 and stats["failed"] == 1
+    assert outcome["status"] == "partial" and outcome["cap_import"] == {}
+    retried = []
+    monkeypatch.setattr(sec, "_SEC_PACER", sec._SecPacer())
+    monkeypatch.setattr(requests.Session, "get", lambda _, url, **kw: retried.append(url) or _archive_success(url))
+    again = scan.scan_form4(DAY)["collection"]
+    assert again["remaining"] == 0 and again["already_processed"] == 1 and again["inserted"] == 1
+    assert len(retried) == 1 and accession(1) in retried[0]
+
+
+def test_archive_batch_out_of_order_denial_does_not_try_another_cik(monkeypatch):
+    # 编号 1 的第一条路径返回 404 时，编号 2 已经收到 403。不能再尝试编号 1 的另一个主体。
+    payload = HEADER + entry(1, 1) + entry(1) + entry(2)
+    monkeypatch.setattr(sec, "fetch_sec_master", lambda day: payload.encode())
+    monkeypatch.setattr(sec, "_SEC_PACER", sec._SecPacer())
+    monkeypatch.setenv("OPENINVEST_SEC_USER_AGENT", "Testing/1.0 filings@issue642-fixture.dev")
+    ready = Event()
+    tried = []
+    fetch = sec.fetch_sec_submission
+
+    def staggered(cik, key, *, max_bytes, cancelled):
+        tried.append((key, cik))
+        if key == accession(1):
+            ready.set()
+            assert cancelled.wait(6)
+            raise sec.SecArchiveError(404, "模拟路径缺失")
+        assert ready.wait(6)
+        return fetch(cik, key, max_bytes=max_bytes, cancelled=cancelled)
+
+    def denied(session, url, **kwargs):
+        r = _archive_success(url)
+        r.status_code = 403
+        return r
+
+    monkeypatch.setattr(requests.Session, "get", denied)
+    monkeypatch.setattr(sec, "fetch_sec_submission", staggered)
+    stats = scan.scan_form4(DAY)["collection"]
+    assert sorted(tried) == [(accession(1), "0000000001"), (accession(2), "0000000088")]
+    assert stats["remaining"] == 2 and stats["failed"] == 1 and stats["stopped_on"] == "403"
+    assert stats["failure_examples"] == [{"accession": accession(2), "reason": "403"}]
+
+
+def test_archive_batch_does_not_retry_rate_limited_master(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sec, "_SEC_PACER", sec._SecPacer())
+    monkeypatch.setenv("OPENINVEST_SEC_USER_AGENT", "Testing/1.0 filings@issue642-fixture.dev")
+
+    def limited(session, url, **kwargs):
+        calls.append(url)
+        r = requests.Response()
+        r.status_code = 429
+        r._content = b""
+        r._content_consumed = True
+        return r
+
+    monkeypatch.setattr(requests.Session, "get", limited)
+    with pytest.raises(sec.SecArchiveError) as exc:
+        scan.scan_form4(DAY)
+    assert exc.value.code == 429 and len(calls) == 1 and calls[0].endswith(".idx")
+
+
+def test_archive_batch_preserves_retry_after_for_next_scan(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sec, "_SEC_PACER", sec._SecPacer())
+    monkeypatch.setenv("OPENINVEST_SEC_USER_AGENT", "Testing/1.0 filings@issue642-fixture.dev")
+
+    def limited(session, url, **kwargs):
+        calls.append(url)
+        r = _archive_success(url)
+        r.status_code = 429
+        r.headers["Retry-After"] = "600"
+        return r
+
+    monkeypatch.setattr(requests.Session, "get", limited)
+    with pytest.raises(sec.SecArchiveError) as first:
+        scan._download(accession(1), {"88"}, cancelled=Event())
+    assert first.value.code == 429
+    with pytest.raises(sec.SecArchiveError) as second:
+        sec.fetch_sec_master(date.fromisoformat(DAY))
+    assert second.value.code == "deadline_exceeded" and len(calls) == 1
+
+
+def test_archive_batch_can_retry_transient_server_error(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sec, "_SEC_PACER", sec._SecPacer())
+    monkeypatch.setenv("OPENINVEST_SEC_USER_AGENT", "Testing/1.0 filings@issue642-fixture.dev")
+    cancelled = Event()
+
+    def retry(session, url, **kwargs):
+        calls.append(url)
+        r = _archive_success(url)
+        if len(calls) == 1:
+            r.status_code = 503
+        return r
+
+    monkeypatch.setattr(requests.Session, "get", retry)
+    assert scan._download(accession(1), {"88"}, cancelled=cancelled) == body(1).encode()
+    assert not cancelled.is_set() and len(calls) == 2 and calls[0] == calls[1]
+
+
 def test_unconfigured_or_ambiguous_input_does_not_download(archive):
     with pytest.raises(ValueError, match="OPENINVEST_SEC_USER_AGENT"):
         scan.scan_form4(DAY)
@@ -550,7 +715,7 @@ def test_bad_file_times_cannot_override_existing_records(archive):
 @pytest.mark.parametrize("status,expected", [(404, 2), (403, 1), (429, 1)])
 def test_secondary_archive_path_for_missing_files_only(monkeypatch, status, expected):
     tried = []
-    def fetch(cik, key, *, max_bytes):
+    def fetch(cik, key, *, max_bytes, cancelled=None):
         tried.append(cik)
         raise sec.SecArchiveError(status, "模拟下载响应")
     monkeypatch.setattr(sec, "fetch_sec_submission", fetch)
@@ -564,7 +729,7 @@ def test_connection_failure_is_retried_without_reloading_successes(monkeypatch, 
     payload = archive["index"].read_bytes()
     monkeypatch.setattr(sec, "fetch_sec_master", lambda day: payload)
 
-    def download(key, ids):
+    def download(key, ids, *, cancelled):
         requested.append(key)
         if key == accession(1):
             raise sec.SecArchiveError("transport_error", "模拟连接中断")
@@ -575,7 +740,7 @@ def test_connection_failure_is_retried_without_reloading_successes(monkeypatch, 
     assert result["collection"]["remaining"] == 1 and result["collection"]["inserted"] == 2
     assert len(requested) == 3
     requested.clear()
-    monkeypatch.setattr(scan, "_download", lambda key, ids: requested.append(key) or body(1).encode())
+    monkeypatch.setattr(scan, "_download", lambda key, ids, *, cancelled: requested.append(key) or body(1).encode())
     result = scan.scan_form4(DAY, as_of=AT, filed_times=archive["filed_times"])
     assert not result["collection"]["remaining"] and requested == [accession(1)]
 
@@ -583,7 +748,7 @@ def test_connection_failure_is_retried_without_reloading_successes(monkeypatch, 
 def test_consecutive_failures_stop_before_full_market_is_requested(monkeypatch):
     payload = HEADER + "".join(entry(i) for i in range(1, 20))
     monkeypatch.setattr(sec, "fetch_sec_master", lambda day: payload.encode())
-    def offline(key, ids):
+    def offline(key, ids, *, cancelled):
         raise sec.SecArchiveError("transport_error", "模拟离线")
     monkeypatch.setattr(scan, "_download", offline)
     result = scan.scan_form4(DAY)["collection"]
