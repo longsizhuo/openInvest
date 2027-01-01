@@ -10,14 +10,14 @@ import subprocess
 import sys
 import zipfile
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 import requests
 
 from openinvest.services import discovery_radar as radar
 from openinvest.services.form4_backtest import signals
-from openinvest.services.form4_history import backfill_form4
+from openinvest.services.form4_history import backfill_form4, read_index
 from tests.test_discovery_radar import submission, with_large_image
 
 DAY = date(2024, 1, 4)
@@ -137,6 +137,48 @@ def test_invalid_master_receipt(tmp_path, source, field):
     path = tmp_path / "2024-01-04.idx.json"
     data = json.loads(path.read_text())
     data[field] = "invalid"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        backfill_form4([source], DAY, DAY, index_dir=tmp_path)
+    assert not radar._database().exists()
+
+
+@pytest.mark.parametrize(("day", "stamp", "listed", "zone"), [
+    ("2026-09-30", "2026-10-01T02:02:24Z", "10/01/2026 02:02:24 AM", None),
+    ("2026-10-30", "2026-10-31T02:01:48Z", "10/30/2026 10:01:48 PM", "America/New_York"),
+    ("2026-11-02", "2026-11-03T03:01:41Z", "11/02/2026 10:01:41 PM", "America/New_York"),
+])
+def test_listing_timezone_checks_http_instant_without_shifting_it(tmp_path, day, stamp, listed, zone):
+    # SEC 不同季度的目录时间可能按 UTC 或美东显示，回放始终用 HTTP 的带时区时刻。
+    path = tmp_path / f"{day}.idx.gz"
+    raw = b"Daily Index of EDGAR Dissemination Feed"
+    path.write_bytes(gzip.compress(raw))
+    quarter = (date.fromisoformat(day).month - 1) // 3 + 1
+    data = {
+        "date": day, "last_modified": stamp, "listing_time": listed,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "url": f"https://www.sec.gov/Archives/edgar/daily-index/2026/QTR{quarter}/master.{day.replace('-', '')}.idx",
+    }
+    if zone:
+        data["listing_timezone"] = zone
+    path.with_suffix(".json").write_text(json.dumps(data))
+    assert read_index(path) == (date.fromisoformat(day), datetime.fromisoformat(stamp), raw)
+
+
+@pytest.mark.parametrize(("listed", "zone"), [
+    ("01/04/2024 10:10:00 PM", None),  # 不根据差值自动猜测时区。
+    ("01/04/2024 10:10:01 PM", "America/New_York"),
+    ("01/04/2024 11:10:00 PM", "America/New_York"),  # 冬季不能使用夏令时偏移。
+    ("01/05/2024 03:10:00 AM", "Asia/Shanghai"),
+    (None, "America/New_York"),
+])
+def test_listing_metadata_mismatch_does_not_write(tmp_path, source, listed, zone):
+    path = tmp_path / "2024-01-04.idx.json"
+    data = json.loads(path.read_text())
+    if listed:
+        data["listing_time"] = listed
+    if zone:
+        data["listing_timezone"] = zone
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError):
         backfill_form4([source], DAY, DAY, index_dir=tmp_path)

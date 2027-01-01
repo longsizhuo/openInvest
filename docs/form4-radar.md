@@ -88,6 +88,7 @@ openinvest backfill-form4 2024q4.zip 2025q1.zip 2025q2.zip \
 - 建议传入 `--filings-dir`，每份完整原文以申报编号加 `.txt` 或 `.txt.gz` 命名，二者只提供一种。季度表的单价与数量可能已经舍入，低价买入甚至可能被记为零。原件模式先按主体和交易类型找出待核实的申报，再用原始 XML 判定是否买入及准确金额。原文含未来交易日时整份排除，见 `excluded_future_filings`。缺原件时单列 `missing_originals` 并返回 2，不用季度金额替补。原件损坏或主体冲突会中止整批。省略该选项仅按季度表回填，适合初筛。更换口径请在新目录重建。
 - `--filed-times` 接受每行一项的 JSONL。每份申报必须有唯一的 `accession` 和带时区的 `filed_at`，表示已核实的首次公开时刻。可附 `accepted_at` 校验公开时刻的下限。来源的真实性需由使用者核实。提供原件时额外核对文件头中的接收时间，不用接收时间代替公开时间。
 - 若只有 [SEC 日索引](https://www.sec.gov/Archives/edgar/daily-index/)，可单独使用 `--index-dir DIR`。每个日期需有 `YYYY-MM-DD.idx.gz`（原始 master 索引的 gzip 文件）及同名 `.idx.json`，包含 `date`、`url`、`sha256`（解压后原始字节）和 `last_modified`（HTTP Last-Modified 转为带时区的 ISO 时间）。程序核对编号、申报日、发行人和买家。日索引可能迟发或重写，采用其时间作为保守的日频代理，证据字段为 `indexed_at`。它不能证明首次公开的秒级时间。
+- 如同时保存 SEC 目录中的 `listing_time`，格式为 `MM/DD/YYYY hh:mm:ss AM/PM`，默认按 UTC 核对。确认目录使用美东时间时，在同一 JSON 中写入 `"listing_timezone": "America/New_York"`。例如目录显示 `10/30/2026 10:01:48 PM`，对应 HTTP 时刻 `2026-10-31T02:01:48Z`。程序按日期处理夏令时，只用目录值校验，无法核对时停止导入。
 - 两者并用时，已核实的 `filed_at` 优先。没有任何可匹配的时间时不写入该份申报，返回 `missing_time` 和部分缺失编号，退出码为 2。此数只覆盖输入季度表中符合条件的买入，不能证明输入包覆盖全市场。日索引与季度表之间可能因事后订正而有差异，见 [SEC 索引说明](https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data)。
 
 ## 核对 30 天和 90 天超额收益

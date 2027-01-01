@@ -117,9 +117,15 @@ def read_index(path: Path) -> tuple[date, datetime, bytes]:
     day = date.fromisoformat(path.name.removesuffix(".idx.gz"))
     info = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
     stamp = radar._instant(info["last_modified"])
-    if "listing_time" in info:
-        listed = datetime.strptime(info["listing_time"], "%m/%d/%Y %I:%M:%S %p").replace(tzinfo=UTC)
-        if listed != stamp:
+    if "listing_time" in info or "listing_timezone" in info:
+        listing = info.get("listing_time")
+        zone = info.get("listing_timezone", "UTC")
+        if not isinstance(listing, str) or zone not in ("UTC", "America/New_York"):
+            raise ValueError("需要 SEC 目录时间及时区 UTC 或 America/New_York")
+        # 目录只用于核对。由 HTTP 时刻换算美东夏令时或冬令时，不从无时区的目录值倒推时间。
+        listed = datetime.strptime(listing, "%m/%d/%Y %I:%M:%S %p")
+        expected = stamp.astimezone(UTC if zone == "UTC" else radar.EASTERN)
+        if listed != expected.replace(tzinfo=None):
             raise ValueError("SEC 目录记录的索引时间与文件修改时间不一致")
     url = (f"https://www.sec.gov/Archives/edgar/daily-index/{day.year}/"
            f"QTR{(day.month - 1) // 3 + 1}/master.{day:%Y%m%d}.idx")
