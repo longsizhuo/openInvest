@@ -1,6 +1,9 @@
 name: CI
 
 on:
+  # A release bot may create a main revision without a push run.
+  # Verify the actual main HEAD before promoting that revision.
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -15,7 +18,9 @@ jobs:
   windows:
     # oslock 的 msvcrt 分支 / CAN_UNLINK_OPEN=False 分支只在 Windows 上走得到；全量套件仍只在 Linux 跑
     runs-on: windows-latest
-    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name != 'workflow_dispatch' && !contains(github.event.head_commit.message, '[skip ci]'))
     steps:
       - uses: actions/checkout@v6
 
@@ -38,7 +43,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     # 跳过 [skip ci] 标记的 commit（我们的 pnl-bot autocommit 会带这个）
-    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name != 'workflow_dispatch' && !contains(github.event.head_commit.message, '[skip ci]'))
     steps:
       - uses: actions/checkout@v6
 
