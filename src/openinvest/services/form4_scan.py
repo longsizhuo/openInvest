@@ -1,9 +1,12 @@
 """按 SEC 日主索引采集整个市场的原始 Form 4，不根据自选股或持仓预筛。"""
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import re
 import sqlite3
+import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -33,6 +36,63 @@ def _read(path: Path, limit: int) -> bytes:
     if len(content) > limit:
         raise ValueError("文件超出大小限制")
     return content
+
+
+def read_submission(folder: Path, accession: str) -> bytes | None:
+    """日采集和季度回填都只接受一份原件。解压后同样受完整申报大小上限约束。"""
+    plain = folder / (accession + ".txt")
+    zipped = folder / (accession + ".txt.gz")
+    if plain.is_file():
+        if zipped.is_file():
+            raise ValueError(f"同一编号存在两份原件（{accession}）")
+        return _read(plain, radar.MAX_SUBMISSION)
+    if not zipped.is_file():
+        return None
+    try:
+        with gzip.open(zipped, "rb") as raw:
+            payload = raw.read(radar.MAX_SUBMISSION + 1)
+    except (gzip.BadGzipFile, zlib.error, EOFError) as exc:
+        raise ValueError("申报原件 gzip 归档损坏") from exc
+    if len(payload) > radar.MAX_SUBMISSION:
+        raise ValueError("EDGAR 文件超过 4 MiB")
+    return payload
+
+
+def read_index(path: Path) -> tuple[date, datetime, bytes]:
+    """核对日索引的原始字节、日期和来源。修改时间仅用于保守的日频回放。"""
+    day = date.fromisoformat(path.name.removesuffix(".idx.gz"))
+    if path.name != f"{day}.idx.gz":
+        raise ValueError("请使用 YYYY-MM-DD.idx.gz 日索引归档")
+    try:
+        info = json.loads(_read(path.with_suffix(".json"), 64 * 1024).decode("utf-8"))
+    except RecursionError as exc:
+        raise ValueError("日索引元数据嵌套过深") from exc
+    if not isinstance(info, dict) or not {"date", "url", "sha256", "last_modified"} <= info.keys():
+        raise ValueError("日索引元数据缺少日期、来源、摘要或修改时间")
+    stamp = radar._instant(info["last_modified"])
+    if "listing_time" in info or "listing_timezone" in info:
+        listing = info.get("listing_time")
+        zone = info.get("listing_timezone", "UTC")
+        if not isinstance(listing, str) or zone not in ("UTC", "America/New_York"):
+            raise ValueError("需要 SEC 目录时间及时区 UTC 或 America/New_York")
+        # 目录只用于核对。由 HTTP 时刻换算美东夏令时或冬令时，不从无时区的目录值倒推时间。
+        listed = datetime.strptime(listing, "%m/%d/%Y %I:%M:%S %p")
+        expected = stamp.astimezone(UTC if zone == "UTC" else radar.EASTERN)
+        if listed != expected.replace(tzinfo=None):
+            raise ValueError("SEC 目录记录的索引时间与文件修改时间不一致")
+    url = (f"https://www.sec.gov/Archives/edgar/daily-index/{day.year}/"
+           f"QTR{(day.month - 1) // 3 + 1}/master.{day:%Y%m%d}.idx")
+    try:
+        with gzip.open(path) as raw:
+            data = raw.read(_INDEX_LIMIT + 1)
+    except (gzip.BadGzipFile, zlib.error, EOFError) as exc:
+        raise ValueError("日索引 gzip 归档损坏") from exc
+    if (len(data) > _INDEX_LIMIT or info["date"] != day.isoformat() or info["url"] != url
+            or stamp.astimezone(radar.EASTERN).date() < day
+            or stamp > datetime.now(UTC) or info["sha256"] != hashlib.sha256(data).hexdigest()
+            or b"Daily Index of EDGAR Dissemination Feed" not in data[:256]):
+        raise ValueError("日索引的日期、原文摘要或来源无效")
+    return day, stamp, data
 
 
 def parse_master(payload: bytes, day: date) -> tuple[dict[str, Filing], dict]:
@@ -106,7 +166,7 @@ def _verified_times(path: Path | None, entries: dict) -> dict[str, datetime]:
     return result
 
 
-def _processed(entries: dict[str, Filing], times: dict) -> set[str]:
+def _processed(entries: dict[str, Filing], times: dict, indexed_at: datetime | None = None) -> set[str]:
     db = radar._database()
     if not db.exists():
         return set()
@@ -150,6 +210,14 @@ def _processed(entries: dict[str, Filing], times: dict) -> set[str]:
                     purchases.add(key)
             if any((r.outcome == "eligible") != (k in purchases) for k, r in receipts.items()):
                 raise ValueError("日采集回执与已有买入结论冲突，请检查研究库")
+            if indexed_at is not None:
+                # 已核实的原件优先。补发可沿用更早的索引回执，不能将本地观测、季表或旧记录当作已核过的原件。
+                for key in purchases | receipts.keys():
+                    prior = receipts.get(key)
+                    if (not prior or not prior.accepted_at or not prior.filing_day or prior.basis == "observed"
+                            or radar._instant(prior.visible_at) > indexed_at
+                            or (prior.basis == "indexed" and key in times)):
+                        raise ValueError(f"原件或时间依据与历史回放不兼容（{key}），请使用独立研究目录")
     if any(key in known and radar._instant(known[key]) != stamp for key, stamp in times.items()):
         raise ValueError("提供的时间与已有可见时刻冲突，请单独核实，未覆盖历史数据")
     return set(known)
@@ -183,13 +251,14 @@ def _prefetch(entries: dict, pending: list[str], directory: Path | None):
                 jobs.append((key, pool.submit(_download, key, entries[key].ids)))
 
 
-def _collect(entries: dict, directory: Path | None, times: dict, limit: int | None, done: set[str]) -> dict:
+def _collect(entries: dict, directory: Path | None, times: dict, limit: int | None, done: set[str],
+             indexed_at: datetime | None = None) -> dict:
     # 一份申报出现两个以上不同 CIK 时，不属于单一发行人和单一申报人的筛选范围。
     joint = {key for key, entry in entries.items() if len(entry.ids) > 2}
     pending = sorted(set(entries) - done - joint)
     report = {"already_processed": len(entries) - len(pending) - len(joint), "joint_excluded": len(joint),
               "inserted": 0, "no_purchase": 0,
-              "observed_only": 0, "verified": 0, "failed": 0, "remaining": len(pending),
+              "observed_only": 0, "verified": 0, "indexed": 0, "failed": 0, "remaining": len(pending),
               "failure_examples": [], "excluded_future": 0, "excluded_future_examples": []}
     transport_failures = 0
     for accession, task in _prefetch(entries, pending[:limit], directory):
@@ -200,11 +269,17 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
             if directory is None:
                 payload = task.result()
             else:
-                payload = _read(directory / (accession + ".txt"), radar.MAX_SUBMISSION)
+                payload = read_submission(directory, accession)
+                if payload is None:
+                    raise FileNotFoundError
             transport_failures = 0
-            # 未核实的快照仅从下载完成后可见。绝不把日期零点、接收时间当成披露时刻。
-            visible = times.get(accession) or datetime.now(UTC)
-            basis = "verified" if accession in times else "observed"
+            # 只有显式归档模式可以用已校验的日索引时刻。它始终和逐份核实的公开时刻分开。
+            if accession in times:
+                visible, basis = times[accession], "verified"
+            elif indexed_at is not None:
+                visible, basis = indexed_at, "indexed"
+            else:
+                visible, basis = datetime.now(UTC), "observed"
             future = False
             try:
                 _, rows, accepted, issuer = radar._edgar_record(
@@ -241,7 +316,7 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
                 report["excluded_future"] += 1
                 if len(report["excluded_future_examples"]) < 10:
                     report["excluded_future_examples"].append(accession)
-            report["verified" if basis == "verified" else "observed_only"] += 1
+            report["observed_only" if basis == "observed" else basis] += 1
             report["remaining"] -= 1
             continue
         report["failed"] += 1
@@ -254,6 +329,7 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
 
 
 def scan_form4(day: str, *, index: Path | None = None, filings_dir: Path | None = None,
+               index_archive: Path | None = None,
                filed_times: Path | None = None, limit: int | None = None, caps: Path | None = None,
                refresh_caps: bool = False, as_of: str | None = None,
                min_cap_usd: int = market.MIN_CAP, max_cap_usd: int = market.MAX_CAP) -> dict:
@@ -266,8 +342,10 @@ def scan_form4(day: str, *, index: Path | None = None, filings_dir: Path | None 
         raise ValueError("仅采集已结束的美东申报日")
     if limit is not None and (type(limit) is not int or limit <= 0):
         raise ValueError("每轮上限须为正整数")
-    if (index is None) != (filings_dir is None):
-        raise ValueError("离线采集必须同时指定 --index 和 --filings-dir")
+    if index_archive is not None and (index is not None or refresh_caps):
+        raise ValueError("日索引归档不能与普通索引或实时补价同时使用")
+    if (index is None and index_archive is None) != (filings_dir is None):
+        raise ValueError("离线采集需要 --index 或 --index-archive，并指定 --filings-dir")
     if filings_dir is not None and not filings_dir.is_dir():
         raise ValueError("申报目录不存在")
     if refresh_caps and (caps is not None or as_of is not None):
@@ -275,13 +353,25 @@ def scan_form4(day: str, *, index: Path | None = None, filings_dir: Path | None 
     if as_of is not None:
         radar._instant(as_of)
     market.cap_filter(min_cap_usd, max_cap_usd)
-    data = _read(index, _INDEX_LIMIT) if index is not None else sec.fetch_sec_master(session_day)
+    indexed_at = None
+    if index_archive is not None:
+        archive_day, indexed_at, data = read_index(index_archive)
+        if archive_day != session_day:
+            raise ValueError("归档日期与指定的日索引日期不一致")
+        source = "local_archive"
+    elif index is not None:
+        data, source = _read(index, _INDEX_LIMIT), "local"
+    else:
+        data, source = sec.fetch_sec_master(session_day), "sec_daily_master"
     entries, stats = parse_master(data, session_day)
     times = _verified_times(filed_times, entries)
+    if indexed_at is not None and any(stamp > indexed_at or stamp.astimezone(radar.EASTERN).date() < entries[k].filed
+                                      for k, stamp in times.items()):
+        raise ValueError("公开时间不得早于申报日或晚于已知日索引时间")
     # 先复核旧编号，避免续采冲突时已经导入本次配套的市值。
-    done = _processed(entries, times)
+    done = _processed(entries, times, indexed_at)
     cap_report = {"inserted": market.import_caps(caps)} if caps is not None else {}
-    stats.update(_collect(entries, filings_dir, times, limit, done))
+    stats.update(_collect(entries, filings_dir, times, limit, done, indexed_at))
     if refresh_caps and "stopped_on" not in stats:
         cap_report = market.refresh_caps(radar.get_discovery_radar()["candidates"])
     filtered = radar.get_discovery_radar(as_of=as_of, min_cap_usd=min_cap_usd, max_cap_usd=max_cap_usd)
@@ -289,5 +379,5 @@ def scan_form4(day: str, *, index: Path | None = None, filings_dir: Path | None 
     incomplete = (stats["remaining"] or counts["missing"] or counts["stale"] or counts["ambiguous_symbol"]
                   or cap_report.get("unavailable") or cap_report.get("unverified"))
     return {"status": "partial" if incomplete else "ok", "filing_day": day,
-            "index_source": "local" if index is not None else "sec_daily_master",
+            "index_source": source,
             "collection": stats, "cap_import": cap_report, "radar": filtered}

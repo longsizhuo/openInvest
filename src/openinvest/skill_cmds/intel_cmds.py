@@ -185,6 +185,7 @@ def cmd_scan_form4(args: argparse.Namespace) -> None:
     try:
         result = scan_form4(
             args.day, index=Path(args.index) if args.index is not None else None,
+            index_archive=Path(args.index_archive) if args.index_archive is not None else None,
             filings_dir=Path(args.filings_dir) if args.filings_dir is not None else None,
             filed_times=Path(args.filed_times) if args.filed_times is not None else None,
             limit=args.limit, caps=Path(args.caps) if args.caps is not None else None,

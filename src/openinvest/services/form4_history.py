@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import csv
-import gzip
-import hashlib
 import json
 import re
 import zipfile
@@ -15,7 +13,7 @@ from io import TextIOWrapper
 from pathlib import Path
 
 from openinvest.services import discovery_radar as radar
-from openinvest.services.form4_scan import parse_master
+from openinvest.services.form4_scan import parse_master, read_index, read_submission
 
 _MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
 _ACCESSION = re.compile(r"[0-9]{10}-[0-9]{2}-[0-9]{6}")
@@ -112,33 +110,6 @@ def _quarter(archive: zipfile.ZipFile, start: date, end: date, stats: Counter, *
     return {k: row for k, row in eligible.items() if row.trades or k in nominated}
 
 
-def read_index(path: Path) -> tuple[date, datetime, bytes]:
-    """核对日索引的原始字节、日期和来源。修改时间仅用于保守的日频回放。"""
-    day = date.fromisoformat(path.name.removesuffix(".idx.gz"))
-    info = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-    stamp = radar._instant(info["last_modified"])
-    if "listing_time" in info or "listing_timezone" in info:
-        listing = info.get("listing_time")
-        zone = info.get("listing_timezone", "UTC")
-        if not isinstance(listing, str) or zone not in ("UTC", "America/New_York"):
-            raise ValueError("需要 SEC 目录时间及时区 UTC 或 America/New_York")
-        # 目录只用于核对。由 HTTP 时刻换算美东夏令时或冬令时，不从无时区的目录值倒推时间。
-        listed = datetime.strptime(listing, "%m/%d/%Y %I:%M:%S %p")
-        expected = stamp.astimezone(UTC if zone == "UTC" else radar.EASTERN)
-        if listed != expected.replace(tzinfo=None):
-            raise ValueError("SEC 目录记录的索引时间与文件修改时间不一致")
-    url = (f"https://www.sec.gov/Archives/edgar/daily-index/{day.year}/"
-           f"QTR{(day.month - 1) // 3 + 1}/master.{day:%Y%m%d}.idx")
-    with gzip.open(path) as raw:
-        data = raw.read(16 * 1024**2 + 1)
-    if (len(data) > 16 * 1024**2 or info["date"] != day.isoformat() or info["url"] != url
-            or stamp.astimezone(radar.EASTERN).date() < day
-            or stamp > datetime.now(UTC) or info["sha256"] != hashlib.sha256(data).hexdigest()
-            or b"Daily Index of EDGAR Dissemination Feed" not in data[:256]):
-        raise ValueError("日索引的日期、原文摘要或来源无效")
-    return day, stamp, data
-
-
 def _clocks(records: dict, start: date, index_dir: Path | None, filed_times: Path | None, stats: Counter) -> dict:
     clocks = {}
     if index_dir is not None:
@@ -182,18 +153,9 @@ def _clocks(records: dict, start: date, index_dir: Path | None, filed_times: Pat
 
 def _read_original(folder: Path, key: str, item: _Purchase, stamp: datetime):
     """完整原件只用申报编号定位。对照头部和 XML 后以原件的买入明细为准。"""
-    plain = folder / (key + ".txt")
-    zipped = folder / (key + ".txt.gz")
-    if plain.is_file() and zipped.is_file():
-        raise ValueError(f"同一编号存在两份原件（{key}）")
-    if plain.is_file():
-        stream = plain.open("rb")
-    elif zipped.is_file():
-        stream = gzip.open(zipped, "rb")
-    else:
+    payload = read_submission(folder, key)
+    if payload is None:
         return None
-    with stream:
-        payload = stream.read(radar.MAX_SUBMISSION + 1)
     _, rows, accepted, issuer = radar._edgar_record(
         payload, stamp, (item.issuer, key), indexed=(item.filed, key, {item.issuer, item.buyer}),
     )
@@ -259,7 +221,7 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
                 if exc.accepted is None:
                     raise
                 trades, accepted = [], exc.accepted.astimezone(UTC).isoformat()
-            except (ValueError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
+            except ValueError as exc:
                 raise ValueError(f"原件校验失败（{key}）{exc}") from exc
             else:
                 if source is None:

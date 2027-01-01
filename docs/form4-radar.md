@@ -28,7 +28,7 @@ openinvest scan-form4 2026-12-30 --index master.20261230.idx --filings-dir filin
   --filed-times times.jsonl --caps caps.jsonl --as-of 2026-12-30T22:00:00Z
 ```
 
-申报目录内的文件须以完整申报编号加 `.txt` 命名。离线缺文件会报告未处理项，不会转为联网下载。以下两行分别展示时间表和市值表的合成样例，每个文件均为 UTF-8 JSONL。
+申报目录内的文件须以完整申报编号加 `.txt` 或 `.txt.gz` 命名。同一编号同时有两份文件、压缩文件损坏或缺件，都会报告未处理项。离线模式不会转为联网下载。以下两行分别展示时间表和市值表的合成样例，每个文件均为 UTF-8 JSONL。
 
 ```jsonl
 {"accession":"0000000088-26-000001","filed_at":"2026-12-30T21:00:00Z"}
@@ -62,6 +62,19 @@ openinvest discovery-radar --signal-type form4_cluster --min-score 2 --window-da
 ```
 
 本地 MCP 只开放查询 `get_discovery_radar(signal_types=["form4_cluster"], min_score=2, window_days=7, as_of="2026-12-30T21:00:00Z")`。文件导入留在 CLI。数据库位于 `INVEST_HOME/db/form4-radar.sqlite3`。重复导入相同的有效申报不会重复计数。同一编号的有效交易冲突时整批回滚。保留原始文件用于复核。
+
+## 季度包尚未发布时按日回填
+
+在独立的 `INVEST_HOME` 中按日期顺序逐日运行，默认窗口需从起始日前七个自然日开始预热。准备完整日索引归档 `YYYY-MM-DD.idx.gz`、同目录的 `YYYY-MM-DD.idx.json` 和完整申报原件。元数据格式与下方季度回填的 `--index-dir` 相同。必须自行核对来源，摘要只能检查本地文件是否与记录相符。
+
+```sh
+openinvest scan-form4 2026-09-30 --index-archive daily/2026-09-30.idx.gz \
+  --filings-dir filings --as-of 2026-10-01T03:59:59.999999Z --caps caps.jsonl
+```
+
+- `--index-archive` 与 `--index` 二选一，归档模式不允许 `--refresh-caps`。缺少历史市值时可省略 `--caps`。返回 `partial` 时分别检查 `collection.remaining` 和 `radar.market_cap_filter`，避免把筛选缺价误报为申报缺件。
+- `collection.indexed` 只统计本轮采用归档时间的申报。归档时间来自核验后的 HTTP 修改时间，证据字段为 `indexed_at`。仅在回测时明确传入 `--allow-index-times` 才纳入日索引记录。严格模式仍只统计 `filed_at`。
+- `--filed-times` 可以只覆盖部分编号，已核实的公开时间优先。它不能早于申报日或晚于日索引时刻。重跑可跳过有完整原件回执的编号。已有的本地观测、仅含季度表的数据或时间冲突的记录需在单独目录重新处理。原件缺失时不会使用当前下载时间替代。
 
 ## 按季度回填历史
 

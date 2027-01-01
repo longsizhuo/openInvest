@@ -738,8 +738,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("scan-form4", help="按美东申报日扫描 SEC 全市场 Form 4，默认筛选 3 亿至 100 亿美元（不含上限）")
     p.add_argument("day", help="已结束的美东申报日 YYYY-MM-DD")
-    p.add_argument("--index", help="本地 EDGAR master 日索引，与 --filings-dir 配套；省略时从 SEC 下载")
-    p.add_argument("--filings-dir", help="存放完整申报的本地目录，文件名为申报编号.txt")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--index", help="本地 EDGAR master 日索引，与 --filings-dir 配套，默认按实际观测时间")
+    source.add_argument("--index-archive", help="离线核对 YYYY-MM-DD.idx.gz 和同名 .idx.json，按日索引时间保守回放")
+    p.add_argument("--filings-dir", help="存放完整申报的本地目录，每个编号只能有一个 .txt 或 .txt.gz 文件")
     p.add_argument("--filed-times", help="已核实的公开时间 JSONL，每行含 accession、filed_at")
     p.add_argument("--limit", type=int, help="本轮最多尝试的未处理申报数，默认处理整个索引")
     p.add_argument("--as-of", help="用于查询本地候选的带时区截止时间，禁止实时补价")

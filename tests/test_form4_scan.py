@@ -1,6 +1,8 @@
 """公开索引结构的离线回归。所有原文、时间与报价均为合成样本。"""
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import sqlite3
 import sys
@@ -480,6 +482,130 @@ def test_missing_cap_is_a_partial_cli_result(archive, tmp_path, monkeypatch, cap
     response = json.loads(capfd.readouterr().out)
     assert exc.value.code == 2 and response["status"] == "partial"
     assert response["radar"]["market_cap_filter"]["missing"] == 1
+
+
+def archived_master(archive, folder, **changes):
+    path = folder / (DAY + ".idx.gz")
+    data = (b"Daily Index of EDGAR Dissemination Feed\nLast Data Received: Dec 23, 2025\n"
+            + archive["index"].read_bytes())
+    path.write_bytes(gzip.compress(data))
+    info = {"date": DAY, "last_modified": "2025-12-24T03:33:10Z", "listing_timezone": "America/New_York",
+            "listing_time": "12/23/2025 10:33:10 PM", "sha256": hashlib.sha256(data).hexdigest(),
+            "url": "https://www.sec.gov/Archives/edgar/daily-index/2025/QTR4/master.20251223.idx"}
+    path.with_suffix(".json").write_text(json.dumps({**info, **changes}), encoding="utf-8")
+    return path
+
+
+def test_archived_index_never_becomes_verified_or_visible_early(archive, tmp_path, monkeypatch, capfd):
+    from openinvest import cli
+    from openinvest.services.form4_backtest import signals
+
+    path = archived_master(archive, tmp_path)
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "argv", [
+        "openinvest", "scan-form4", DAY, "--index-archive", str(path), "--filings-dir", str(tmp_path),
+        "--as-of", "2025-12-24T03:33:10Z", "--caps", str(jsonl(tmp_path / "caps", cap())),
+    ])
+    cli.main()
+    result = json.loads(capfd.readouterr().out)
+    assert result["status"] == "ok" and result["index_source"] == "local_archive"
+    counts = result["collection"]
+    assert counts["indexed"] == 3 and counts["verified"] == counts["observed_only"] == 0
+    assert counts["joint_excluded"] == counts["amendments_excluded"] == counts["no_purchase"] == 1
+    assert not radar.get_discovery_radar(as_of="2025-12-24T03:33:09Z")["candidates"]
+    day = date.fromisoformat(DAY)
+    assert signals(day, day) == ([], {"indexed": 2})
+    events, _ = signals(day, day, allow_index_times=True)
+    assert len(events) == 1 and events[0]["signal_day"] == DAY
+    assert all(set(x) == {"indexed_at", "url"} for x in events[0]["evidence"])
+    assert events[0]["evidence"] == result["radar"]["candidates"][0]["evidence"]
+
+
+def test_archived_mixed_clocks_resume_without_originals(archive, tmp_path):
+    from openinvest.services.form4_backtest import signals
+
+    path = archived_master(archive, tmp_path)
+    times = jsonl(tmp_path / "one", {"accession": accession(1), "filed_at": AT})
+    args = {"filings_dir": tmp_path, "index_archive": path, "filed_times": times}
+    first = scan.scan_form4(DAY, **args, limit=1)["collection"]
+    assert first["verified"] == 1 and first["indexed"] == 0 and first["remaining"] == 2
+    rest = scan.scan_form4(DAY, **args)["collection"]
+    assert rest["already_processed"] == 1 and rest["indexed"] == 2
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    again = scan.scan_form4(DAY, filings_dir=empty, index_archive=path)["collection"]
+    assert again["already_processed"] == 3 and not again["remaining"] and not again["failed"]
+    day = date.fromisoformat(DAY)
+    assert signals(day, day) == ([], {"verified": 1, "indexed": 1})
+    assert len(signals(day, day, allow_index_times=True)[0]) == 1
+
+
+@pytest.mark.parametrize("bad", ["stamp", "sha", "day", "url", "missing", "array", "short", "plain", "refresh"])
+def test_archived_index_invalid_before_any_write(archive, tmp_path, bad):
+    path = archived_master(archive, tmp_path, **{
+        "stamp": {"listing_time": "12/23/2025 10:33:11 PM"}, "sha": {"sha256": "0" * 64},
+        "url": {"url": "https://example.invalid/idx"},
+    }.get(bad, {}))
+    if bad in {"missing", "array"}:
+        path.with_suffix(".json").write_text("{}" if bad == "missing" else "[]", encoding="utf-8")
+    if bad == "short":
+        path.write_bytes(path.read_bytes()[:15])
+    with pytest.raises(ValueError):
+        scan.scan_form4("2025-12-24" if bad == "day" else DAY, index_archive=path, filings_dir=tmp_path,
+                        index=archive["index"] if bad == "plain" else None, refresh_caps=bad == "refresh")
+    assert not radar._database().exists()
+
+
+def test_archived_index_rejects_observed_history_before_caps(archive, tmp_path):
+    scan.scan_form4(DAY, index=archive["index"], filings_dir=tmp_path, limit=1)
+    before = radar._database().read_bytes()
+    with pytest.raises(ValueError, match="独立"):
+        scan.scan_form4(DAY, index_archive=archived_master(archive, tmp_path), filings_dir=tmp_path,
+                        caps=jsonl(tmp_path / "caps", cap()))
+    assert radar._database().read_bytes() == before
+
+
+@pytest.mark.parametrize("stamp", ["2025-12-24T03:33:11Z", "2025-12-23T04:00:00Z"])
+def test_archived_verified_time_outside_known_bounds(archive, tmp_path, stamp):
+    path = archived_master(archive, tmp_path)
+    times = jsonl(tmp_path / "one", {"accession": accession(2), "filed_at": stamp})
+    with pytest.raises(ValueError, match="时间"):
+        scan.scan_form4(DAY, index_archive=path, filings_dir=tmp_path, filed_times=times,
+                        caps=jsonl(tmp_path / "caps", cap()))
+    assert not radar._database().exists()
+
+
+def test_archived_rejects_conflicting_earlier_index(archive, tmp_path):
+    path = archived_master(archive, tmp_path)
+    scan.scan_form4(DAY, index_archive=path, filings_dir=tmp_path, limit=1)
+    before = radar._database().read_bytes()
+    archived_master(archive, tmp_path, last_modified="2025-12-24T03:33:09Z", listing_time="12/23/2025 10:33:09 PM")
+    with pytest.raises(ValueError, match="独立"):
+        scan.scan_form4(DAY, index_archive=path, filings_dir=tmp_path)
+    assert radar._database().read_bytes() == before
+
+
+def test_archived_requires_original_receipt_not_just_jsonl(archive, tmp_path):
+    path = archived_master(archive, tmp_path)
+    radar.import_form4(jsonl(tmp_path / "manual", filing(1, owner=1, date="2025-12-22", filed_at=AT)))
+    with pytest.raises(ValueError, match="独立"):
+        scan.scan_form4(DAY, index_archive=path, filings_dir=tmp_path)
+
+
+def test_archived_compressed_originals_retry_ambiguous_and_damaged(archive, tmp_path):
+    path = archived_master(archive, tmp_path)
+    folder = tmp_path / "compressed"
+    folder.mkdir()
+    for i in (1, 2):
+        (folder / (accession(i) + ".txt.gz")).write_bytes(gzip.compress(body(i).encode()))
+    (folder / (accession(2) + ".txt")).write_bytes(body(2).encode())
+    (folder / (accession(3) + ".txt.gz")).write_bytes(gzip.compress(body(3).encode())[:-12])
+    first = scan.scan_form4(DAY, index_archive=path, filings_dir=folder)["collection"]
+    assert first["inserted"] == first["indexed"] == 1
+    assert first["remaining"] == first["failed"] == 2
+    assert {e["accession"] for e in first["failure_examples"]} == {accession(2), accession(3)}
+    rest = scan.scan_form4(DAY, index_archive=path, filings_dir=tmp_path)["collection"]
+    assert rest["remaining"] == 0 and rest["already_processed"] == 1 and rest["indexed"] == 2
 
 
 @pytest.mark.parametrize("mode", ["INVEST_ADVISORY_MODE", "INVEST_API_BASE"])
