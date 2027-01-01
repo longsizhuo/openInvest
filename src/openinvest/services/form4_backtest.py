@@ -73,9 +73,10 @@ class _CommonStock:
             self.filings += 1
             self.transactions += len(rows)
             for seq, title in enumerate(titles):
+                # 兼容面值或股类前的逗号两侧多余空格，保留标点以免拼接不同证券。
                 if not title:
                     self.missing_title += 1
-                elif len(title) <= 256 and _COMMON.fullmatch(" ".join(title.split())):
+                elif len(title) <= 256 and _COMMON.fullmatch(" ".join(title.split()).replace(" ,", ",")):
                     chosen.add((key, seq))
         self.included = len(chosen)
         return chosen

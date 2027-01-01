@@ -468,7 +468,8 @@ def test_common_stock_rebuilds_first_trigger_instead_of_filtering_events(data, t
     "Common Stock", "Common", "  COMMON   SHARES ", "Class A Common Stock, par value $0.001 per share",
     "Class B Common", "Ordinary Shares", "Common Stock, $0.01 par value", "Common Stock, no par value",
     "Common Stock, Class C", "Common Stock (Class A)", "Class A Ordinary Share, par value US$0.0001",
-    "Ordinary Shares, no par value per share",
+    "Ordinary Shares, no par value per share", "Common stock , $0.001 par value",
+    "Common Shares  ,  Class B", "Common Stock (Class A) , par value $0.01",
 ])
 def test_common_stock_offline_titles(data, tmp_path, title):
     titled_form(tmp_path, 1, 1, title)
@@ -486,6 +487,7 @@ def test_common_stock_offline_titles(data, tmp_path, title):
     "Series B convertible to Common Stock", "Common Stock Equivalent", "Common Stock / Preferred Stock",
     "Common Stock, shares subject to a prepaid forward", "Preferred Stock (Common Stock)",
     "Common Stock, Class C Preferred", "Class A Common Stock, Class B", "Common Stock (Class A",
+    "Common Stock , , $0.001 par value", "Common Stock , Preferred Stock",
     "Common Stock, par value $1 par value", "Common Stock, $5", "Common Stock $0.00",
 ])
 def test_common_stock_ambiguous_does_not_vote(data, tmp_path, title):
