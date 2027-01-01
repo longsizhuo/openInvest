@@ -110,7 +110,8 @@ def _quarter(archive: zipfile.ZipFile, start: date, end: date, stats: Counter, *
     return {k: row for k, row in eligible.items() if row.trades or k in nominated}
 
 
-def _clocks(records: dict, start: date, index_dir: Path | None, filed_times: Path | None, stats: Counter) -> dict:
+def _clocks(records: dict, start: date, index_dir: Path | None, filed_times: Path | None,
+            stats: Counter) -> dict[str, tuple[radar._PublicTime, str]]:
     clocks = {}
     if index_dir is not None:
         for path in sorted(index_dir.glob("*.idx.gz")):
@@ -124,8 +125,8 @@ def _clocks(records: dict, start: date, index_dir: Path | None, filed_times: Pat
                 if entry.filed != item.filed or entry.ids != {item.issuer, item.buyer}:
                     stats["index_mismatch"] += 1
                     continue
-                if key not in clocks or stamp < clocks[key][0]:
-                    clocks[key] = stamp, "indexed"
+                if key not in clocks or stamp < clocks[key][0].filed_at:
+                    clocks[key] = radar._PublicTime(stamp), "indexed"
         if not stats["index_days"]:
             raise ValueError("没有找到对应的日索引")
     if filed_times is not None:
@@ -135,19 +136,18 @@ def _clocks(records: dict, start: date, index_dir: Path | None, filed_times: Pat
                 if len(line) > 4096:
                     raise ValueError("单行公开时间记录过长")
                 row = json.loads(line)
-                key, stamp = row["accession"], radar._instant(row["filed_at"])
-                if not _ACCESSION.fullmatch(key) or key in seen or stamp > datetime.now(UTC):
+                key, proof = row["accession"], radar._PublicTime.read(row)
+                stamp = proof.filed_at
+                if not _ACCESSION.fullmatch(key) or key in seen:
                     raise ValueError("公开时间或申报编号无效、重复")
                 seen.add(key)
                 if key not in records:
                     continue
                 if stamp.astimezone(radar.EASTERN).date() < records[key].filed:
                     raise ValueError("公开时间早于申报日")
-                if "accepted_at" in row and stamp < radar._instant(row["accepted_at"]):
-                    raise ValueError("公开时间早于接收时刻")
-                if key in clocks and stamp > clocks[key][0]:
+                if key in clocks and stamp > clocks[key][0].filed_at:
                     raise ValueError("提供的首次公开时间晚于已知日索引时间")
-                clocks[key] = stamp, "verified"
+                clocks[key] = proof, "verified"
     return clocks
 
 
@@ -205,11 +205,16 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
     items = []
     missing_files, excluded_dates = [], []
     for key in sorted(clocks):
-        stamp, basis = clocks[key]
+        proof, basis = clocks[key]
+        stamp = proof.filed_at
         data = records[key]
         visible = stamp.isoformat(timespec="microseconds")
         accepted = ""
         if filings_dir is None:
+            if proof.accepted_at is not None:
+                received_day = proof.accepted_at.astimezone(radar.EASTERN).date()
+                if any(day > received_day for day, _ in data.trades):
+                    raise ValueError(f"季度买入日期晚于所提供的接收日期（{key}）")
             trades = [(key, i, visible, day.isoformat(), data.issuer, data.symbol, data.buyer, amount)
                       for i, (day, amount) in enumerate(data.trades)]
         else:
@@ -233,10 +238,12 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
                     stats["recovered_from_originals"] += 1
                 if not trades:
                     stats["no_original_purchase"] += 1
-        # 未提供原文时，接收时间保留空值，不能以日索引时间代填。
+            if proof.accepted_at is not None and proof.accepted_at != radar._instant(accepted):
+                raise ValueError(f"接收时刻与原件不符（{key}）")
+        # 未提供原文时，原件回执的接收时间保留空值，不能以日索引或外部声明代填。
         receipt = radar._Receipt(key, data.filed.isoformat(), data.issuer, visible, basis, accepted,
                                  "eligible" if trades else "excluded")
-        items.append((receipt, trades))
+        items.append((receipt, trades, proof.accepted_at))
         if trades:
             stats[basis] += 1
     saved = radar._store(items)

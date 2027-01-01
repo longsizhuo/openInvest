@@ -521,6 +521,18 @@ def test_common_stock_fails_closed_without_matching_originals(data, tmp_path, fa
     assert radar._database().read_bytes() == original
 
 
+def test_common_stock_compares_declared_acceptance_with_original(data, tmp_path):
+    save({**paper(3, 2), "accepted_at": "2024-01-04T21:05:00Z"})
+    for seq, owner in [(1, 1), (2, 2), (3, 2)]:
+        path = titled_form(tmp_path, seq, owner, "Common Stock")
+    original = radar._database().read_bytes()
+    with pytest.raises(ValueError, match="接收时刻"):
+        replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    path.write_bytes(path.read_bytes().replace(b"20240104160501", b"20240104160500"))
+    assert replay.backtest_form4(**data, common_stock_originals=tmp_path)["signals"] == 1
+    assert radar._database().read_bytes() == original
+
+
 def test_common_stock_cli_compact(data, tmp_path, monkeypatch, capfd):
     from openinvest import cli
     titled_form(tmp_path, 1, 1, "Depositary Shares")

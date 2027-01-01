@@ -66,6 +66,46 @@ def _instant(value: str) -> datetime:
     return instant
 
 
+class _PublicTime(NamedTuple):
+    """可见时间与可选的接收声明。两者都按绝对时刻比较，接收时间不能代替首次公开时间。"""
+
+    filed_at: datetime
+    accepted_at: datetime | None = None
+
+    @classmethod
+    def read(cls, item: dict) -> _PublicTime:
+        if not isinstance(item, dict):
+            raise ValueError("公开时间记录无效")
+        filed = _instant(item.get("filed_at"))
+        if filed > datetime.now(UTC):
+            raise ValueError("公开时刻不得晚于当前时间")
+        accepted = _instant(item["accepted_at"]) if "accepted_at" in item else None
+        if accepted is not None and accepted > filed:
+            raise ValueError("公开时间早于接收时刻")
+        return cls(filed, accepted)
+
+
+def _declared_at(conn: sqlite3.Connection, accession: str) -> datetime | None:
+    # 只有导入了外部接收声明的库才有此表。兼容没有该表的历史只读库。
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='form4_declared_times'").fetchone():
+        return None
+    row = conn.execute("SELECT accepted_at FROM form4_declared_times WHERE accession=?", (accession,)).fetchone()
+    return _instant(row[0]) if row else None
+
+
+def _check_acceptance(conn: sqlite3.Connection, key: str, header: str, declared: datetime | None) -> None:
+    # 另存外部声明，不能把它写入原件回执。即使是排除记录或跨入口重放也必须一致。
+    prior = _declared_at(conn, key)
+    received = _instant(header) if header else None
+    instants = {v for v in (prior, received, declared) if v is not None}
+    if len(instants) > 1:
+        raise ValueError(f"接收时刻与原件或已有声明冲突（{key}）")
+    if declared is not None and received is None and prior is None:
+        conn.execute("""CREATE TABLE IF NOT EXISTS form4_declared_times (
+            accession TEXT PRIMARY KEY, accepted_at TEXT NOT NULL)""")
+        conn.execute("INSERT INTO form4_declared_times VALUES (?,?)", (key, declared.isoformat()))
+
+
 def _cik(value: str) -> str:
     if not re.fullmatch(r"[0-9]{1,10}", value) or not int(value):
         raise ValueError("CIK 无效")
@@ -147,6 +187,9 @@ def _parse(record: dict, *, identity: tuple[str, str] | None = None,
 
     rows = []
     future = False
+    last_trade = filed.astimezone(EASTERN).date()
+    if accepted is not None:
+        last_trade = min(last_trade, accepted.astimezone(EASTERN).date())
     for tx in root.findall("nonDerivativeTable/nonDerivativeTransaction"):
         # 仅表一的 P 类买入。排除行权、赠与、衍生品、互换以及卖出。
         if (tx.findtext("transactionCoding/transactionCode", "").strip() != "P"
@@ -158,7 +201,7 @@ def _parse(record: dict, *, identity: tuple[str, str] | None = None,
         if price is None or shares is None:
             continue
         traded = _trade_date(tx.findtext("transactionDate/value", "").strip())
-        if traded > filed.astimezone(EASTERN).date() or (accepted and traded > accepted.date()):
+        if traded > last_trade:
             # 继续核对剩余交易。若另有无法解析的日期，不得为损坏的文件写入排除回执。
             future = True
             continue
@@ -301,12 +344,13 @@ def _json_records(stream):
             raise ValueError(f"第 {line_no} 行超过 2 MiB")
         try:
             record = json.loads(line)
-            issuer, rows = _parse(record)
-            stamp = _instant(record["filed_at"]).isoformat(timespec="microseconds")
+            proof = _PublicTime.read(record)
+            issuer, rows = _parse(record, accepted=proof.accepted_at)
+            stamp = proof.filed_at.isoformat(timespec="microseconds")
         except (ValueError, TypeError, OverflowError, RecursionError, etree.XMLSyntaxError) as exc:
             raise ValueError(f"第 {line_no} 行的申报无效，请核对编号、时间和 XML") from exc
         yield _Receipt(record["accession"], "", issuer, stamp, "verified", "",
-                       "eligible" if rows else "excluded"), rows
+                       "eligible" if rows else "excluded"), rows, proof.accepted_at
 
 
 def import_form4(path: Path) -> dict:
@@ -315,7 +359,11 @@ def import_form4(path: Path) -> dict:
         return _store(_json_records(stream))
 
 
-def _store(records: Iterable[tuple[_Receipt, list[tuple]]]) -> dict:
+# 原件的接收时刻在回执中。仅外部时间表或 JSONL 导入可另带一项接收声明。
+_Import = tuple[_Receipt, list[tuple]] | tuple[_Receipt, list[tuple], datetime | None]
+
+
+def _store(records: Iterable[_Import]) -> dict:
     """整批事务导入。重放同一申报不累加，同编号内容冲突时回滚并报告行号。"""
     db = _database()
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -333,9 +381,15 @@ def _store(records: Iterable[tuple[_Receipt, list[tuple]]]) -> dict:
             outcome TEXT NOT NULL)""")
         conn.execute("CREATE INDEX IF NOT EXISTS form4_visibility ON form4_scans(basis, visible_at)")
         conn.execute("BEGIN IMMEDIATE")
-        for line_no, (receipt, rows) in enumerate(records, 1):
+        for line_no, item in enumerate(records, 1):
+            receipt, rows = item[:2]
+            declared = item[2] if len(item) == 3 else None
             accession = receipt.accession
             existing = conn.execute("SELECT * FROM form4_scans WHERE accession=?", (accession,)).fetchone()
+            stored = _Receipt(*existing) if existing else None
+            if declared is not None or (stored and receipt.accepted_at):
+                header = receipt.accepted_at or (stored.accepted_at if stored else "")
+                _check_acceptance(conn, accession, header, declared)
             previous = conn.execute(
                 "SELECT * FROM discovery_candidates WHERE accession=? ORDER BY seq", (accession,),
             ).fetchall()
@@ -346,15 +400,14 @@ def _store(records: Iterable[tuple[_Receipt, list[tuple]]]) -> dict:
             elif not rows:
                 skipped += 1
             else:
-                if existing:
+                if stored is not None:
                     raise ValueError("已有回执未记录有效买入，不能用相同编号追加交易")
                 conn.executemany("INSERT INTO discovery_candidates VALUES (?,?,?,?,?,?,?,?)", rows)
                 inserted += 1
             # 同一批也可能先出现排除记录再出现买入。逐份写回执，任一冲突回滚整批。
-            if not existing:
+            if stored is None:
                 conn.execute("INSERT INTO form4_scans VALUES (?,?,?,?,?,?,?)", receipt)
                 continue
-            stored = _Receipt(*existing)
             if not receipt.agrees_with(stored):
                 raise ValueError("历史回执和已有记录冲突，请在独立数据目录复核")
             # 同编号的原件可补齐 JSONL 或季度表没有的文件头。不得改变时间依据、买入结论或已有字段。

@@ -162,7 +162,7 @@ def _master(payload: bytes, day: date, *, check_amendments: bool):
     }
 
 
-def _verified_times(path: Path | None, entries: dict) -> dict[str, datetime]:
+def _verified_times(path: Path | None, entries: dict) -> dict[str, radar._PublicTime]:
     """允许部分编号有可信公开时刻。其余文件仅从实际观测时刻生效。"""
     if path is None:
         return {}
@@ -171,16 +171,19 @@ def _verified_times(path: Path | None, entries: dict) -> dict[str, datetime]:
         for line in _read(path, _INDEX_LIMIT).splitlines():
             row = json.loads(line)
             accession = row["accession"]
-            stamp = radar._instant(row["filed_at"])
-            if accession not in entries or accession in result or stamp > datetime.now(UTC):
-                raise ValueError("编号或时刻无效")
-            result[accession] = stamp
+            proof = radar._PublicTime.read(row)
+            if accession not in entries or accession in result:
+                raise ValueError("编号无效或重复")
+            if proof.filed_at.astimezone(radar.EASTERN).date() < entries[accession].filed:
+                raise ValueError("公开时间早于申报日")
+            result[accession] = proof
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
-        raise ValueError("公开时间表必须逐行提供当日原始申报的唯一编号及带时区的公开时刻") from exc
+        raise ValueError("请核对公开时间表的唯一编号、时区、申报日及接收时刻") from exc
     return result
 
 
-def _processed(entries: dict[str, Filing], times: dict, indexed_at: datetime | None = None) -> set[str]:
+def _processed(entries: dict[str, Filing], times: dict[str, radar._PublicTime],
+               indexed_at: datetime | None = None) -> set[str]:
     db = radar._database()
     if not db.exists():
         return set()
@@ -232,7 +235,16 @@ def _processed(entries: dict[str, Filing], times: dict, indexed_at: datetime | N
                             or radar._instant(prior.visible_at) > indexed_at
                             or (prior.basis == "indexed" and key in times)):
                         raise ValueError(f"原件或时间依据与历史回放不兼容（{key}），请使用独立研究目录")
-    if any(key in known and radar._instant(known[key]) != stamp for key, stamp in times.items()):
+            for key in set(batch) & times.keys() & known.keys():
+                received = times[key].accepted_at
+                if received is None:
+                    continue
+                stored = receipts.get(key)
+                actual = (radar._instant(stored.accepted_at) if stored and stored.accepted_at
+                          else radar._declared_at(conn, key))
+                if actual != received:
+                    raise ValueError(f"提供的接收时刻与已有证据不符或缺少原件（{key}）")
+    if any(key in known and radar._instant(known[key]) != proof.filed_at for key, proof in times.items()):
         raise ValueError("提供的时间与已有可见时刻冲突，请单独核实，未覆盖历史数据")
     return set(known)
 
@@ -272,8 +284,8 @@ def _prefetch(entries: dict, pending: list[str], directory: Path | None, cancell
             cancelled.set()
 
 
-def _collect(entries: dict, directory: Path | None, times: dict, limit: int | None, done: set[str],
-             indexed_at: datetime | None = None) -> dict:
+def _collect(entries: dict, directory: Path | None, times: dict[str, radar._PublicTime], limit: int | None,
+             done: set[str], indexed_at: datetime | None = None) -> dict:
     # 一份申报出现两个以上不同 CIK 时，不属于单一发行人和单一申报人的筛选范围。
     joint = {key for key, entry in entries.items() if len(entry.ids) > 2}
     pending = sorted(set(entries) - done - joint)
@@ -297,7 +309,7 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
             transport_failures = 0
             # 只有显式归档模式可以用已校验的日索引时刻。它始终和逐份核实的公开时刻分开。
             if accession in times:
-                visible, basis = times[accession], "verified"
+                visible, basis = times[accession].filed_at, "verified"
             elif indexed_at is not None:
                 visible, basis = indexed_at, "indexed"
             else:
@@ -313,6 +325,8 @@ def _collect(entries: dict, directory: Path | None, times: dict, limit: int | No
                     raise
                 future = True
                 rows, accepted, issuer = [], exc.accepted, exc.issuer
+            if accession in times and times[accession].accepted_at not in (None, accepted.astimezone(UTC)):
+                raise ValueError("接收时刻与原件不符")
             # 补发索引日期可能更晚，回执必须保留文件头里核对过的原始申报日。
             receipt = radar._Receipt(accession, item.filed.isoformat(), issuer, visible.isoformat(timespec="microseconds"),
                                      basis, accepted.astimezone(UTC).isoformat(), "eligible" if rows else "excluded")
@@ -393,8 +407,7 @@ def scan_form4(day: str, *, index: Path | None = None, filings_dir: Path | None 
         data, source = sec.fetch_sec_master(session_day), "sec_daily_master"
     entries, stats = parse_master(data, session_day)
     times = _verified_times(filed_times, entries)
-    if indexed_at is not None and any(stamp > indexed_at or stamp.astimezone(radar.EASTERN).date() < entries[k].filed
-                                      for k, stamp in times.items()):
+    if indexed_at is not None and any(proof.filed_at > indexed_at for proof in times.values()):
         raise ValueError("公开时间不得早于申报日或晚于已知日索引时间")
     # 先复核旧编号，避免续采冲突时已经导入本次配套的市值。
     done = _processed(entries, times, indexed_at)

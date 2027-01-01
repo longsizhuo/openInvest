@@ -66,6 +66,8 @@ class _CommonStock:
                 raise ValueError(f"缺少核对证券名称的原件（{key}）")
             titles: list[str] = []
             item, rows, received, _ = radar._edgar_record(raw, radar._instant(stamp), (issuer, key), titles=titles)
+            if not accepted and radar._declared_at(conn, key) not in (None, received.astimezone(UTC)):
+                raise ValueError(f"接收时刻与原件不符（{key}）")
             # 不能仅靠编号拼接。即使同一申报人有多笔交易，也要核对每一行和文件头。
             if (rows != [r[:8] for r in reference] or len(titles) != len(rows)
                     or (day and day != item["filing_day"]) or (accepted and radar._instant(accepted) != received)):

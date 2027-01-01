@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from contextlib import closing
 
 import pytest
 import requests
@@ -48,6 +49,60 @@ def load(*records):
     path = radar.INVEST_ROOT / "fixtures.jsonl"
     path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
     return radar.import_form4(path)
+
+
+@pytest.mark.parametrize("received", [
+    "2026-12-30T21:00:00.000001Z", "2026-12-28T01:00:00Z", "2026-12-30", None,
+])
+def test_json_declared_acceptance_rejects_bad_order_and_rolls_back(received):
+    # 第二项的 UTC 日期看似与交易同日，但接收时美东仍是前一天。
+    with pytest.raises(ValueError, match="第 2 行"):
+        load(filing(), {**filing(2, 2), "accepted_at": received})
+    with closing(sqlite3.connect(radar._database())) as db:
+        assert db.execute("SELECT COUNT(*) FROM form4_scans").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM discovery_candidates").fetchone() == (0,)
+
+
+def test_json_declared_acceptance_is_not_an_original_header():
+    source = {**filing(), "accepted_at": "2026-12-30T16:00:00-05:00"}
+    assert load(source)["inserted_filings"] == 1
+    with closing(sqlite3.connect(radar._database())) as db:
+        assert db.execute("SELECT basis, accepted_at FROM form4_scans").fetchone() == ("verified", "")
+
+
+@pytest.mark.parametrize("order", ["json_first", "raw_first", "replay"])
+@pytest.mark.parametrize("code", ["P", "M"])
+def test_declared_acceptance_survives_replay_without_replacing_header(tmp_path, order, code):
+    path = tmp_path / "source.txt"
+    path.write_text(submission(code=code))
+    same = {**filing(code=code), "accepted_at": STAMP}
+    other = {**same, "accepted_at": "2026-12-30T20:59:59Z"}
+    if order == "raw_first":
+        radar.import_edgar_form4(STAMP, path=path)
+        with pytest.raises(ValueError, match="接收时刻"):
+            load(other)
+        load(same)
+    else:
+        load(other)
+        load(filing(code=code))
+        with pytest.raises(ValueError, match="接收时刻"):
+            if order == "replay":
+                load(same)
+            else:
+                radar.import_edgar_form4(STAMP, path=path)
+        path.write_text(submission(code=code, accepted="20261230155959"))
+        radar.import_edgar_form4(STAMP, path=path)
+    expectation = "2026-12-30T21:00:00+00:00" if order == "raw_first" else "2026-12-30T20:59:59+00:00"
+    with closing(sqlite3.connect(radar._database())) as db:
+        assert db.execute("SELECT accepted_at FROM form4_scans").fetchall() == [(expectation,)]
+
+
+def test_conflicting_declared_acceptance_rolls_back_whole_batch():
+    row = {**filing(), "accepted_at": STAMP}
+    with pytest.raises(ValueError, match="接收时刻"):
+        load(row, {**row, "accepted_at": "2026-12-30T20:59:59Z"})
+    # 失败批次不能留下待核实时间。改用另一时间可以正常导入。
+    assert load({**row, "accepted_at": "2026-12-30T20:00:00Z"})["inserted_filings"] == 1
 
 
 def test_cutoff_and_duplicate_replay():

@@ -815,6 +815,38 @@ def archived_master(archive, folder, **changes):
     return path
 
 
+@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize("received", ["2025-12-23T21:10:01Z", "2025-12-23", None])
+def test_invalid_declared_acceptance_precedes_cap_import(archive, tmp_path, received, archived):
+    if archived:
+        archive["index_archive"] = archived_master(archive, tmp_path)
+        del archive["index"]
+    jsonl(archive["filed_times"], {"accession": accession(1), "filed_at": BEFORE, "accepted_at": received})
+    with pytest.raises(ValueError, match="公开时间"):
+        scan.scan_form4(DAY, caps=jsonl(tmp_path / "caps", cap()), **archive)
+    assert not radar._database().exists()
+
+
+@pytest.mark.parametrize("number", [1, 3])
+def test_declared_acceptance_checked_for_new_and_existing_receipts(archive, tmp_path, number):
+    # 两个时间都在公开之前，但只有一个与原始文件头相符。排除回执与买入回执同样核对。
+    good = {"accession": accession(number), "filed_at": AT, "accepted_at": "2025-12-23T16:00:00-05:00"}
+    bad = {**good, "accepted_at": "2025-12-23T21:00:01Z"}
+    jsonl(archive["filed_times"], bad)
+    first = scan.scan_form4(DAY, **archive)["collection"]
+    assert first["failed"] == first["remaining"] == 1 and first["verified"] == 0
+    assert first["failure_examples"][0]["accession"] == accession(number)
+    jsonl(archive["filed_times"], good)
+    retry = scan.scan_form4(DAY, **archive)["collection"]
+    assert retry["verified"] == 1 and retry["remaining"] == 0
+    assert scan.scan_form4(DAY, **archive)["collection"]["already_processed"] == 3
+    jsonl(archive["filed_times"], bad)
+    with pytest.raises(ValueError, match="接收时刻"):
+        scan.scan_form4(DAY, caps=jsonl(tmp_path / "caps", cap()), **archive)
+    with closing(sqlite3.connect(radar._database())) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='form4_caps'").fetchone()
+
+
 def test_archived_index_never_becomes_verified_or_visible_early(archive, tmp_path, monkeypatch, capfd):
     from openinvest import cli
     from openinvest.services.form4_backtest import signals

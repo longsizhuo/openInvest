@@ -247,6 +247,35 @@ def original(n, **fields):
     return data.replace(f"0000000088-26-{n:06}", acc(n)).encode()
 
 
+@pytest.mark.parametrize("accepted", ["2024-01-04T17:45:01Z", "2024-01-04T12:44:59-05:00"])
+@pytest.mark.parametrize("number", [1, 6])
+def test_original_declared_acceptance_must_equal_header(tmp_path, source, accepted, number):
+    path = tmp_path / "proof.jsonl"
+    row = {"accession": acc(number), "filed_at": PUBLIC, "accepted_at": accepted}
+    path.write_text(json.dumps(row))
+    date_str = "2024-01-05" if number == 6 else "2024-01-03"
+    (tmp_path / (acc(number) + ".txt")).write_bytes(original(number, date=date_str))
+    with pytest.raises(ValueError, match="接收时刻"):
+        backfill_form4([source], DAY, DAY, filed_times=path, filings_dir=tmp_path)
+    assert not radar._database().exists()
+    path.write_text(json.dumps({**row, "accepted_at": "2024-01-04T12:45:00-05:00"}))
+    result = backfill_form4([source], DAY, DAY, filed_times=path, filings_dir=tmp_path)
+    assert result["eligible_filings"] == int(number == 1)
+    assert result["excluded_future_filings"] == int(number == 6)
+
+
+def test_quarter_declared_acceptance_checks_last_trade_in_eastern_time(tmp_path, source):
+    path = tmp_path / "proof.jsonl"
+    # 第二份申报有两笔买入，只有第二笔晚于接收时的美东日期。
+    row = {"accession": acc(2), "filed_at": PUBLIC, "accepted_at": "2024-01-04T04:59:59Z"}
+    path.write_text(json.dumps(row))
+    with pytest.raises(ValueError, match="接收"):
+        backfill_form4([source], DAY, DAY, filed_times=path)
+    assert not radar._database().exists()
+    path.write_text(json.dumps({**row, "accepted_at": "2024-01-04T05:00:00Z"}))
+    assert backfill_form4([source], DAY, DAY, filed_times=path)["eligible_filings"] == 1
+
+
 def test_original_plan_cli_does_not_import(tmp_path, source, monkeypatch, capfd):
     from openinvest import cli
     monkeypatch.setattr(sys, "stdout", sys.stdout)
