@@ -300,7 +300,7 @@
   <div class="wrap">
   <section class="ins" aria-labelledby="ins-h">
     <div class="sh" id="ins-h">安装到您的 Agent</div>
-    <p>这个网页是试用版。安装到您的个人 Agent 上会更理解您，还可以输入您的持仓等；持仓和决策记录只保存在您自己的电脑上。开源（MIT），完整说明见 <a href="https://github.com/longsizhuo/openInvest#quick-start" target="_blank" rel="noopener">GitHub</a>。</p>
+    <p>这个网页是试用版。连接个人 Agent 前，请确认要使用的账本。本地部署把账本保存在您的设备上，托管连接由服务端保存账本和决策记录。详见<a href="https://openinvest.involutionhell.com/docs/zh/privacy" target="_blank" rel="noopener">隐私政策</a>和 <a href="https://github.com/longsizhuo/openInvest#readme" target="_blank" rel="noopener">GitHub</a>。</p>
     <div class="it">
       <div class="it-bar" id="it-bar" role="tablist" aria-label="安装方式"></div>
       <div class="it-cmd" id="it-cmd"></div>
@@ -467,11 +467,11 @@ const INSTALL = [
   { label: "Claude Code", cmds: ["/plugin marketplace add longsizhuo/openInvest", "/plugin install invest@openinvest"],
     note: "自动注册 MCP server（含全部工具）+ 委员会 skills。安装后对 Claude 说“帮我初始化 invest”。Coordinator 路径不需要 API key。" },
   { label: "Codex", cmds: ["codex plugin marketplace add longsizhuo/openInvest", "codex plugin add invest@openinvest"],
-    note: "Codex 读同一份 SKILL.md。要 MCP 工具再跑：codex mcp add openinvest --env INVEST_HOME=$HOME/openInvest -- uvx openinvest-mcp" },
+    note: "Codex 读取同一份 SKILL.md。已有连接时请保留原配置。如需新增本地 MCP 连接，运行 codex mcp add openinvest --env INVEST_HOME=\"$HOME/openInvest\" -- uvx --from openinvest openinvest-mcp" },
   { label: "Hermes", cmds: ["hermes plugins install openinvest --enable"],
     note: "从 Hermes 官方插件目录安装审核过的版本（skills 以 openinvest:invest 加载）；老版本 Hermes 没有插件目录时用 hermes plugins install longsizhuo/openInvest/plugin --enable。MCP 工具：在 ~/.hermes/config.yaml 加 mcp_servers.openinvest → command: bash，args: [~/.hermes/plugins/openinvest/skills/invest/scripts/run.sh 的绝对路径, mcp]，trust: untrusted（写账本前 Hermes 会先问你）。" },
-  { label: "OpenClaw", cmds: ["openclaw plugins install clawhub:openinvest"],
-    note: "装 ClawHub 上的 bundle：skills 和 MCP server 一起注册。不支持 bundle 的旧版：在 ~/.openclaw/openclaw.json 的 mcp.servers 里声明 MCP server（command: uvx，args: [openinvest, mcp]），skills 从仓库的 plugin/skills 拷进 workspace。" },
+  { label: "OpenClaw", cmds: ["openclaw plugins install clawhub:@longsizhuo/openinvest"],
+    note: "插件包含技能和托管 MCP 配置。请核对发布者 @longsizhuo 和所需权限后再决定是否授权。仅接本地 MCP 时，可在 ~/.openclaw/openclaw.json 的 mcp.servers 下配置命令 uvx，参数为 openinvest 和 mcp。保留已有连接。" },
   { label: "GitHub", cmds: ["git clone https://github.com/longsizhuo/openInvest.git ~/openInvest && cd ~/openInvest && bash skills/install.sh"],
     note: "手动安装。后端在首次运行时自举（uv sync）。" },
 ];

@@ -99,11 +99,13 @@ codex plugin add invest@openinvest
 hermes plugins install openinvest --enable
 
 # OpenClaw
-openclaw plugins install clawhub:openinvest
+openclaw plugins install clawhub:@longsizhuo/openinvest
 
-# 本地 stdio MCP
-claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest-mcp
+# Claude Code 本地 stdio MCP
+claude mcp add --env INVEST_HOME="$HOME/openInvest" --transport stdio openinvest -- uvx --from openinvest openinvest-mcp
 ```
+
+OpenClaw 安装命令中的 `@longsizhuo/` 指定了插件包。省略前缀可能选中同名独立技能。插件包包含托管 MCP 配置，请核对发布者和[所需权限](https://docs.openclaw.ai/cli/plugins/install)后再决定是否授权，并保留已有的本地连接。
 
 完整自托管部署及 LLM 配置（默认 DeepSeek，支持任意 OpenAI 兼容接口）见 [docs/QUICK_START.md](docs/QUICK_START.md) 与 [docs/wiki/22-configuration.md](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/22-configuration.md)。
 

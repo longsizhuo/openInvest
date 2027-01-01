@@ -101,11 +101,13 @@ codex plugin add invest@openinvest
 hermes plugins install openinvest --enable
 
 # OpenClaw
-openclaw plugins install clawhub:openinvest
+openclaw plugins install clawhub:@longsizhuo/openinvest
 
-# Any local stdio MCP client
-claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest-mcp
+# Claude Code (stdio MCP)
+claude mcp add --env INVEST_HOME="$HOME/openInvest" --transport stdio openinvest -- uvx --from openinvest openinvest-mcp
 ```
+
+For OpenClaw, the `@longsizhuo/` prefix selects the plugin bundle. The unqualified name can select a standalone skill. The bundle includes a hosted MCP configuration. Check the publisher and [requested permissions](https://docs.openclaw.ai/cli/plugins/install) before approving. Keep any existing local connection.
 
 For full self-hosting setup and LLM provider configuration (DeepSeek by default, or any OpenAI-compatible API), see [docs/QUICK_START.md](docs/QUICK_START.md) and [docs/wiki/22-configuration.md](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/22-configuration.md).
 

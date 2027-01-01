@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -59,3 +60,22 @@ def test_setup_skill_run_sh_is_symlink_to_invest():
     setup = RUN_SH.parents[2] / "invest-setup/scripts/run.sh"
     assert setup.is_symlink()
     assert setup.resolve() == RUN_SH.resolve()
+
+
+def test_setup_uses_real_launcher_without_packaged_symlinks(tmp_path):
+    """ClawHub 会省略符号链接，配置和命令示例都应指向同一份实际文件。"""
+    skills = tmp_path / "插件 目录" / "skills"
+    launcher = skills / "invest/scripts/run.sh"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_bytes(RUN_SH.read_bytes())
+    source = RUN_SH.parents[2] / "invest-setup/references/local-onboarding.md"
+    guide = source.read_text(encoding="utf-8").replace("<skills-dir>", skills.as_posix())
+    commands = [shlex.split(line, comments=True) for line in guide.splitlines()
+                if line.startswith(("R=", "bash ")) and "/scripts/run.sh" in line]
+    script = launcher.as_posix()
+    assert [f"R={script}"] in commands
+    assert ["bash", script, "doctor"] in commands
+    assert any(cmd[:4] == ["bash", script, "init", "--from-stdin"] for cmd in commands)
+    assert "<skill-dir>/scripts/run.sh" not in guide
+    assert "(../../invest/references/onboarding.md)" in guide
+    assert (source.parent / "../../invest/references/onboarding.md").is_file()

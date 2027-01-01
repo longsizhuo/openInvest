@@ -15,30 +15,33 @@ Following OpenClaw's actual practice: **one skill = one working scenario**. So s
 was split out — the agent only loads invest-setup when `doctor` returns
 `needs_setup`; otherwise it loads only invest.
 
-See the detailed ADR in [`docs/wiki/11-rl-training.md`](../../docs/wiki/11-rl-training.md),
-"Prompt organization" section.
+For the project’s prompt organization, see the [SKILL.md design notes](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/11-rl-training.md).
 
-## Directory layout
+## Source checkout layout
 
 ```
-skills/invest-setup/
+plugin/skills/invest-setup/
 ├── SKILL.md                    ← invest-setup main entry, with frontmatter trigger
 ├── scripts/
 │   └── run.sh                  ← symlink → ../../invest/scripts/run.sh (reuse)
 ├── references/
+│   ├── local-onboarding.md
+│   ├── mcp-onboarding.md
 │   └── onboarding-detailed.md  ← symlink → ../../invest/references/onboarding.md
 └── README.md                   ← you are reading this
 ```
 
-scripts/ + references/ reuse the invest skill's implementation via symlinks to avoid
-duplicate maintenance.
+The Git checkout links to the files in `invest`. The ClawHub plugin bundle omits
+these symbolic links. For a local deployment, follow the [local setup guide](references/local-onboarding.md)
+and use `invest/scripts/run.sh` under the same skills directory. For a hosted
+connection, follow [MCP onboarding](references/mcp-onboarding.md).
 
 ## Installing into ~/.claude/skills/
 
-`../install.sh` installs both skills in one go:
+From the root of an openInvest Git checkout, install both skills for Claude Code.
 
 ```bash
-cd $INVEST_HOME && bash skills/install.sh
+bash skills/install.sh
 ```
 
 After installation:
