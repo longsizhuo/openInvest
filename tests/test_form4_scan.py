@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import date
 
 import pytest
@@ -198,10 +199,74 @@ def test_snapshot_conflict_and_time_integrity(tmp_path, archive):
         scan.scan_form4(DAY, **archive, min_cap_usd=321, max_cap_usd=123)
 
 
+def test_live_cap_cache_isolated_by_issuer(monkeypatch, tmp_path):
+    import yfinance
+
+    cache = sec.MarketCache(path=tmp_path / "q.db")
+    monkeypatch.setattr(sec, "MarketCache", lambda: cache)
+    # 先前只按股票代码缓存的供应链报价没有发行人凭据，不能转交给雷达。
+    stamp = sec.utc_now()
+    previous = {"market_cap": 40_000_000, "market_observed_at": stamp.isoformat()}
+    cache.put(sec._QUOTE_SOURCE, "DEMO", previous, scope=stamp.isoformat(), at=stamp)
+    directory = {88: sec._Issuer("First", ["DEMO"])}
+    monkeypatch.setattr(market, "_live_directory", lambda: directory)
+    calls = []
+
+    def quote(stock):
+        calls.append(stock.ticker)
+        return {"symbol": stock.ticker, "currency": "USD", "marketCap": len(calls) * 400_000_000}
+
+    monkeypatch.setattr(yfinance.Ticker, "get_info", quote)
+    first = [{"issuer_cik": "88", "symbol": "DEMO"}]
+    assert market.refresh_caps(first)["inserted"] == 1
+    assert market.refresh_caps([{"issuer_cik": "0000000088", "symbol": "DEMO"}])["inserted"] == 0
+    # 目录将同一代码转给另一家公司，即使旧报价未满一天，也必须新查。
+    directory.clear()
+    directory[77] = sec._Issuer("Second", ["DEMO"])
+    second = [{"issuer_cik": "77", "symbol": "DEMO"}]
+    assert market.refresh_caps(second)["inserted"] == 1
+    assert market.refresh_caps(second)["inserted"] == 0
+    assert calls == ["DEMO", "DEMO"]
+    with closing(sqlite3.connect(radar._database())) as db:
+        assert db.execute("SELECT issuer,amount FROM form4_caps ORDER BY issuer").fetchall() == [
+            ("0000000077", 800_000_000), ("0000000088", 400_000_000)
+        ]
+    assert cache.latest(sec._QUOTE_SOURCE, "DEMO", "", at=sec.utc_now()).value == previous
+
+
+@pytest.mark.parametrize("symbol", ["DEMO", "DEMO.B"])
+def test_live_cap_rejects_ambiguous_directory_without_quote(monkeypatch, symbol):
+    ticker = symbol.replace(".", "-")
+    owners = {i: sec._Issuer(str(i), [ticker]) for i in (77, 88)}
+    monkeypatch.setattr(market, "_live_directory", lambda: owners)
+    monkeypatch.setattr(sec, "_submit", lambda *a: pytest.fail("归属不唯一时不应发起报价"))
+    report = market.refresh_caps([{"issuer_cik": "88", "symbol": symbol}])
+    assert report == {"requested": 1, "unverified": 1, "unavailable": 0, "received": 0, "inserted": 0}
+    assert not radar._database().exists()
+
+
+@pytest.mark.parametrize("returned", [None, "", "WRONG", True])
+def test_live_cap_requires_provider_symbol(monkeypatch, tmp_path, returned):
+    import yfinance
+
+    cache = sec.MarketCache(path=tmp_path / "q.db")
+    monkeypatch.setattr(sec, "MarketCache", lambda: cache)
+    # 即便股票代码恰好能用布尔值转换成同名字符串，也必须由行情源明确返回字符串。
+    monkeypatch.setattr(market, "_live_directory", lambda: {88: sec._Issuer("Demo", ["TRUE"])})
+    info = {"currency": "USD", "marketCap": 400_000_000}
+    if returned is not None:
+        info["symbol"] = returned
+    monkeypatch.setattr(yfinance.Ticker, "get_info", lambda _: info)
+    report = market.refresh_caps([{"issuer_cik": "88", "symbol": "TRUE"}])
+    assert report["unavailable"] == 1 and report["inserted"] == report["received"] == 0
+    assert not radar._database().exists()
+
+
 def test_live_cap_quotes_require_matching_current_cik(monkeypatch, tmp_path):
     monkeypatch.setattr(market, "_live_directory", lambda: {88: sec._Issuer("Demo", ["DEMO"])})
     calls = []
-    def quote(ticker, now, live, deadline):
+    def quote(ticker, now, live, deadline, issuer_cik):
+        assert issuer_cik == "0000000088"
         calls.append(ticker)
         return {"market_cap": 456_000_000, "market_observed_at": now.isoformat()}, []
     monkeypatch.setattr(sec, "_market_quote", quote)

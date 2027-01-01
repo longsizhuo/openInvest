@@ -604,13 +604,15 @@ def _quote_values(info: dict, symbol: str) -> dict:
             "avg_dollar_volume": _positive(price * volume) if price is not None and volume is not None else None}
 
 
-def _market_quote(symbol: str, anchor: datetime, live: bool, deadline: float) -> tuple[dict, list[dict]]:
+def _market_quote(symbol: str, anchor: datetime, live: bool, deadline: float,
+                  issuer_cik: str | None = None) -> tuple[dict, list[dict]]:
     cache = MarketCache()
     issues: list[dict] = []
     lookup_at = utc_now() if live else anchor
+    # Form 4 的调用方已按 SEC 目录核对主体。以 CIK 隔离复用代码及来源不明的旧快照。
+    revision = f"cik:{issuer_cik}" if issuer_cik is not None else ""
     try:
-        # Retain visibility of snapshots written by earlier versions with a TTL.
-        row = cache.latest(_QUOTE_SOURCE, symbol, "", at=lookup_at, include_expired=True)
+        row = cache.latest(_QUOTE_SOURCE, symbol, revision, at=lookup_at, include_expired=True)
         if (row is not None and isinstance(row.value, dict)
                 and (not live or lookup_at - datetime.fromtimestamp(row.stored_at, UTC) <= _QUOTE_FRESHNESS)):
             return row.value, issues
@@ -638,6 +640,10 @@ def _market_quote(symbol: str, anchor: datetime, live: bool, deadline: float) ->
             code = "access_denied"
         issues.append(_error("market", code, symbol=symbol))
         return {}, issues
+    if issuer_cik is not None:
+        returned = info.get("symbol") if isinstance(info, dict) else None
+        if not isinstance(returned, str) or normalize_symbol(returned) != symbol:
+            return {}, issues
     quote = _quote_values(info, symbol) if isinstance(info, dict) else {}
     if not any(quote.values()):
         return {}, issues
@@ -647,7 +653,7 @@ def _market_quote(symbol: str, anchor: datetime, live: bool, deadline: float) ->
         if monotonic() < deadline:
             _create_local_db_dir(cache)
             cache.put(_QUOTE_SOURCE, symbol, quote, scope=received.isoformat(timespec="microseconds"),
-                      ttl=None, at=received)
+                      revision=revision, ttl=None, at=received)
     except _CACHE_ERRORS:
         issues.append(_error("market_cache", "write_failed", symbol=symbol))
     return quote, issues

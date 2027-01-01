@@ -15,6 +15,7 @@ from openinvest.calc.discovery_returns import HORIZONS, distribution, event_retu
 from openinvest.services import discovery_radar as radar
 from openinvest.services import form4_history as history
 from openinvest.services import form4_market as market
+from openinvest.services.symbol_map import normalize_symbol
 
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}")
 
@@ -33,6 +34,7 @@ def _prices(path: Path, sessions: list[date], as_of: date, benchmark: str) -> di
 
     dates = set(sessions)
     values = defaultdict(dict)
+    owners: dict[tuple[date, str], str] = {}
     with path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.reader(f)
         if next(reader, None) != ["date", "issuer_cik", "symbol", "adj_close_usd"]:
@@ -49,9 +51,12 @@ def _prices(path: Path, sessions: list[date], as_of: date, benchmark: str) -> di
                 key = (radar._cik(issuer) if issuer else "", symbol)
                 if d in values[key]:
                     raise ValueError
-                values[key][d] = value
             except (ValueError, OverflowError) as exc:
                 raise ValueError(f"第 {n} 行复权价无效、重复或不在交易日历中") from exc
+            # 基准行无发行人。个股按交易日核对归属，允许同一代码跨日更换主体。
+            if issuer and owners.setdefault((d, normalize_symbol(symbol)), key[0]) != key[0]:
+                raise ValueError(f"第 {n} 行复权价与同日记录冲突，同一股票代码对应多个发行人")
+            values[key][d] = value
     if ("", benchmark) not in values:
         raise ValueError("行情中缺少指定基准")
     return {k: pd.Series(list(v.values()), index=pd.to_datetime(list(v))).sort_index() for k, v in values.items()}

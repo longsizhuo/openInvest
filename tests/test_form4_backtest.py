@@ -74,6 +74,25 @@ def data(tmp_path):
                 caps=caps, details=True)
 
 
+@pytest.mark.parametrize(("code", "other"), [("DEMO", "DEMO"), ("CLASS.A", "CLASS-A")])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_prices_reject_simultaneous_issuers(data, code, other, reverse):
+    # 历史代码可以先后复用，但同一证券同一天的收盘价不能同时归属两个发行人。
+    lines = [f"2024-01-08,88,{code},7\n", f"2024-01-08,99,{other},7\n"]
+    with data["prices"].open("a", encoding="utf-8") as output:
+        output.writelines(lines[::-1] if reverse else lines)
+    with pytest.raises(ValueError, match="多个发行人"):
+        replay.backtest_form4(**data)
+
+
+def test_prices_allow_code_reuse_on_separate_days(data):
+    before = replay.backtest_form4(**data)
+    with data["prices"].open("a", encoding="utf-8") as output:
+        output.write("2024-01-08,99,DEMO,7\n2024-01-08,88,DEMO.A,1\n2024-01-08,77,DEMO.B,8\n")
+        output.write("2024-01-05,88,IWM,2\n2024-04-11,99,DEMO,7\n2024-04-11,88,DEMO,99\n")
+    assert replay.backtest_form4(**data) == before
+
+
 @pytest.mark.parametrize("all_caps", [True, False])
 def test_conflicting_symbols_do_not_pick_the_last_filing(data, all_caps):
     # 同一发行人有两种申报代码。最后一笔恰好有完整报价，也不能据此替整组选择证券。

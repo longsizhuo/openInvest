@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -155,12 +156,14 @@ def refresh_caps(candidates: list[dict]) -> dict:
         directory = _live_directory()
     except sec._SourceFailure:
         return {**report, "unverified": report["requested"]}
+    # 先核对完整目录。即使另一家发行人不在候选名单，也不能把同一代码的报价归给两家。
+    owners = Counter(code for listing in directory.values() for code in set(listing.symbols))
     snapshots = []
     for entry in candidates:
-        issuer, symbol = entry["issuer_cik"], entry["symbol"]
+        issuer, symbol = radar._cik(entry["issuer_cik"]), entry["symbol"]
         listing = directory.get(int(issuer))
         ticker = normalize_symbol(symbol)
-        if not listing or ticker not in listing.symbols:
+        if not listing or ticker not in listing.symbols or owners[ticker] != 1:
             report["unverified"] += 1
             continue
         # 本轮遇到行情限流或拒绝后不再发起报价。保留之前的快照，继续核对其他代码的归属。
@@ -171,7 +174,7 @@ def refresh_caps(candidates: list[dict]) -> dict:
         deadline = monotonic() + 12.0
         now = datetime.now(UTC)
         try:
-            task = sec._submit(sec._market_quote, ticker, now, True, deadline)
+            task = sec._submit(sec._market_quote, ticker, now, True, deadline, issuer)
             quote, issues = sec._result(task, deadline, "market")
             reason = next((e["code"] for e in issues if e["source"] == "market"
                            and e["code"] in {"rate_limited", "access_denied"}), None)
