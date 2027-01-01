@@ -39,6 +39,7 @@ class _CommonStock:
     transactions: int = 0
     included: int = 0
     missing_title: int = 0
+    sha256_matched: int = 0
 
     def summary(self) -> dict:
         return {"filings": self.filings, "transactions": self.transactions, "included": self.included,
@@ -49,10 +50,14 @@ class _CommonStock:
         from openinvest.services.form4_scan import read_submission
 
         chosen = set()
+        # 兼容只读旧库，缺摘要的记录只能核对字段，不能用本次文件补写原始证据。
+        stored = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='form4_originals'").fetchone()
+        join = "LEFT JOIN form4_originals o USING(accession)" if stored else ""
+        digest = "o.sha256" if stored else "NULL"
         records = conn.execute(
-            """SELECT d.accession,d.seq,d.filed_at,d.traded,d.issuer,d.symbol,d.buyer,d.amount,
-                      s.filing_day,s.accepted_at
-               FROM discovery_candidates d JOIN form4_scans s USING(accession)
+            f"""SELECT d.accession,d.seq,d.filed_at,d.traded,d.issuer,d.symbol,d.buyer,d.amount,
+                      s.filing_day,s.accepted_at,{digest}
+               FROM discovery_candidates d JOIN form4_scans s USING(accession) {join}
                WHERE d.filed_at BETWEEN ? AND ? AND (s.basis='verified' OR (? AND s.basis='indexed'))
                ORDER BY d.accession,d.seq""", (*interval, indexed),
         )
@@ -60,10 +65,14 @@ class _CommonStock:
             if not re.fullmatch(r"[0-9]{10}-[0-9]{2}-[0-9]{6}", key):
                 raise ValueError("研究库中的申报编号无效")
             reference = list(batch)
-            _, _, stamp, _, issuer, _, _, _, day, accepted = reference[0]
+            _, _, stamp, _, issuer, _, _, _, day, accepted, expected = reference[0]
             raw = read_submission(self.directory, key)
             if raw is None:
                 raise ValueError(f"缺少核对证券名称的原件（{key}）")
+            if expected is not None:
+                if radar._original_sha256(raw) != expected:
+                    raise ValueError(f"原件摘要与研究库不符（{key}）")
+                self.sha256_matched += 1
             titles: list[str] = []
             item, rows, received, _ = radar._edgar_record(raw, radar._instant(stamp), (issuer, key), titles=titles)
             if not accepted and radar._declared_at(conn, key) not in (None, received.astimezone(UTC)):
@@ -252,6 +261,8 @@ def backtest_form4(start: date, end: date, as_of: date, *, sessions: Path, price
     }
     if common is not None:
         report["common_stock_filter"] = common.summary()
+        report["original_checks"] = {"sha256_matched": common.sha256_matched,
+                                     "fields_only": common.filings - common.sha256_matched}
     if review is not None:
         report["amendment_review"] = review.summary(details)
         if usable and review.incomplete:

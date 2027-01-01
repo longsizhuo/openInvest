@@ -1,6 +1,7 @@
 """Form 4 发现器。仅显式导入或采集时联网，查询只用本地申报和市值快照，不读持仓。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -303,12 +304,21 @@ def _primary_xml(body: str, declared: str) -> str:
     return primary
 
 
+def _submission_bytes(payload: bytes) -> bytes:
+    """只消除 UTF-8 文件头和平台换行差异，保留附件、交易字段及其他空白。"""
+    return payload.removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n")
+
+
+def _original_sha256(payload: bytes) -> str:
+    return hashlib.sha256(_submission_bytes(payload)).hexdigest()
+
+
 def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | None,
                   *, indexed: tuple[date, str, set[str]] | None = None, titles: list[str] | None = None):
     """接收时间只作下限。不能用提交、交易或签字时间推断文件何时公开。"""
     if len(payload) > MAX_SUBMISSION:
         raise ValueError("EDGAR 文件超过 4 MiB")
-    text = payload.decode("utf-8-sig").replace("\r\n", "\n").strip()
+    text = _submission_bytes(payload).decode("utf-8").strip()
     header, separator, body = text.partition("</SEC-HEADER>")
     if not separator or not header.startswith("<SEC-DOCUMENT>") or not body.endswith("</SEC-DOCUMENT>"):
         raise ValueError("需要完整的 EDGAR 申报 .txt 文件")
@@ -386,7 +396,8 @@ def import_edgar_form4(filed_at: str | None, *, path: Path | None = None,
     accession = record["accession"]
     receipt = _Receipt(accession, record["filing_day"], issuer, filed.isoformat(timespec="microseconds"),
                        "verified", accepted.astimezone(UTC).isoformat(), "eligible" if rows else "excluded")
-    return {**_store([(receipt, rows)]), "accession": accession, "issuer_cik": issuer,
+    saved = _store([(receipt, rows)], originals={accession: _original_sha256(payload)})
+    return {**saved, "accession": accession, "issuer_cik": issuer,
             "accepted_at": accepted.astimezone(UTC).isoformat(), "filed_at": filed.isoformat(),
             "source_url": f"https://www.sec.gov/Archives/edgar/data/{int(issuer)}/{accession.replace('-', '')}/{accession}.txt"}
 
@@ -416,7 +427,7 @@ def import_form4(path: Path) -> dict:
 _Import = tuple[_Receipt, list[tuple]] | tuple[_Receipt, list[tuple], datetime | None]
 
 
-def _store(records: Iterable[_Import]) -> dict:
+def _store(records: Iterable[_Import], *, originals: dict[str, str] | None = None) -> dict:
     """整批事务导入。重放同一申报不累加，同编号内容冲突时回滚并报告行号。"""
     db = _database()
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -434,6 +445,10 @@ def _store(records: Iterable[_Import]) -> dict:
             outcome TEXT NOT NULL)""")
         conn.execute("CREATE INDEX IF NOT EXISTS form4_visibility ON form4_scans(basis, visible_at)")
         conn.execute("BEGIN IMMEDIATE")
+        # 摘要与回执和买入明细同批提交。只认解压后的完整原件，不能用季度表或 JSONL 代填。
+        if originals is not None:
+            conn.execute("""CREATE TABLE IF NOT EXISTS form4_originals (
+                accession TEXT PRIMARY KEY, sha256 TEXT NOT NULL CHECK(length(sha256)=64))""")
         for line_no, item in enumerate(records, 1):
             receipt, rows = item[:2]
             declared = item[2] if len(item) == 3 else None
@@ -460,14 +475,21 @@ def _store(records: Iterable[_Import]) -> dict:
             # 同一批也可能先出现排除记录再出现买入。逐份写回执，任一冲突回滚整批。
             if stored is None:
                 conn.execute("INSERT INTO form4_scans VALUES (?,?,?,?,?,?,?)", receipt)
-                continue
-            if not receipt.agrees_with(stored):
-                raise ValueError("历史回执和已有记录冲突，请在独立数据目录复核")
-            # 同编号的原件可补齐 JSONL 或季度表没有的文件头。不得改变时间依据、买入结论或已有字段。
-            header = (stored.filing_day or receipt.filing_day, stored.accepted_at or receipt.accepted_at)
-            if header != (stored.filing_day, stored.accepted_at):
-                conn.execute("UPDATE form4_scans SET filing_day=?, accepted_at=? WHERE accession=?",
-                             (*header, accession))
+            else:
+                if not receipt.agrees_with(stored):
+                    raise ValueError("历史回执和已有记录冲突，请在独立数据目录复核")
+                # 同编号的原件可补齐 JSONL 或季度表没有的文件头。不得改变时间依据、买入结论或已有字段。
+                header = (stored.filing_day or receipt.filing_day, stored.accepted_at or receipt.accepted_at)
+                if header != (stored.filing_day, stored.accepted_at):
+                    conn.execute("UPDATE form4_scans SET filing_day=?, accepted_at=? WHERE accession=?",
+                                 (*header, accession))
+            if originals is not None:
+                digest = originals[accession]
+                prior = conn.execute("SELECT sha256 FROM form4_originals WHERE accession=?", (accession,)).fetchone()
+                if prior is None:
+                    conn.execute("INSERT INTO form4_originals VALUES (?,?)", (accession, digest))
+                elif prior[0] != digest:
+                    raise ValueError(f"原件摘要与已有记录冲突（{accession}），已回滚")
     return {"status": "ok", "inserted_filings": inserted, "duplicate_filings": duplicate, "skipped_filings": skipped}
 
 

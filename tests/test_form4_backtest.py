@@ -553,6 +553,7 @@ def test_common_stock_cli_compact(data, tmp_path, monkeypatch, capfd):
     payload = json.loads(capfd.readouterr().out)
     assert payload["signals"] == 0 and "events" not in payload
     assert payload["common_stock_filter"]["missing_title"] == 1
+    assert payload["original_checks"] == {"sha256_matched": 0, "fields_only": 3}
 
 
 
@@ -643,3 +644,34 @@ def test_common_stock_respects_index_opt_in_and_amendments(indexed, tmp_path):
     assert event["signal_day"] == "2024-01-06" and event["reported_value"] == "24"
     assert amended["amendment_review"]["suspended_filings"] == 1
     assert amended["common_stock_filter"]["included"] == 3
+
+
+def test_original_digest_rejects_only_a_security_title_change(data, tmp_path):
+    # 金额、日期、角色和编号完全相同。仅把第一位买家的优先股改为普通股就会凭空多出触发。
+    first = titled_form(tmp_path, 1, 1, "Preferred Stock")
+    radar.import_edgar_form4(TIME, path=first)
+    titled_form(tmp_path, 2, 2, "Common Stock")
+    titled_form(tmp_path, 3, 2, "Common Stock")
+    before = replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    assert before["signals"] == 0
+    first.write_bytes(first.read_bytes().replace(b"Preferred Stock", b"Common Stock"))
+    original = radar._database().read_bytes()
+    with pytest.raises(ValueError, match="原件.*摘要"):
+        replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    assert radar._database().read_bytes() == original
+
+
+def test_original_digest_counts_only_pinned_uncompressed_content(data, tmp_path):
+    for seq, owner in [(1, 1), (2, 2), (3, 2)]:
+        file = titled_form(tmp_path, seq, owner, "Common Stock")
+        if seq == 1:
+            radar.import_edgar_form4(TIME, path=file)
+            encoded = file.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8-sig")
+            file.with_suffix(".txt.gz").write_bytes(gzip.compress(encoded))
+            file.unlink()
+    result = replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    assert result["signals"] == 1
+    assert result["original_checks"] == {"sha256_matched": 1, "fields_only": 2}
+    # 未提供原件的 JSONL 仍支持按字段核对。只读回放不得替它补写摘要。
+    save(paper(1, 1))
+    assert replay.backtest_form4(**data, common_stock_originals=tmp_path) == result

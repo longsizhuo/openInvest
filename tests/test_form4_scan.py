@@ -1082,3 +1082,19 @@ def test_cli_and_mcp_read_same_snapshot(archive, tmp_path, monkeypatch, capfd):
     cli.main()
     expected = json.loads(capfd.readouterr().out)["radar"]
     assert get_discovery_radar(as_of=AT, min_cap_usd=market.MIN_CAP, max_cap_usd=market.MAX_CAP) == expected
+
+
+def test_original_digest_includes_daily_exclusions_and_survives_resume(archive, tmp_path):
+    scan.scan_form4(DAY, **archive)
+    with closing(sqlite3.connect(radar._database())) as db:
+        actual = dict(db.execute("SELECT accession,sha256 FROM form4_originals"))
+    assert actual == {
+        accession(i): hashlib.sha256(body(i, "M" if i == 3 else "P").encode()).hexdigest()
+        for i in (1, 2, 3)
+    }
+    path = tmp_path / (accession(3) + ".txt")
+    path.write_bytes(path.read_bytes().replace(b"form4.xml", b"updated.xml"))
+    # 断点续采只跳过已处理编号，不能用后来的文件重写原件依据。
+    scan.scan_form4(DAY, **archive)
+    with pytest.raises(ValueError, match="原件.*摘要"):
+        radar.import_edgar_form4(AT, path=path)

@@ -150,11 +150,8 @@ def _clocks(records: dict, start: date, index_dir: Path | None, filed_times: Pat
     return clocks
 
 
-def _read_original(folder: Path, key: str, item: _Purchase, stamp: datetime):
-    """完整原件只用申报编号定位。对照头部和 XML 后以原件的买入明细为准。"""
-    payload = read_submission(folder, key)
-    if payload is None:
-        return None
+def _check_original(payload: bytes, key: str, item: _Purchase, stamp: datetime):
+    """对照头部和 XML 后以原件的买入明细为准。"""
     _, rows, accepted, issuer = radar._edgar_record(
         payload, stamp, (item.issuer, key), indexed=(item.filed, key, {item.issuer, item.buyer}),
     )
@@ -202,6 +199,7 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
             OverflowError, zlib.error, RecursionError) as exc:
         raise ValueError("季度文件、日索引或时间表损坏") from exc
     items = []
+    originals: dict[str, str] = {}
     missing_files, excluded_dates = [], []
     for key in sorted(clocks):
         proof, basis = clocks[key]
@@ -218,7 +216,13 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
                       for i, (day, amount) in enumerate(data.trades)]
         else:
             try:
-                source = _read_original(filings_dir, key, data, stamp)
+                payload = read_submission(filings_dir, key)
+                if payload is None:
+                    missing_files.append(key)
+                    continue
+                # 摘要取自实际解析的字节，包含因未来交易日而排除的原件。
+                originals[key] = radar._original_sha256(payload)
+                trades, accepted = _check_original(payload, key, data, stamp)
             except radar.FutureTradeDate as exc:
                 # 原文含未来交易日，整份剔除并列明编号。其余原件损坏或身份冲突仍终止整批。
                 excluded_dates.append(key)
@@ -228,10 +232,6 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
             except ValueError as exc:
                 raise ValueError(f"原件校验失败（{key}）{exc}") from exc
             else:
-                if source is None:
-                    missing_files.append(key)
-                    continue
-                trades, accepted = source
                 stats["checked_originals"] += 1
                 if trades and not data.trades:
                     stats["recovered_from_originals"] += 1
@@ -245,7 +245,7 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
         items.append((receipt, trades, proof.accepted_at))
         if trades:
             stats[basis] += 1
-    saved = radar._store(items)
+    saved = radar._store(items, originals=originals if filings_dir is not None else None)
     missing = sorted(records.keys() - clocks.keys())
     return {**saved, "status": "partial" if missing or missing_files else "ok",
             "start": start.isoformat(), "end": end.isoformat(), "quarters": len(quarters), "counts": dict(stats),

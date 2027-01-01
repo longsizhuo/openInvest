@@ -570,3 +570,29 @@ def test_untrusted_downloads_cannot_create_database(sec_download, problem):
             "89" if problem == "issuer" else "88", filing(2 if problem == "accession" else 1)["accession"],
         ))
     assert len(calls) == 1 and not radar._database().exists()
+
+
+@pytest.mark.parametrize("code", ["P", "M"])
+def test_original_digest_prevents_replacing_shares_at_the_same_total(tmp_path, code):
+    path = tmp_path / "filing.txt"
+    original = submission(price="10.50", shares="20", code=code).encode()
+    path.write_bytes(original)
+    radar.import_edgar_form4(STAMP, path=path)
+    path.write_bytes(submission(price="5.25", shares="40", code=code).encode())
+    with pytest.raises(ValueError, match="原件.*摘要"):
+        radar.import_edgar_form4(STAMP, path=path)
+    path.write_bytes(original)
+    result = radar.import_edgar_form4(STAMP, path=path)
+    assert result["inserted_filings"] == 0
+
+
+def test_original_digest_accepts_utf8_bom_and_windows_newlines_only(tmp_path):
+    path = tmp_path / "filing.txt"
+    source = submission()
+    path.write_bytes(source.encode())
+    radar.import_edgar_form4(STAMP, path=path)
+    path.write_bytes(source.replace("\n", "\r\n").encode("utf-8-sig"))
+    assert radar.import_edgar_form4(STAMP, path=path)["duplicate_filings"] == 1
+    path.write_bytes(source.replace("form4.xml", "replaced.xml").replace("\n", "\r\n").encode("utf-8-sig"))
+    with pytest.raises(ValueError, match="原件.*摘要"):
+        radar.import_edgar_form4(STAMP, path=path)

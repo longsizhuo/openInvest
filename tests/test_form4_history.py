@@ -409,3 +409,23 @@ def test_bad_original_aborts_the_whole_batch(tmp_path, source, mode):
     with pytest.raises(ValueError, match="原件校验失败"):
         backfill_form4([source], DAY, DAY, filed_times=clocks(tmp_path, (1, PUBLIC), (2, stamp)), filings_dir=tmp_path)
     assert not radar._database().exists()
+
+
+@pytest.mark.parametrize("traded", ["2024-01-03", "2024-01-05"])
+def test_original_digest_quarter_change_rolls_back_the_batch(source, tmp_path, traded):
+    first, second = (tmp_path / (acc(i) + ".txt") for i in (1, 2))
+    first.write_bytes(original(1))
+    stable = original(2, date=traded)
+    second.write_bytes(stable)
+    backfill_form4([source], DAY, DAY, filed_times=clocks(tmp_path, (2, PUBLIC)), filings_dir=tmp_path)
+    second.write_bytes(stable.replace(b"form4.xml", b"new.xml"))
+    proof = clocks(tmp_path, (1, PUBLIC), (2, PUBLIC))
+    with pytest.raises(ValueError, match="原件.*摘要"):
+        backfill_form4([source], DAY, DAY, filed_times=proof, filings_dir=tmp_path)
+    with closing(sqlite3.connect(radar._database())) as db:
+        assert db.execute("SELECT accession FROM form4_scans").fetchall() == [(acc(2),)]
+        assert db.execute("SELECT accession,sha256 FROM form4_originals").fetchall() == [
+            (acc(2), hashlib.sha256(stable).hexdigest()),
+        ]
+    second.write_bytes(stable)
+    assert backfill_form4([source], DAY, DAY, filed_times=proof, filings_dir=tmp_path)["inserted_filings"] == 1

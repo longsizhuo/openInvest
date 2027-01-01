@@ -329,7 +329,7 @@ def _collect(entries: dict, directory: Path | None, times: dict[str, radar._Publ
             # 补发索引日期可能更晚，回执必须保留文件头里核对过的原始申报日。
             receipt = radar._Receipt(accession, item.filed.isoformat(), issuer, visible.isoformat(timespec="microseconds"),
                                      basis, accepted.astimezone(UTC).isoformat(), "eligible" if rows else "excluded")
-            saved = radar._store([(receipt, rows)])
+            saved = radar._store([(receipt, rows)], originals={accession: radar._original_sha256(payload)})
         except sec.SecArchiveError as exc:
             # 按编号读取结果，实际拒绝可能来自排在后面的请求。未发出的编号留待续采，不计入失败数。
             if exc.code == "batch_cancelled":
