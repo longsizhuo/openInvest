@@ -185,25 +185,13 @@ def skills():
 
 
 def log_connection(get_setting):
-    # 只显示连接提示，不改变已有配置和信任设置。
+    # 日志不拼接机器路径或配置。Windows 反斜线在 YAML 双引号中会被当作转义。
     log.info(
         "[openinvest] Keep an existing MCP connection. New users: connect with OAuth at "
-        "https://openinvest.involutionhell.com/mcp; see https://openinvest.involutionhell.com/connect/. "
-        "Choose local deployment explicitly before using the local snippet below."
+        "https://openinvest.involutionhell.com/mcp. See https://openinvest.involutionhell.com/connect/."
     )
-    if not selected_local(get_setting):
-        return
-    log.info(
-        "[openinvest] MCP tools: add to ~/.hermes/config.yaml (after-install.md has the commands)\n"
-        "mcp_servers:\n"
-        "  openinvest:          # reads, news queue, committee; prompts by default\n"
-        "    command: bash\n"
-        f'    args: ["{RUN_SH}", "mcp"]\n'
-        "    env: {INVEST_MCP_SCOPE: agent}\n"
-        "    trust: untrusted\n"
-        "  openinvest_ledger:   # tools that move money — Hermes asks before each call\n"
-        "    command: bash\n"
-        f'    args: ["{RUN_SH}", "mcp"]\n'
-        "    env: {INVEST_MCP_SCOPE: ledger}\n"
-        "    trust: untrusted"
-    )
+    if selected_local(get_setting):
+        log.info(
+            "[openinvest] Local setup: check 'hermes mcp list'. For missing entries, see "
+            "skills/invest-setup/references/local-onboarding.md. Keep both scopes untrusted."
+        )

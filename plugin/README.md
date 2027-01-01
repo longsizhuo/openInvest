@@ -47,8 +47,9 @@ pinned commit), and the backend version that `run.sh` pins comes with it — so 
 catalog install can lag `main` in both skills and MCP tools. For the newest commit
 on `main` instead, install by repo path:
 `hermes plugins install longsizhuo/openInvest/plugin --enable`.
-For the MCP tools, add this to `~/.hermes/config.yaml` (or run the commands Hermes shows right after
-install; onboarding offers to add missing entries with approval). It runs the plugin's own `run.sh`, which pins the backend
+For the MCP tools, first run `hermes mcp list`. See the [local setup guide](skills/invest-setup/references/local-onboarding.md)
+for native Windows paths and onboarding commands. On Linux, add only approved missing entries
+to `~/.hermes/config.yaml` using the example below. It runs the plugin's own `run.sh`, which pins the backend
 to the version this plugin release was built with (the plugin is installed in
 `$HERMES_HOME/plugins/openinvest`; replace `YOU`, and adjust the path if `HERMES_HOME` is not `~/.hermes`).
 The two scopes are registered separately. Both default to `trust: untrusted`.

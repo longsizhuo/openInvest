@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 PLUGIN = Path(__file__).resolve().parent.parent / "plugin"
 
@@ -58,6 +59,36 @@ def test_register_wires_skills_rule_and_hook(plugin):
     assert {"invest", "invest-setup"} <= set(ctx.skills)
     assert "openinvest tools first" in ctx.sections["openinvest.routing"]
     assert "pre_llm_call" in ctx.hooks
+
+
+@pytest.mark.parametrize("mode", ["local", "remote"])
+def test_connection_hint_does_not_publish_machine_paths(plugin, monkeypatch, caplog, mode):
+    # 安装路径含空格、中文或反斜线时，日志不应生成会被误用的 YAML。
+    monkeypatch.setattr(plugin._brief, "RUN_SH", r"C:\Users\示例 甲\skills\invest\scripts\run.sh")
+    caplog.set_level("INFO", logger=plugin._brief.log.name)
+    plugin.register(_Ctx({"connection_mode": mode, "invest_home": "private-local-ledger"}))
+    assert "Keep an existing MCP connection" in caplog.text
+    assert "mcp_servers:" not in caplog.text and "private-local-ledger" not in caplog.text
+    assert "示例" not in caplog.text
+    assert ("hermes mcp list" in caplog.text) == (mode == "local")
+    assert ("local-onboarding.md" in caplog.text) == (mode == "local")
+
+
+def test_windows_local_onboarding_uses_native_launcher_for_both_scopes():
+    # Windows 检出可能把安装向导的符号链接写成仅含目标名的文本，须直接指向真实脚本。
+    guide = (PLUGIN / "skills/invest-setup/references/local-onboarding.md").read_text(encoding="utf-8")
+    section = guide.split("#### Windows (native Hermes)", 1)[1].split("\n#### ", 1)[0]
+    snippet = section.split("```yaml\n", 1)[1].split("```", 1)[0]
+    servers = yaml.safe_load(snippet)["mcp_servers"]
+    assert set(servers) == {"openinvest", "openinvest_ledger"}
+    for name, scope in (("openinvest", "agent"), ("openinvest_ledger", "ledger")):
+        entry = servers[name]
+        assert entry["command"] == "C:/Program Files/Git/bin/bash.exe"
+        script, action = entry["args"]
+        assert script == "C:/Users/YOU/.hermes/plugins/openinvest/skills/invest/scripts/run.sh"
+        assert action == "mcp" and (PLUGIN / "skills/invest/scripts/run.sh").is_file()
+        assert entry["env"] == {"INVEST_MCP_SCOPE": scope, "INVEST_HOME": "C:/Users/YOU/openInvest"}
+        assert entry["trust"] == "untrusted"
 
 
 def test_old_hermes_without_new_apis_still_loads(plugin):
