@@ -1,5 +1,14 @@
 # Troubleshooting (read when doctor is all green but things still fail)
 
+## Hermes keeps an older openInvest plugin
+
+Check `hermes --version` and the plugin's `requires_hermes` field. The
+[SDK](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/sdk-guide/)
+entry needs Hermes 1.1.0 or later. Older hosts can keep their existing plugin.
+After upgrading Hermes, retry `hermes plugins update openinvest` if the catalog
+has a newer compatible release. Keep the existing connection and ledger.
+The MCP server can still be used independently of the plugin.
+
 ## `status` succeeds but live prices are 0 or missing
 
 **Cause**: yfinance is rate-limited, or the asset's market is closed and the DB cache fallback

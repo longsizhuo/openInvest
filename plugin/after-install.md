@@ -1,5 +1,8 @@
 # openInvest
 
+The Hermes plugin uses the Python SDK in Hermes 1.1.0 and later. The separate
+MCP connection keeps its existing settings when you update the plugin.
+
 Keep an existing openInvest connection. For a new connection, the recommended option is the official remote MCP:
 
 ```yaml

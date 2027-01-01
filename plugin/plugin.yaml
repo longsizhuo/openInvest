@@ -5,6 +5,8 @@ name: openinvest
 version: "0.40.1" # x-release-please-version
 description: openInvest ledger and Agent-run research skills. Keep an existing MCP connection; new users can connect to the official remote service with OAuth. Local deployment, backup/restore and explicitly enabled local digest remain available.
 author: longsizhuo
+# 目录插件从此版本起使用公开的 Python SDK，旧宿主保留原先固定的版本。
+requires_hermes: ">=1.1.0"
 # The backend runs in its own uvx environment; keep Hermes from merging the repo's pyproject
 # (needed when installed from the repo root, where pyproject.toml sits next to this file).
 python_runtime: external

@@ -1,4 +1,4 @@
-"""Hermes 插件入口（plugin/__init__.py）：路由规则 + 账本摘要注入。
+"""Hermes 仓库根目录兼容入口及两种入口共用的账本摘要。
 
 2026-10-27 hermes-clone 实测：Hermes 不注入 MCP instructions，Agent 问持仓股只去网页搜索。
 守：subagent / cron 不注入；同一会话摘要不变不重复注入（每轮往历史里堆）；摘要变了再注入；
@@ -19,7 +19,7 @@ PLUGIN = Path(__file__).resolve().parent.parent / "plugin"
 
 @pytest.fixture
 def plugin():
-    spec = importlib.util.spec_from_file_location("_oi_plugin_test", PLUGIN / "__init__.py")
+    spec = importlib.util.spec_from_file_location("_oi_plugin_test", PLUGIN.parent / "__init__.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -73,21 +73,21 @@ def test_old_hermes_without_new_apis_still_loads(plugin):
 
 def test_injects_on_first_turn_and_only_when_digest_changes(plugin, monkeypatch):
     calls = []
-    monkeypatch.setattr(plugin, "_spawn", lambda fn: fn())                # 后台刷新改成同步，好断言
-    monkeypatch.setattr(plugin.subprocess, "run", _fake_run(
+    monkeypatch.setattr(plugin._brief, "_spawn", lambda fn: fn())                # 后台刷新改成同步，好断言
+    monkeypatch.setattr(plugin._brief.subprocess, "run", _fake_run(
         ["[openInvest] Holdings: NVDA.", "[openInvest] Holdings: NVDA.", "[openInvest] Holdings: NVDA, GC=F."], calls))
     ctx = _Ctx({"invest_home": "/data/invest"})
     plugin.register(ctx)
     hook = ctx.hooks["pre_llm_call"]
     clock = [1000.0]
-    monkeypatch.setattr(plugin.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(plugin._brief.time, "monotonic", lambda: clock[0])
 
     assert hook(session_id="s1", platform="cli") == {"context": "[openInvest] Holdings: NVDA."}
     assert hook(session_id="s1", platform="cli") is None             # 缓存期内，同一摘要
     assert hook(session_id="s2", platform="cli") == {"context": "[openInvest] Holdings: NVDA."}  # 新会话首轮
-    clock[0] += plugin.BRIEF_TTL_SECONDS + 1
+    clock[0] += plugin._brief.BRIEF_TTL_SECONDS + 1
     assert hook(session_id="s1", platform="cli") is None             # 重新取到相同摘要，不重复注入
-    clock[0] += plugin.BRIEF_TTL_SECONDS + 1
+    clock[0] += plugin._brief.BRIEF_TTL_SECONDS + 1
     assert hook(session_id="s1", platform="cli")["context"].endswith("GC=F.")  # 账本变了
     assert calls == ["/data/invest"] * 3                                 # 只在缓存过期时调 run.sh
 
@@ -95,15 +95,15 @@ def test_injects_on_first_turn_and_only_when_digest_changes(plugin, monkeypatch)
 def test_stale_digest_is_served_while_refreshing_in_background(plugin, monkeypatch):
     """只有什么都没缓存的第一次要等 run.sh；之后过期了先给旧摘要，后台刷新，不卡这一轮。"""
     calls, spawned = [], []
-    monkeypatch.setattr(plugin.subprocess, "run", _fake_run(["[openInvest] Holdings: NVDA."], calls))
-    monkeypatch.setattr(plugin, "_spawn", spawned.append)
+    monkeypatch.setattr(plugin._brief.subprocess, "run", _fake_run(["[openInvest] Holdings: NVDA."], calls))
+    monkeypatch.setattr(plugin._brief, "_spawn", spawned.append)
     clock = [1000.0]
-    monkeypatch.setattr(plugin.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(plugin._brief.time, "monotonic", lambda: clock[0])
     ctx = _Ctx({"connection_mode": "local"})
     plugin.register(ctx)
     hook = ctx.hooks["pre_llm_call"]
     assert hook(session_id="s1", platform="cli")["context"].endswith("NVDA.")
-    clock[0] += plugin.BRIEF_TTL_SECONDS + 1
+    clock[0] += plugin._brief.BRIEF_TTL_SECONDS + 1
     assert hook(session_id="s2", platform="cli")["context"].endswith("NVDA.")
     assert len(calls) == 1 and len(spawned) == 1                          # 刷新交给了后台线程
 
@@ -115,22 +115,22 @@ def test_failed_brief_backs_off_instead_of_retrying_every_ttl(plugin, monkeypatc
         calls.append(cmd)
         raise subprocess.TimeoutExpired("bash", 15)                     # 首装 uvx 还在下依赖
 
-    monkeypatch.setattr(plugin.subprocess, "run", run)
+    monkeypatch.setattr(plugin._brief.subprocess, "run", run)
     clock = [1000.0]
-    monkeypatch.setattr(plugin.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(plugin._brief.time, "monotonic", lambda: clock[0])
     ctx = _Ctx({"connection_mode": "local"})
     plugin.register(ctx)
     hook = ctx.hooks["pre_llm_call"]
     assert hook(session_id="s", platform="cli") is None
-    clock[0] += plugin.BRIEF_TTL_SECONDS + 1
+    clock[0] += plugin._brief.BRIEF_TTL_SECONDS + 1
     assert hook(session_id="s", platform="cli") is None and len(calls) == 1
-    clock[0] += plugin.BRIEF_RETRY_SECONDS
+    clock[0] += plugin._brief.BRIEF_RETRY_SECONDS
     hook(session_id="s", platform="cli")
     assert len(calls) == 2
 
 
 def test_without_session_id_injects_every_turn(plugin, monkeypatch):
-    monkeypatch.setattr(plugin.subprocess, "run", _fake_run(["[openInvest] Holdings: NVDA."], []))
+    monkeypatch.setattr(plugin._brief.subprocess, "run", _fake_run(["[openInvest] Holdings: NVDA."], []))
     ctx = _Ctx({"connection_mode": "local"})
     plugin.register(ctx)
     hook = ctx.hooks["pre_llm_call"]
@@ -147,7 +147,7 @@ def test_inject_digest_off_keeps_only_the_routing_rule(plugin, value):
 @pytest.mark.parametrize("platform", ["subagent", "cron", "discord", "telegram", "qq", "web", "", None, "unknown"])
 def test_only_cli_may_read_or_reuse_local_digest(plugin, monkeypatch, platform):
     calls = []
-    monkeypatch.setattr(plugin.subprocess, "run", _fake_run(["[openInvest] private"], calls))
+    monkeypatch.setattr(plugin._brief.subprocess, "run", _fake_run(["[openInvest] private"], calls))
     ctx = _Ctx({"connection_mode": "local"})
     plugin.register(ctx)
     hook = ctx.hooks["pre_llm_call"]
@@ -161,7 +161,7 @@ def test_only_cli_may_read_or_reuse_local_digest(plugin, monkeypatch, platform):
 
 def test_digest_follows_home_and_opt_out(plugin, monkeypatch):
     calls = []
-    monkeypatch.setattr(plugin.subprocess, "run", _fake_run(["[openInvest] A", "[openInvest] B"], calls))
+    monkeypatch.setattr(plugin._brief.subprocess, "run", _fake_run(["[openInvest] A", "[openInvest] B"], calls))
     ctx = _Ctx({"invest_home": "/a"})
     plugin.register(ctx)
     hook = ctx.hooks["pre_llm_call"]
@@ -179,7 +179,7 @@ def test_switch_during_fetch_discards_result(plugin, monkeypatch):
     def fetch(home):
         ctx.config["connection_mode"] = "remote"
         return "[openInvest] private"
-    monkeypatch.setattr(plugin, "_fetch_brief", fetch)
+    monkeypatch.setattr(plugin._brief, "_fetch_brief", fetch)
     assert ctx.hooks["pre_llm_call"](platform="cli") is None
 
 
@@ -193,7 +193,7 @@ def test_brief_failure_injects_nothing(plugin, monkeypatch, result):
             raise result
         return subprocess.CompletedProcess(cmd, 2, result, "")
 
-    monkeypatch.setattr(plugin.subprocess, "run", run)
+    monkeypatch.setattr(plugin._brief.subprocess, "run", run)
     ctx = _Ctx({"connection_mode": "local"})
     plugin.register(ctx)
     assert ctx.hooks["pre_llm_call"](session_id="s", platform="cli") is None
@@ -206,7 +206,7 @@ def test_claude_code_session_start_hook_runs_brief():
 
 @pytest.mark.parametrize("config", [{}, {"connection_mode": "remote"}, {"connection_mode": "remote", "invest_home": "/private/local-ledger"}])
 def test_remote_or_unselected_connection_never_reads_local_digest(plugin, monkeypatch, config):
-    monkeypatch.setattr(plugin.subprocess, "run", lambda *a, **k: pytest.fail("remote connection launched local ledger"))
+    monkeypatch.setattr(plugin._brief.subprocess, "run", lambda *a, **k: pytest.fail("remote connection launched local ledger"))
     ctx = _Ctx(config)
     plugin.register(ctx)
     assert ctx.hooks["pre_llm_call"](session_id="s", platform="cli") is None
@@ -214,7 +214,7 @@ def test_remote_or_unselected_connection_never_reads_local_digest(plugin, monkey
 
 def test_switching_from_local_to_remote_does_not_serve_cached_local_digest(plugin, monkeypatch):
     calls = []
-    monkeypatch.setattr(plugin.subprocess, "run", _fake_run(["[openInvest] Holdings: TEST."], calls))
+    monkeypatch.setattr(plugin._brief.subprocess, "run", _fake_run(["[openInvest] Holdings: TEST."], calls))
     ctx = _Ctx({"connection_mode": "local"})
     plugin.register(ctx)
     hook = ctx.hooks["pre_llm_call"]
@@ -257,17 +257,17 @@ def test_brief_subprocess_receives_only_allowed_environment(plugin, monkeypatch,
 
     def run(cmd, **kw):
         calls.append(kw["env"])
-        assert cmd == ["bash", str(plugin.RUN_SH), "brief", "--text"]
+        assert cmd == ["bash", str(plugin._brief.RUN_SH), "brief", "--text"]
         return subprocess.CompletedProcess(cmd, 0, "[openInvest] fixture", "")
 
-    monkeypatch.setattr(plugin.subprocess, "run", run)
+    monkeypatch.setattr(plugin._brief.subprocess, "run", run)
     ctx = _Ctx({"connection_mode": "local", "invest_home": selected_ledger})
     plugin.register(ctx)
     assert ctx.hooks["pre_llm_call"](session_id="local", platform="cli") == {
         "context": "[openInvest] fixture",
     }
     assert calls[0]["INVEST_HOME"] == selected_ledger
-    assert plugin._fetch_brief(None) == "[openInvest] fixture"
+    assert plugin._brief._fetch_brief(None) == "[openInvest] fixture"
     for actual, home in zip(calls, [selected_ledger, ambient_ledger], strict=True):
         # Some hosts set additional locale variables; no other parent keys may leak.
         assert {k: v for k, v in actual.items() if k in allowed} == {**allowed, "INVEST_HOME": home}
@@ -278,15 +278,15 @@ def test_brief_subprocess_receives_only_allowed_environment(plugin, monkeypatch,
 def test_windows_brief_supplies_tmpdir_without_inheriting_windows_env(plugin, monkeypatch, tmp_path):
     monkeypatch.delenv("TMPDIR", raising=False)
     monkeypatch.setenv("TEMP", str(tmp_path))
-    monkeypatch.setattr(plugin.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(plugin._brief.tempfile, "gettempdir", lambda: str(tmp_path))
 
     def run(cmd, **kw):
         assert kw["env"]["TMPDIR"] == tmp_path.as_posix()
         assert "TEMP" not in kw["env"]
         return subprocess.CompletedProcess(cmd, 0, "[openInvest] fixture", "")
 
-    monkeypatch.setattr(plugin.subprocess, "run", run)
-    assert plugin._fetch_brief(None) == "[openInvest] fixture"
+    monkeypatch.setattr(plugin._brief.subprocess, "run", run)
+    assert plugin._brief._fetch_brief(None) == "[openInvest] fixture"
 
 
 def test_hermes_cron_is_explicit_opt_in():
