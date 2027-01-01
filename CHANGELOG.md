@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.79.1](https://github.com/longsizhuo/openInvest/compare/v0.79.0...v0.79.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **holdings:** distinguish omitted cash from confirmed zero on onboarding ([601c4a5](https://github.com/longsizhuo/openInvest/commit/601c4a57e75257d6f4c40db0738776178894fa52))
+* **holdings:** make imported currency aliases readable and reject ambiguous balances ([a122a6b](https://github.com/longsizhuo/openInvest/commit/a122a6bd7df8a69d97964055bf53caf6e350d7a8))
+* **holdings:** prevent zero-unit imports and preserve cash on retry ([#712](https://github.com/longsizhuo/openInvest/issues/712)) ([44a92df](https://github.com/longsizhuo/openInvest/commit/44a92dfac88d1762cf08af4bd43a5d21bf30f871))
+* **holdings:** recheck initialization under lock and preserve balances and receipts ([3939a03](https://github.com/longsizhuo/openInvest/commit/3939a038ad7b22c2755db9c37e9dc1f84fe897fb))
+* **holdings:** reject missing and non-positive position quantities on import ([77fe786](https://github.com/longsizhuo/openInvest/commit/77fe7865cdd5ab3d449e29a4840409c2072e8ef0))
+
 ## [0.79.0](https://github.com/longsizhuo/openInvest/compare/v0.78.4...v0.79.0) (2026-12-31)
 
 
