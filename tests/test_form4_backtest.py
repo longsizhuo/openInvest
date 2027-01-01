@@ -1,8 +1,11 @@
 """仅使用合成申报和复权价，测试跨日窗口、收益端点与缺报处理。"""
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import sys
+import zipfile
 from datetime import date, timedelta
 
 import pytest
@@ -223,3 +226,187 @@ def test_offline_cli(data, mode, monkeypatch, capfd):
         cli.main()
         result = json.loads(capfd.readouterr().out)
         assert "events" not in result and result["horizons"]["30d"]["n"] == 1
+
+
+def amendment_files(folder, *, stamp="2024-01-05T04:59:59Z", owner=1, original="04-JAN-2024",
+                    indexed_owner=None, include_form=True, include_index=True):
+    filing_id = "0000000088-24-000091"
+    quarter = folder / "amendments.zip"
+    with zipfile.ZipFile(quarter, "w") as z:
+        header = "ACCESSION_NUMBER\tDOCUMENT_TYPE\tFILING_DATE\tISSUERCIK\tDATE_OF_ORIG_SUB\n"
+        owners = "ACCESSION_NUMBER\tRPTOWNERCIK\n"
+        if include_form:
+            header += f"{filing_id}\t4/A\t04-JAN-2024\t88\t{original}\n"
+            owners += f"{filing_id}\t{owner}\n"
+        z.writestr("SUBMISSION.tsv", header)
+        z.writestr("REPORTINGOWNER.tsv", owners)
+    body = ("Description: Daily Index of EDGAR Dissemination Feed\nLast Data Received: Jan 4, 2024\n"
+            "CIK|Company Name|Form Type|Date Filed|File Name\n"
+            "88|Company|4|20240104|edgar/data/88/0000000088-24-000001.txt\n")
+    if include_index:
+        for cik in (88, indexed_owner or owner):
+            body += f"{cik}|Company|4/A|20240104|edgar/data/{cik}/{filing_id}.txt\n"
+    path = folder / "2024-01-04.idx.gz"
+    path.write_bytes(gzip.compress(body.encode()))
+    path.with_suffix(".json").write_text(json.dumps({
+        "date": str(DAY), "last_modified": stamp, "sha256": hashlib.sha256(body.encode()).hexdigest(),
+        "url": "https://www.sec.gov/Archives/edgar/daily-index/2024/QTR1/master.20240104.idx",
+    }))
+    return {"allow_index_times": True, "amendment_quarters": [quarter], "index_dir": folder}
+
+
+@pytest.fixture
+def indexed(data, tmp_path, monkeypatch):
+    # 同日两位买家，其中一位有两份原始申报。两天后第三位买家出现。
+    monkeypatch.setattr(radar, "INVEST_ROOT", tmp_path / "indexed")
+    batch = []
+    for n, buyer in enumerate((1, 2, 2, 3), 1):
+        filed = DAY + timedelta(days=2 if buyer == 3 else 0)
+        when = f"{filed}T23:00:00.000000+00:00"
+        key = f"0000000088-24-{n:06}"
+        holder = radar._Receipt(key, str(filed), "0000000088", when, "indexed", "", "eligible")
+        row = (key, 0, when, str(filed), holder.issuer, "DEMO", str(buyer).zfill(10), "12")
+        batch.append((holder, [row]))
+    radar._store(batch)
+    return {**data, "caps": None, "all_caps": True}
+
+
+def test_amendment_comparison_rebuilds_triggers_without_changing_inputs(indexed, tmp_path):
+    args = amendment_files(tmp_path)
+    baseline = replay.backtest_form4(**indexed, allow_index_times=True)
+    before = radar._database().read_bytes()
+    revised = replay.backtest_form4(**indexed, **args)
+    assert [e["signal_day"] for e in baseline["events"]] == ["2024-01-04"]
+    assert "amendment_review" not in baseline
+    assert [e["signal_day"] for e in revised["events"]] == ["2024-01-06"]
+    assert revised["events"][0]["score"] == 2
+    assert revised["events"][0]["reported_value"] == "36"
+    review = revised["amendment_review"]
+    assert review["suspended_filings"] == review["indexed_amendments"] == 1
+    assert review["suspensions"] == [{
+        "accession": "0000000088-24-000001", "amendment": "0000000088-24-000091",
+        "indexed_at": "2024-01-05T04:59:59+00:00",
+    }]
+    assert radar._database().read_bytes() == before
+    assert replay.backtest_form4(**indexed, allow_index_times=True) == baseline
+
+
+def test_later_index_never_rewrites_earlier_signal_and_can_reset_state(indexed, tmp_path):
+    args = amendment_files(tmp_path, stamp="2024-01-05T05:00:00Z")
+    result = replay.backtest_form4(**indexed, **args)
+    assert [e["signal_day"] for e in result["events"]] == ["2024-01-04", "2024-01-06"]
+    assert result["events"][0]["reported_value"] == "36"
+    early = replay.backtest_form4(**{**indexed, "end": DAY}, **args)
+    assert early["events"] == result["events"][:1]
+    assert early["amendment_review"]["suspended_filings"] == 0
+
+
+def test_amendment_can_break_warmup_but_cannot_create_a_buy(indexed, tmp_path):
+    args = amendment_files(tmp_path, owner=2)
+    data = {**indexed, "start": DAY + timedelta(days=1)}
+    report = replay.backtest_form4(**data, **args)
+    assert report["amendment_review"]["suspended_filings"] == 2
+    assert [e["signal_day"] for e in report["events"]] == ["2024-01-06"]
+    assert report["events"][0]["reported_value"] == "24"
+
+
+@pytest.mark.parametrize("kw", [{"owner": 9}, {"original": "03-JAN-2024"}])
+def test_different_owner_or_original_day_leaves_event_alone(indexed, tmp_path, kw):
+    report = replay.backtest_form4(**indexed, **amendment_files(tmp_path, **kw))
+    assert [e["signal_day"] for e in report["events"]] == ["2024-01-04"]
+    assert report["amendment_review"]["suspended_filings"] == 0
+
+
+@pytest.mark.parametrize("option,count", [
+    ({"include_form": False}, "missing_quarter"),
+    ({"include_index": False}, "missing_index"),
+    ({"original": ""}, "missing_original_date"),
+    ({"original": "11-JAN-2024"}, "invalid_original_date"),
+    ({"original": "31-FEB-2024"}, "invalid_original_date"),
+])
+def test_missing_amendment_evidence_is_partial_not_backdated(indexed, tmp_path, option, count):
+    report = replay.backtest_form4(**indexed, **amendment_files(tmp_path, **option))
+    assert report["status"] == "partial"
+    assert report["amendment_review"][count] == 1
+    assert report["amendment_review"]["gap_examples"][count] == ["0000000088-24-000091"]
+    assert report["amendment_review"]["suspended_filings"] == 0
+    assert report["events"][0]["signal_day"] == str(DAY)
+
+
+def test_unverified_original_day_is_not_inferred_from_visibility(data, tmp_path):
+    report = replay.backtest_form4(**data, **amendment_files(tmp_path))
+    assert report["status"] == "partial"
+    assert report["amendment_review"]["undated_originals"] == 3
+    assert report["amendment_review"]["suspended_filings"] == 0
+
+
+@pytest.mark.parametrize("bad", ["no_index", "no_quarters", "no_opt_in", "conflict", "duplicate", "damaged"])
+def test_invalid_amendment_review_rejected(indexed, tmp_path, bad):
+    args = amendment_files(tmp_path, indexed_owner=9 if bad == "conflict" else 1)
+    if bad == "no_index":
+        args.pop("index_dir")
+    if bad == "no_quarters":
+        args.pop("amendment_quarters")
+    if bad == "no_opt_in":
+        args.pop("allow_index_times")
+    if bad == "duplicate":
+        args["amendment_quarters"] *= 2
+    if bad == "damaged":
+        args["amendment_quarters"][0].write_bytes(b"damaged")
+    with pytest.raises(ValueError):
+        replay.backtest_form4(**indexed, **args)
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_amendment_cli_compact_report(indexed, tmp_path, monkeypatch, capfd, complete):
+    from openinvest import cli
+    args = amendment_files(tmp_path, include_form=complete)
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "argv", [
+        "openinvest", "backtest-form4", "--start", str(DAY), "--end", str(indexed["end"]), "--as-of", str(LAST),
+        "--prices", str(indexed["prices"]), "--all-caps", "--sessions", str(indexed["sessions"]),
+        "--allow-index-times", "--index-dir", str(tmp_path), "--amendment-quarters", str(args["amendment_quarters"][0]),
+    ])
+    if complete:
+        cli.main()
+    else:
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2
+    result = json.loads(capfd.readouterr().out)
+    assert result["status"] == ("ok" if complete else "partial")
+    assert "events" not in result and "suspensions" not in result["amendment_review"]
+    assert "gap_examples" not in result["amendment_review"]
+    assert result["amendment_review"]["suspended_filings"] == int(complete)
+
+
+def test_duplicate_index_receipt_keeps_earliest_time_and_validates_owners(indexed, tmp_path):
+    args = amendment_files(tmp_path)
+    previous = tmp_path / "2024-01-04.idx.gz"
+    raw = gzip.decompress(previous.read_bytes()).replace(b"Jan 4,", b"Jan 5,")
+    later = tmp_path / "2024-01-05.idx.gz"
+
+    def store(payload):
+        later.write_bytes(gzip.compress(payload))
+        later.with_suffix(".json").write_text(json.dumps({
+            "date": "2024-01-05", "last_modified": "2024-01-06T04:00:00Z",
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "url": "https://www.sec.gov/Archives/edgar/daily-index/2024/QTR1/master.20240105.idx",
+        }))
+
+    store(raw)
+    result = replay.backtest_form4(**indexed, **args)
+    assert result["amendment_review"]["indexed_amendments"] == 1
+    assert result["events"][0]["signal_day"] == "2024-01-06"
+    store(raw.replace(b"\n1|", b"\n9|").replace(b"data/1/", b"data/9/"))
+    with pytest.raises(ValueError, match="冲突"):
+        replay.backtest_form4(**indexed, **args)
+
+
+def test_unrelated_quarter_receipt_cannot_change_a_prior_replay(indexed, tmp_path):
+    args = amendment_files(tmp_path, stamp="2024-01-15T18:00:00Z")
+    report = replay.backtest_form4(**indexed, **args)
+    baseline = replay.backtest_form4(**indexed, allow_index_times=True)
+    assert report["events"] == baseline["events"]
+    assert report["horizons"] == baseline["horizons"]
+    assert not report["amendment_review"]["suspensions"]

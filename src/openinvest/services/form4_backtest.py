@@ -13,6 +13,7 @@ from pathlib import Path
 
 from openinvest.calc.discovery_returns import HORIZONS, distribution, event_returns
 from openinvest.services import discovery_radar as radar
+from openinvest.services import form4_history as history
 from openinvest.services import form4_market as market
 
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}")
@@ -76,13 +77,19 @@ def _match(event: dict, history: list, bounds: dict) -> str:
     return market.cap_status(value, observed, cutoff, bounds)
 
 
-def signals(start: date, end: date, *, allow_index_times: bool = False, min_score: int = 2,
-            window_days: int = 7) -> tuple[list[dict], dict]:
-    """美东日末首次达标才计一次。先回放前一日，避免把跨区间的持续信号重复当作新事件。"""
+def _validate_window(start: date, end: date, min_score: int, window_days: int) -> None:
     if (start > end or start < date(1994, 1, 1) or (end - start).days > 366 * 35
             or type(min_score) is not int or not 2 <= min_score <= 100
             or type(window_days) is not int or not 1 <= window_days <= 90):
         raise ValueError("日期范围、人数或窗口无效")
+
+
+def signals(start: date, end: date, *, allow_index_times: bool = False, min_score: int = 2,
+            window_days: int = 7, review: history.AmendmentReview | None = None) -> tuple[list[dict], dict]:
+    """美东日末首次达标才计一次。先回放前一日，避免把跨区间的持续信号重复当作新事件。"""
+    _validate_window(start, end, min_score, window_days)
+    if review is not None and not allow_index_times:
+        raise ValueError("修订对照需要显式允许日索引时间")
     db = radar._database()
     if not db.exists():
         return [], {}
@@ -106,7 +113,7 @@ def signals(start: date, end: date, *, allow_index_times: bool = False, min_scor
             day = start + timedelta(days=offset)
             cutoff = datetime.combine(day, time.max, radar.EASTERN).astimezone(UTC)
             candidates = radar._candidates(conn, cutoff, window_days, min_score, include_observed=False,
-                                           include_indexed=allow_index_times)
+                                           include_indexed=allow_index_times, suspend=review.suspend if review else None)
             for row in candidates:
                 if offset >= 0 and row["issuer_cik"] not in previous:
                     events.append({**row, "signal_day": day.isoformat(), "signal_at": cutoff.isoformat()})
@@ -117,7 +124,8 @@ def signals(start: date, end: date, *, allow_index_times: bool = False, min_scor
 def backtest_form4(start: date, end: date, as_of: date, *, sessions: Path, prices: Path, benchmark: str = "IWM",
                    caps: Path | None = None, all_caps: bool = False, min_cap_usd: int = market.MIN_CAP,
                    max_cap_usd: int = market.MAX_CAP, allow_index_times: bool = False, details: bool = False,
-                   min_score: int = 2, window_days: int = 7) -> dict:
+                   min_score: int = 2, window_days: int = 7,
+                   amendment_quarters: list[Path] | None = None, index_dir: Path | None = None) -> dict:
     """按事件归因。默认仅纳入已核实公开时刻，只有显式选择才允许日索引时间。"""
     if end > as_of or as_of >= datetime.now(radar.EASTERN).date() or not _SYMBOL.fullmatch(benchmark):
         raise ValueError("请使用已结束的美东日期，信号区间不可超过结算日，基准代码须有效")
@@ -126,8 +134,14 @@ def backtest_form4(start: date, end: date, as_of: date, *, sessions: Path, price
     if all_caps and (min_cap_usd != market.MIN_CAP or max_cap_usd != market.MAX_CAP):
         raise ValueError("不筛选市值时不能指定区间")
     bounds = market.cap_filter(min_cap_usd, max_cap_usd)
+    review = None
+    if amendment_quarters is not None or index_dir is not None:
+        if not (amendment_quarters and index_dir and allow_index_times):
+            raise ValueError("修订对照需同时提供 --amendment-quarters、--index-dir 和 --allow-index-times")
+        _validate_window(start, end, min_score, window_days)
+        review = history.indexed_amendments(amendment_quarters, index_dir, start - timedelta(days=window_days), end)
     events, clocks = signals(start, end, allow_index_times=allow_index_times,
-                             min_score=min_score, window_days=window_days)
+                             min_score=min_score, window_days=window_days, review=review)
     calendar = _calendar(sessions, start, as_of)
     quotes = _prices(prices, calendar, as_of, benchmark)
     histories = _caps(caps) if caps is not None else {}
@@ -158,6 +172,10 @@ def backtest_form4(start: date, end: date, as_of: date, *, sessions: Path, price
                                              "max_age_hours": bounds["max_age_hours"]},
         "horizons": {f"{days}d": distribution(selected, days) for days in HORIZONS},
     }
+    if review is not None:
+        report["amendment_review"] = review.summary(details)
+        if usable and review.incomplete:
+            report["status"] = "partial"
     if details:
         report["events"] = events
     return report

@@ -231,6 +231,8 @@ run_committee / prepare_committee / submit_committee / collect_news / event_hist
 
 Use `backfill-form4` with local SEC quarterly archives and a time table or daily master receipts in a separate research directory. Include at least the preceding seven calendar days for the default window. `backtest-form4` excludes local download times and uses only verified times unless `--allow-index-times` is explicit. Label the latter as a conservative daily replay. Report missing quotes, stale capitalization, delisting risk, sample size and the selected benchmark. Neither command needs account data, models, notifications or network access.
 
+To test sensitivity to Form 4/A filings, repeat the daily replay with `--amendment-quarters Q1.zip Q2.zip --index-dir daily`. Supply both sources from the warmup through the signal window. The comparison suspends possible originals from the first matching index time. Check `amendment_review`, inspect gaps on exit code 2, and cover newly triggered dates with quotes and capitalization. An amendment can change a single line. Never count it as another buy or infer that all original transactions were wrong.
+
 For the small- and mid-cap screen, call `get_discovery_radar(min_cap_usd=300000000, max_cap_usd=10000000000)`. The score counts distinct officers and directors. Check unprocessed filings and missing or stale valuations before describing coverage. Keep these leads separate from committee decisions.
 
 Before running `discover_supply_chain` or `openinvest discover-supply-chain`, set `OPENINVEST_SEC_USER_AGENT` in the CLI or local MCP server environment. Use printable ASCII with an application identifier and a monitored contact email address for SEC EDGAR Fair Access.

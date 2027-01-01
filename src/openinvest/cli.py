@@ -777,6 +777,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--window-days", type=int, default=7)
     p.add_argument("--min-score", type=int, default=2)
     p.add_argument("--allow-index-times", action="store_true", help="允许按 SEC 日索引时间回放，默认仅用核实的公开时间")
+    p.add_argument("--amendment-quarters", nargs="+", help="修订对照用的季度包，按日索引时间暂停采信可能被修订的原申报")
+    p.add_argument("--index-dir", help="修订对照用的 SEC 日索引归档目录，须同时指定季度包并允许日索引时间")
     p.add_argument("--details", action="store_true", help="列出每次触发、依据、入选情况和收益")
     p.set_defaults(func=cmd_backtest_form4)
 

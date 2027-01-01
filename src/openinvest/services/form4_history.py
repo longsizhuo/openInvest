@@ -13,7 +13,7 @@ from io import TextIOWrapper
 from pathlib import Path
 
 from openinvest.services import discovery_radar as radar
-from openinvest.services.form4_scan import parse_master, read_index, read_submission
+from openinvest.services.form4_scan import parse_amendments, parse_master, read_index, read_submission
 
 _MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
 _ACCESSION = re.compile(r"[0-9]{10}-[0-9]{2}-[0-9]{6}")
@@ -249,3 +249,114 @@ def backfill_form4(quarters: list[Path], start: date, end: date, *, index_dir: P
             "missing_time": len(missing), "missing_examples": missing[:10],
             "missing_originals": len(missing_files), "missing_original_examples": missing_files[:10],
             "excluded_future_filings": len(excluded_dates), "excluded_future_examples": excluded_dates[:10]}
+
+
+@dataclass
+class AmendmentReview:
+    """只记录本次回放的假设。修订可能只增加一行，不应据此覆盖原始申报。"""
+
+    notices: dict[tuple[str, str, str], tuple[datetime, str]]
+    days: int
+    indexed: int
+    gaps: dict[str, set[str]]
+    undated: set[str] = field(default_factory=set)
+    suspended: dict[str, dict] = field(default_factory=dict)
+
+    def suspend(self, accession: str, issuer: str, buyer: str, filing_day: str, cutoff: datetime) -> bool:
+        if not filing_day:
+            self.undated.add(accession)
+            return False
+        notice = self.notices.get((issuer, buyer, filing_day))
+        if not notice or notice[0] > cutoff:
+            return False
+        stamp, key = notice
+        self.suspended[accession] = {"accession": accession, "amendment": key, "indexed_at": stamp.isoformat()}
+        return True
+
+    @property
+    def incomplete(self) -> bool:
+        return bool(self.undated) or any(self.gaps.values())
+
+    def summary(self, details: bool) -> dict:
+        gaps = {**self.gaps, "undated_originals": self.undated}
+        report = {"mode": "suspend_from_index", "index_days": self.days, "indexed_amendments": self.indexed,
+                  "suspended_filings": len(self.suspended), **{k: len(v) for k, v in gaps.items()}}
+        if details:
+            report["suspensions"] = [self.suspended[k] for k in sorted(self.suspended)]
+            report["gap_examples"] = {k: sorted(v)[:10] for k, v in gaps.items() if v}
+        return report
+
+
+def _revision_rows(quarters: list[Path], start: date, end: date) -> dict:
+    forms = {}
+    for path in quarters:
+        with zipfile.ZipFile(path) as archive:
+            batch = {}
+            for key, kind, ts, issuer, original in _table(
+                archive, "SUBMISSION", "DOCUMENT_TYPE", "FILING_DATE", "ISSUERCIK", "DATE_OF_ORIG_SUB",
+            ):
+                if kind != "4/A" or not start <= (filed := _day(ts)) <= end:
+                    continue
+                if key in forms or key in batch:
+                    raise ValueError("季度包中存在重复的 4/A 编号")
+                batch[key] = (filed, radar._cik(issuer), original)
+            owners = defaultdict(set)
+            for key, owner in _table(archive, "REPORTINGOWNER", "RPTOWNERCIK"):
+                if key in batch:
+                    owners[key].add(radar._cik(owner))
+            for key, (filed, issuer, original) in batch.items():
+                if not owners[key]:
+                    raise ValueError(f"4/A 缺少申报人（{key}）")
+                forms[key] = filed, issuer, original, owners[key]
+    return forms
+
+
+def indexed_amendments(quarters: list[Path], index_dir: Path, start: date, end: date) -> AmendmentReview:
+    """以发行人、申报人、原申报日关联。仅用日索引中可验证的修订，保留资料缺口。"""
+    try:
+        forms = _revision_rows(quarters, start, end)
+        indexes = {}
+        days = 0
+        for path in sorted(index_dir.glob("*.idx.gz")):
+            if not start.isoformat() <= path.name[:10] <= end.isoformat():
+                continue
+            day, stamp, payload = read_index(path)
+            days += 1
+            for key, row in parse_amendments(payload, day).items():
+                if row.filed < start:
+                    continue
+                if key in indexes and row != indexes[key][1]:
+                    raise ValueError(f"跨日日索引的修订信息冲突（{key}）")
+                if key not in indexes or stamp < indexes[key][0]:
+                    indexes[key] = stamp, row
+    except (csv.Error, zipfile.BadZipFile, EOFError, OverflowError, zlib.error, RecursionError) as exc:
+        raise ValueError("修订季度包或日索引损坏") from exc
+    if not days:
+        raise ValueError("未找到修订对照所需的日索引")
+    notices = {}
+    gaps = {"missing_index": forms.keys() - indexes.keys(), "missing_quarter": indexes.keys() - forms.keys(),
+            "missing_original_date": set(), "invalid_original_date": set()}
+    common = forms.keys() & indexes.keys()
+    for key in sorted(common):
+        filed, issuer, raw_day, owners = forms[key]
+        stamp, item = indexes[key]
+        if filed != item.filed or item.ids != owners | {issuer}:
+            raise ValueError(f"修订季度表与日索引的主体或申报日不同（{key}）")
+        # 原申报日期偶有晚于修订日期的真实记录。单列缺口，不能误删后来同一人提交的买入。
+        if not raw_day:
+            gaps["missing_original_date"].add(key)
+            continue
+        try:
+            original = _day(raw_day)
+        except (ValueError, OverflowError):
+            gaps["invalid_original_date"].add(key)
+            continue
+        if original > filed:
+            gaps["invalid_original_date"].add(key)
+            continue
+        for buyer in owners:
+            match = issuer, buyer, original.isoformat()
+            # 同一原申报日可能有多份修订。每份疑似原件只从最早一次已知修订起暂停。
+            if match not in notices or (stamp, key) < notices[match]:
+                notices[match] = stamp, key
+    return AmendmentReview(notices, days, len(common), gaps)

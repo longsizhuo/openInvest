@@ -235,7 +235,7 @@ def cmd_backtest_form4(args: argparse.Namespace) -> None:
     try:
         if args.all_caps and (args.min_cap_usd is not None or args.max_cap_usd is not None):
             _fail("不筛选市值时不能指定上下限")
-        _print_json(backtest_form4(
+        report = backtest_form4(
             date.fromisoformat(args.start), date.fromisoformat(args.end), date.fromisoformat(args.as_of),
             sessions=Path(args.sessions), prices=Path(args.prices), benchmark=args.benchmark,
             caps=Path(args.caps) if args.caps else None, all_caps=args.all_caps,
@@ -243,7 +243,12 @@ def cmd_backtest_form4(args: argparse.Namespace) -> None:
             max_cap_usd=MAX_CAP if args.max_cap_usd is None else args.max_cap_usd,
             allow_index_times=args.allow_index_times, details=args.details,
             min_score=args.min_score, window_days=args.window_days,
-        ))
+            amendment_quarters=[Path(p) for p in args.amendment_quarters] if args.amendment_quarters else None,
+            index_dir=Path(args.index_dir) if args.index_dir else None,
+        )
+        _print_json(report)
+        if report["status"] == "partial":
+            sys.exit(2)
     except ValueError as exc:
         _fail(str(exc))
     except (OSError, sqlite3.Error):

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -347,8 +347,9 @@ def _store(records: Iterable[tuple[_Receipt, list[tuple]]]) -> dict:
 
 
 def _candidates(conn: sqlite3.Connection, end: datetime, window_days: int, min_score: int,
-                *, include_observed: bool = True, include_indexed: bool = True) -> list[dict]:
-    """实时查询和历史回放共用双日期窗口。只在聚合前剔除不满足时间依据的申报。"""
+                *, include_observed: bool = True, include_indexed: bool = True,
+                suspend: Callable[[str, str, str, str, datetime], bool] | None = None) -> list[dict]:
+    """实时查询和历史回放共用双日期窗口。修订对照仅在显式请求的回测中生效。"""
     day = end.astimezone(EASTERN).date()
     first = day - timedelta(days=window_days - 1)
     start = datetime.combine(first, datetime.min.time(), tzinfo=EASTERN).astimezone(UTC)
@@ -356,8 +357,9 @@ def _candidates(conn: sqlite3.Connection, end: datetime, window_days: int, min_s
     scanned = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='form4_scans'").fetchone()
     join = "LEFT JOIN form4_scans s USING(accession)" if scanned else ""
     fields = "s.basis,s.visible_at,s.issuer,s.outcome" if scanned else "NULL,NULL,NULL,NULL"
+    fields += ",s.filing_day" if scanned and suspend else ",''"
     groups = {}
-    for accession, issuer, symbol, buyer, amount, filed, basis, visible, receipt_issuer, outcome in conn.execute(
+    for accession, issuer, symbol, buyer, amount, filed, basis, visible, receipt_issuer, outcome, filing_day in conn.execute(
         f"""SELECT d.accession,d.issuer,d.symbol,d.buyer,d.amount,d.filed_at,{fields}
             FROM discovery_candidates d {join} WHERE d.filed_at BETWEEN ? AND ? AND d.traded BETWEEN ? AND ?
             ORDER BY d.filed_at, d.accession, d.seq""",
@@ -369,6 +371,8 @@ def _candidates(conn: sqlite3.Connection, end: datetime, window_days: int, min_s
             raise ValueError("申报和可见时间回执不一致，请检查研究库")
         clock = basis or "unverified"
         if (clock in {"observed", "unverified"} and not include_observed) or (clock == "indexed" and not include_indexed):
+            continue
+        if suspend and suspend(accession, issuer, buyer, filing_day, end):
             continue
         group = groups.setdefault(issuer, {"buyers": set(), "symbols": set(), "amount": Decimal(0), "evidence": {}})
         group["buyers"].add(buyer)

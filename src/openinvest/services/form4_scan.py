@@ -97,10 +97,20 @@ def read_index(path: Path) -> tuple[date, datetime, bytes]:
 
 def parse_master(payload: bytes, day: date) -> tuple[dict[str, Filing], dict]:
     """以申报编号去重。保留发行人与申报人的索引 CIK，用于核对正文。"""
+    entries, _, stats = _master(payload, day, check_amendments=False)
+    return entries, stats
+
+
+def parse_amendments(payload: bytes, day: date) -> dict[str, Filing]:
+    """单独核对 4/A 的日期和主体，保持日采集只返回原始申报。"""
+    return _master(payload, day, check_amendments=True)[1]
+
+
+def _master(payload: bytes, day: date, *, check_amendments: bool):
     if len(payload) > _INDEX_LIMIT or b"\x00" in payload:
         raise ValueError("日索引过大或格式无效")
     entries = {}
-    amendments = set()
+    amendments = {}
     found = False
     dated_header = False
     rows = originals = 0
@@ -134,18 +144,21 @@ def parse_master(payload: bytes, day: date) -> tuple[dict[str, Filing], dict]:
             raise ValueError(f"日索引第 {line_no} 行 Form 4 归档路径无效")
         cik, accession = match.groups()
         if form == "4/A":
-            amendments.add(accession)
-            continue
-        originals += 1
-        item = entries.setdefault(accession, Filing(filed))
+            item = amendments.setdefault(accession, Filing(filed))
+            if not check_amendments:
+                continue
+        else:
+            originals += 1
+            item = entries.setdefault(accession, Filing(filed))
         if item.filed != filed or radar._cik(identity.split("|", 1)[0].strip()) != radar._cik(cik):
             raise ValueError("日索引同一编号日期冲突或主体与归档路径不符")
         item.ids.add(radar._cik(cik))
-    if not found or not rows or amendments.intersection(entries):
+    if not found or not rows or amendments.keys() & entries.keys():
         raise ValueError("需要有效且非空的 EDGAR 每日 master 索引")
-    return entries, {"index_rows": rows, "original_filings": len(entries),
-                     "duplicate_rows": originals - len(entries), "amendments_excluded": len(amendments),
-                     "earlier_filing_dates": sum(item.filed < day for item in entries.values())}
+    return entries, amendments, {
+        "index_rows": rows, "original_filings": len(entries), "duplicate_rows": originals - len(entries),
+        "amendments_excluded": len(amendments), "earlier_filing_dates": sum(item.filed < day for item in entries.values()),
+    }
 
 
 def _verified_times(path: Path | None, entries: dict) -> dict[str, datetime]:
