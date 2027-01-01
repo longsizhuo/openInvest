@@ -38,25 +38,59 @@ _BRIEF_ENV = frozenset({
 })
 
 
+def _windows_bash(path):
+    """先用显式配置的原生 Bash，再检查 Git for Windows 的相邻目录。"""
+    fallback = None
+    for part in path.split(os.pathsep):
+        folder = Path(part.strip('"'))
+        # 系统目录和应用别名中的 bash.exe 通常启动 WSL，不能按原样接收本机脚本和账本路径。
+        if not folder.is_absolute() or folder.name.lower() in {"system32", "syswow64", "sysnative", "windowsapps"}:
+            continue
+        shell = folder / "bash.exe"
+        if shell.is_file():
+            return str(shell)
+        if fallback is None and folder.name.lower() == "cmd" and (folder / "git.exe").is_file():
+            git_bash = folder.parent / "bin" / "bash.exe"
+            if git_bash.is_file():
+                fallback = str(git_bash)
+    return fallback
+
+
+def _bash(path):
+    return _windows_bash(path) if os.name == "nt" else "bash"
+
+
 def _fetch_brief(invest_home):
     """调用离线摘要，失败或旧版本缺少此命令时保持静默。"""
     env = {key: value for key, value in os.environ.items()
            if key in _BRIEF_ENV or key.startswith("LC_")}
     if not env.get("HOME"):
-        env["HOME"] = str(Path.home())
-    if os.name == "nt" and not env.get("TMPDIR"):
-        # Windows 只传入一个可用的临时目录，避免 Git Bash 回退到不可写的 /tmp。
-        env["TMPDIR"] = Path(tempfile.gettempdir()).as_posix()
+        try:
+            env["HOME"] = str(Path.home())
+        except RuntimeError:
+            return None
+    if os.name == "nt":
+        # Windows 的 Python 用 USERPROFILE 解析 Path.home()，与传给 Bash 的目录保持一致。
+        env["USERPROFILE"] = env["HOME"]
+        if not env.get("TMPDIR"):
+            env["TMPDIR"] = Path(tempfile.gettempdir()).as_posix()
     if invest_home:
         env["INVEST_HOME"] = os.path.expanduser(str(invest_home))
+    # 固定子进程的标准流编码。Windows 的默认代码页可能无法表示证券名称。
+    env["PYTHONIOENCODING"] = "utf-8"
     try:
-        r = subprocess.run(["bash", str(RUN_SH), "brief", "--text"], capture_output=True, text=True,
-                           timeout=BRIEF_TIMEOUT_SECONDS, env=env)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        log.info("[openinvest] brief unavailable: %s", e)
+        shell = _bash(env.get("PATH", ""))
+        if not shell:
+            log.info("[openinvest] brief unavailable (no native Bash)")
+            return None
+        r = subprocess.run([shell, str(RUN_SH), "brief", "--text"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=BRIEF_TIMEOUT_SECONDS, env=env)
+        # 只解析成功时的标准输出。不要让非 UTF-8 的启动诊断影响会话或进入摘要。
+        out = r.stdout.decode("utf-8").strip() if r.returncode == 0 and r.stdout else ""
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as e:
+        log.info("[openinvest] brief unavailable: %s", type(e).__name__)
         return None
-    out = r.stdout.strip()
-    if r.returncode == 0 and out.startswith("[openInvest]"):
+    if out.startswith("[openInvest]"):
         return out
     log.info("[openinvest] brief unavailable (rc=%s)", r.returncode)
     return None

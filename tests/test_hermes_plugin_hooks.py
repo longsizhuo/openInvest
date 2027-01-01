@@ -18,10 +18,12 @@ PLUGIN = Path(__file__).resolve().parent.parent / "plugin"
 
 
 @pytest.fixture
-def plugin():
+def plugin(monkeypatch):
     spec = importlib.util.spec_from_file_location("_oi_plugin_test", PLUGIN.parent / "__init__.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # 钩子单测不依赖测试机的 Bash 安装。原生路径选择另用临时文件核验。
+    monkeypatch.setattr(mod._brief, "_bash", lambda path: "bash")
     return mod
 
 
@@ -46,7 +48,7 @@ def _fake_run(outputs, calls):
     def run(cmd, **kw):
         calls.append(kw.get("env", {}).get("INVEST_HOME"))
         out = outputs.pop(0)
-        return subprocess.CompletedProcess(cmd, 0 if out.startswith("[openInvest]") else 2, out, "")
+        return subprocess.CompletedProcess(cmd, 0 if out.startswith("[openInvest]") else 2, out.encode(), b"")
     return run
 
 
@@ -191,12 +193,61 @@ def test_brief_failure_injects_nothing(plugin, monkeypatch, result):
     def run(cmd, **kw):
         if isinstance(result, Exception):
             raise result
-        return subprocess.CompletedProcess(cmd, 2, result, "")
+        return subprocess.CompletedProcess(cmd, 2, result.encode(), b"")
 
     monkeypatch.setattr(plugin._brief.subprocess, "run", run)
     ctx = _Ctx({"connection_mode": "local"})
     plugin.register(ctx)
     assert ctx.hooks["pre_llm_call"](session_id="s", platform="cli") is None
+
+
+def test_windows_bash_skips_subsystem_and_prefers_native_path(plugin, tmp_path, monkeypatch):
+    # 模拟 Windows 在 Git Bash 之前发现 WSL 启动器。只检查路径，绝不执行替身。
+    system = tmp_path / "System32"
+    alias = tmp_path / "WindowsApps"
+    cmd = tmp_path / "Git App" / "cmd"
+    native = cmd.parent / "bin"
+    custom = tmp_path / "tools"
+    for directory in (system, alias, cmd, native, custom):
+        directory.mkdir(parents=True)
+        (directory / ("git.exe" if directory == cmd else "bash.exe")).touch()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bash.exe").touch()
+    path = os.pathsep.join([".", "", str(system), str(alias)])
+    find = plugin._brief._windows_bash
+    assert find(path) is None
+    assert find(os.pathsep.join([path, str(cmd)])) == str(native / "bash.exe")
+    assert find(os.pathsep.join([path, str(cmd), f'"{custom}"'])) == str(custom / "bash.exe")
+    (native / "bash.exe").unlink()
+    assert find(os.pathsep.join([path, str(cmd)])) is None
+
+
+def test_no_native_bash_skips_digest(plugin, monkeypatch):
+    monkeypatch.setattr(plugin._brief, "_bash", lambda path: None)
+    monkeypatch.setattr(plugin._brief.subprocess, "run", lambda *a, **k: pytest.fail("不应启动子系统"))
+    assert plugin._brief._fetch_brief("/fixture") is None
+
+
+def test_utf8_brief_ignores_parent_encoding_and_invalid_stderr(plugin, monkeypatch):
+    text = "[openInvest] 中文名称 — 测试 😀"
+    monkeypatch.setenv("PYTHONIOENCODING", "ascii")
+
+    def run(cmd, **kw):
+        assert kw["env"]["PYTHONIOENCODING"] == "utf-8"
+        assert not kw.get("text") and not kw.get("encoding")
+        return subprocess.CompletedProcess(cmd, 0, (text + "\r\n").encode(), b"\xff\xfe")
+
+    monkeypatch.setattr(plugin._brief.subprocess, "run", run)
+    assert plugin._brief._fetch_brief("/fixture") == text
+
+
+@pytest.mark.parametrize("stdout", [b"[openInvest] \xff", b"other", None])
+def test_unreadable_brief_is_silent(plugin, monkeypatch, stdout):
+    def run(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, stdout, b"")
+
+    monkeypatch.setattr(plugin._brief.subprocess, "run", run)
+    assert plugin._brief._fetch_brief("/fixture") is None
 
 
 def test_claude_code_session_start_hook_runs_brief():
@@ -249,7 +300,7 @@ def test_brief_subprocess_receives_only_allowed_environment(plugin, monkeypatch,
         "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "LLM_API_KEY",
         "EMAIL_PASSWORD", "HERMES_HOME", "UV_INDEX_URL", "UV_DEFAULT_INDEX",
         "UV_INDEX_TEST_PASSWORD", "UV_CONFIG_FILE", "XDG_CONFIG_HOME", "XDG_TOKEN",
-        "OPENINVEST_DEV_MODE", "PYTHONPATH", "BASH_ENV",
+        "OPENINVEST_DEV_MODE", "PYTHONPATH", "BASH_ENV", "USERPROFILE",
     ):
         monkeypatch.setenv(key, "must-not-reach-child")
 
@@ -258,7 +309,7 @@ def test_brief_subprocess_receives_only_allowed_environment(plugin, monkeypatch,
     def run(cmd, **kw):
         calls.append(kw["env"])
         assert cmd == ["bash", str(plugin._brief.RUN_SH), "brief", "--text"]
-        return subprocess.CompletedProcess(cmd, 0, "[openInvest] fixture", "")
+        return subprocess.CompletedProcess(cmd, 0, b"[openInvest] fixture", b"")
 
     monkeypatch.setattr(plugin._brief.subprocess, "run", run)
     ctx = _Ctx({"connection_mode": "local", "invest_home": selected_ledger})
@@ -269,9 +320,12 @@ def test_brief_subprocess_receives_only_allowed_environment(plugin, monkeypatch,
     assert calls[0]["INVEST_HOME"] == selected_ledger
     assert plugin._brief._fetch_brief(None) == "[openInvest] fixture"
     for actual, home in zip(calls, [selected_ledger, ambient_ledger], strict=True):
-        # Some hosts set additional locale variables; no other parent keys may leak.
-        assert {k: v for k, v in actual.items() if k in allowed} == {**allowed, "INVEST_HOME": home}
-        assert all(k in allowed or k.startswith("LC_") for k in actual)
+        # 编码固定，区域设置以外的变量都须逐项核对。
+        expected = {**allowed, "INVEST_HOME": home, "PYTHONIOENCODING": "utf-8"}
+        if os.name == "nt":
+            expected["USERPROFILE"] = parent_home
+        assert {k: v for k, v in actual.items() if k in expected} == expected
+        assert all(k in expected or k.startswith("LC_") for k in actual)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Git Bash temp directory fallback")
@@ -283,10 +337,21 @@ def test_windows_brief_supplies_tmpdir_without_inheriting_windows_env(plugin, mo
     def run(cmd, **kw):
         assert kw["env"]["TMPDIR"] == tmp_path.as_posix()
         assert "TEMP" not in kw["env"]
-        return subprocess.CompletedProcess(cmd, 0, "[openInvest] fixture", "")
+        return subprocess.CompletedProcess(cmd, 0, b"[openInvest] fixture", b"")
 
     monkeypatch.setattr(plugin._brief.subprocess, "run", run)
     assert plugin._brief._fetch_brief(None) == "[openInvest] fixture"
+
+
+def test_brief_skips_when_home_is_unknown(plugin, monkeypatch):
+    monkeypatch.delenv("HOME", raising=False)
+
+    def no_home():
+        raise RuntimeError("无可用主目录")
+
+    monkeypatch.setattr(plugin._brief.Path, "home", no_home)
+    monkeypatch.setattr(plugin._brief.subprocess, "run", lambda *a, **k: pytest.fail("未知主目录不得启动"))
+    assert plugin._brief._fetch_brief(None) is None
 
 
 def test_hermes_cron_is_explicit_opt_in():
