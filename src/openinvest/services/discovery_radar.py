@@ -93,8 +93,24 @@ def _trade_date(value: str) -> date:
     return date.fromisoformat(match[1])
 
 
+def _security_title(tx: etree._Element) -> str:
+    """仅接受唯一的纯文本名称和可选脚注引用，避免截断后把其他证券误认成普通股。"""
+    labels = tx.findall("securityTitle")
+    if len(labels) != 1 or (labels[0].text or "").strip():
+        return ""
+    values = labels[0].findall("value")
+    if len(values) != 1 or len(values[0]):
+        return ""
+    for node in labels[0]:
+        if (node.tail or "").strip():
+            return ""
+        if node.tag != "value" and (node.tag != "footnoteId" or len(node) or (node.text or "").strip()):
+            return ""
+    return (values[0].text or "").strip()
+
+
 def _parse(record: dict, *, identity: tuple[str, str] | None = None,
-           accepted: datetime | None = None) -> tuple[str, list[tuple]]:
+           accepted: datetime | None = None, titles: list[str] | None = None) -> tuple[str, list[tuple]]:
     if not isinstance(record, dict):
         raise ValueError("每行须包含一份申报")
     accession = record.get("accession")
@@ -148,6 +164,9 @@ def _parse(record: dict, *, identity: tuple[str, str] | None = None,
             continue
         rows.append((accession, len(rows), filed.isoformat(timespec="microseconds"),
                      traded.isoformat(), issuer, symbol, buyer, str(price * shares)))
+        if titles is not None:
+            # 名称只与真正写入的交易序号对齐。不要把卖出、行权或零价行的名称套到买入上。
+            titles.append(_security_title(tx))
     if future:
         raise FutureTradeDate(accepted, issuer)
     return issuer, rows
@@ -189,7 +208,7 @@ def _primary_xml(body: str, declared: str) -> str:
 
 
 def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | None,
-                  *, indexed: tuple[date, str, set[str]] | None = None):
+                  *, indexed: tuple[date, str, set[str]] | None = None, titles: list[str] | None = None):
     """接收时间只作下限。不能用提交、交易或签字时间推断文件何时公开。"""
     if len(payload) > MAX_SUBMISSION:
         raise ValueError("EDGAR 文件超过 4 MiB")
@@ -245,7 +264,7 @@ def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | N
     record = {"accession": accession, "filed_at": filed.isoformat(), "xml": xml.strip(),
               "filing_day": date.fromisoformat(filing_day).isoformat()}
     try:
-        _, rows = _parse(record, identity=(issuer, identities["REPORTING-OWNER"]), accepted=accepted)
+        _, rows = _parse(record, identity=(issuer, identities["REPORTING-OWNER"]), accepted=accepted, titles=titles)
     except etree.XMLSyntaxError as exc:
         raise ValueError("EDGAR 申报内的 XML 不完整") from exc
     return record, rows, accepted, issuer
@@ -348,6 +367,7 @@ def _store(records: Iterable[tuple[_Receipt, list[tuple]]]) -> dict:
 
 def _candidates(conn: sqlite3.Connection, end: datetime, window_days: int, min_score: int,
                 *, include_observed: bool = True, include_indexed: bool = True,
+                included_trades: set[tuple[str, int]] | None = None,
                 suspend: Callable[[str, str, str, str, datetime], bool] | None = None) -> list[dict]:
     """实时查询和历史回放共用双日期窗口。修订对照仅在显式请求的回测中生效。"""
     day = end.astimezone(EASTERN).date()
@@ -359,8 +379,8 @@ def _candidates(conn: sqlite3.Connection, end: datetime, window_days: int, min_s
     fields = "s.basis,s.visible_at,s.issuer,s.outcome" if scanned else "NULL,NULL,NULL,NULL"
     fields += ",s.filing_day" if scanned and suspend else ",''"
     groups = {}
-    for accession, issuer, symbol, buyer, amount, filed, basis, visible, receipt_issuer, outcome, filing_day in conn.execute(
-        f"""SELECT d.accession,d.issuer,d.symbol,d.buyer,d.amount,d.filed_at,{fields}
+    for accession, seq, issuer, symbol, buyer, amount, filed, basis, visible, receipt_issuer, outcome, filing_day in conn.execute(
+        f"""SELECT d.accession,d.seq,d.issuer,d.symbol,d.buyer,d.amount,d.filed_at,{fields}
             FROM discovery_candidates d {join} WHERE d.filed_at BETWEEN ? AND ? AND d.traded BETWEEN ? AND ?
             ORDER BY d.filed_at, d.accession, d.seq""",
         (*bounds, first.isoformat(), day.isoformat()),
@@ -373,6 +393,8 @@ def _candidates(conn: sqlite3.Connection, end: datetime, window_days: int, min_s
         if (clock in {"observed", "unverified"} and not include_observed) or (clock == "indexed" and not include_indexed):
             continue
         if suspend and suspend(accession, issuer, buyer, filing_day, end):
+            continue
+        if included_trades is not None and (accession, seq) not in included_trades:
             continue
         group = groups.setdefault(issuer, {"buyers": set(), "symbols": set(), "amount": Decimal(0), "evidence": {}})
         group["buyers"].add(buyer)

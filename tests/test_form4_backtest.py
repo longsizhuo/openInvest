@@ -429,3 +429,198 @@ def test_unrelated_quarter_receipt_cannot_change_a_prior_replay(indexed, tmp_pat
     assert report["events"] == baseline["events"]
     assert report["horizons"] == baseline["horizons"]
     assert not report["amendment_review"]["suspensions"]
+
+
+def titled_form(directory, seq, owner, title, *, compressed=False, **kwargs):
+    from tests.test_discovery_radar import submission
+    label = f"<securityTitle><value>{title}</value></securityTitle>" if title else ""
+    raw = submission(seq, owner, day="20240104", accepted="20240104160501", date="2024-01-03", **kwargs)
+    raw = raw.replace("<transactionDate>", label + "<transactionDate>").encode()
+    file = directory / (paper(seq, owner)["accession"] + ".txt")
+    if compressed:
+        file = file.with_suffix(".txt.gz")
+        raw = gzip.compress(raw)
+    file.write_bytes(raw)
+    return file
+
+
+def test_common_stock_rebuilds_first_trigger_instead_of_filtering_events(data, tmp_path):
+    # 首日买家一仅购买优先股；同一买家的两份普通股只算一票。第三位买家次日才披露。
+    save(paper(4, 3, "2024-01-05T20:00:00Z"))
+    titled_form(tmp_path, 1, 1, "Series A Preferred Stock")
+    titled_form(tmp_path, 2, 2, "Common Stock", compressed=True)
+    titled_form(tmp_path, 3, 2, "Class B Common Stock")
+    titled_form(tmp_path, 4, 3, "Ordinary Shares")
+    original = radar._database().read_bytes()
+    baseline = replay.backtest_form4(**data)
+    assert baseline["events"][0]["signal_day"] == "2024-01-04" and "common_stock_filter" not in baseline
+    only = replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    event, = only["events"]
+    assert (event["signal_day"], event["score"], event["cap_status"]) == ("2024-01-05", 2, "below_min")
+    assert len(event["evidence"]) == 3 and float(event["reported_value"]) == 630
+    assert only["common_stock_filter"] == {"filings": 4, "transactions": 4, "included": 3,
+                                           "not_matched": 1, "missing_title": 0}
+    assert only["filing_clocks_including_warmup"] == baseline["filing_clocks_including_warmup"]
+    assert radar._database().read_bytes() == original
+
+
+@pytest.mark.parametrize("title", [
+    "Common Stock", "Common", "  COMMON   SHARES ", "Class A Common Stock, par value $0.001 per share",
+    "Class B Common", "Ordinary Shares", "Common Stock, $0.01 par value", "Common Stock, no par value",
+    "Common Stock, Class C", "Common Stock (Class A)", "Class A Ordinary Share, par value US$0.0001",
+    "Ordinary Shares, no par value per share",
+])
+def test_common_stock_offline_titles(data, tmp_path, title):
+    titled_form(tmp_path, 1, 1, title)
+    titled_form(tmp_path, 2, 2, "common stock")
+    titled_form(tmp_path, 3, 2, "Preferred Stock")
+    result = replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    assert result["selected"] == result["horizons"]["90d"]["n"] == 1
+    assert result["common_stock_filter"]["included"] == 2
+    assert float(result["events"][0]["reported_value"]) == 420
+
+
+@pytest.mark.parametrize("title", [
+    "", "Series B Preferred Shares", "Depositary Shares", "Common Units", "Restricted Common Stock Units",
+    "Warrant to purchase Common Stock", "American Depositary Shares representing Ordinary Shares",
+    "Series B convertible to Common Stock", "Common Stock Equivalent", "Common Stock / Preferred Stock",
+    "Common Stock, shares subject to a prepaid forward", "Preferred Stock (Common Stock)",
+    "Common Stock, Class C Preferred", "Class A Common Stock, Class B", "Common Stock (Class A",
+    "Common Stock, par value $1 par value", "Common Stock, $5", "Common Stock $0.00",
+])
+def test_common_stock_ambiguous_does_not_vote(data, tmp_path, title):
+    titled_form(tmp_path, 1, 1, title)
+    titled_form(tmp_path, 2, 2, "Common Stock")
+    titled_form(tmp_path, 3, 2, "Common Stock")
+    stats = replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    assert stats["signals"] == 0 and stats["events"] == []
+    review = stats["common_stock_filter"]
+    assert review["missing_title"] == int(not title) and review["not_matched"] == int(bool(title))
+    assert review["included"] == 2
+
+
+@pytest.mark.parametrize("failure", ["missing", "duplicate", "changed", "other", "wrong_key"])
+def test_common_stock_fails_closed_without_matching_originals(data, tmp_path, failure):
+    original = radar._database().read_bytes()
+    for seq, owner in [(1, 1), (2, 2), (3, 2)]:
+        path = titled_form(tmp_path, seq, owner, "Common Stock")
+    if failure == "missing":
+        path.unlink()
+    elif failure == "duplicate":
+        path.with_suffix(".txt.gz").write_bytes(gzip.compress(path.read_bytes()))
+    elif failure == "changed":
+        titled_form(tmp_path, 3, 2, "Common Stock", price="1.00")
+    elif failure == "other":
+        titled_form(tmp_path, 3, 9, "Common Stock")
+    else:
+        path.write_bytes(titled_form(tmp_path, 4, 2, "Common Stock").read_bytes())
+    with pytest.raises(ValueError, match="原件|编号|不符|冲突"):
+        replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    assert radar._database().read_bytes() == original
+
+
+def test_common_stock_cli_compact(data, tmp_path, monkeypatch, capfd):
+    from openinvest import cli
+    titled_form(tmp_path, 1, 1, "Depositary Shares")
+    titled_form(tmp_path, 2, 2, "Common Stock")
+    titled_form(tmp_path, 3, 2, "")
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "argv", [
+        "openinvest", "backtest-form4", "--start", str(DAY), "--end", str(DAY), "--as-of", str(LAST),
+        "--prices", str(data["prices"]), "--caps", str(data["caps"]), "--sessions", str(data["sessions"]),
+        "--common-stock-originals", str(tmp_path),
+    ])
+    cli.main()
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["signals"] == 0 and "events" not in payload
+    assert payload["common_stock_filter"]["missing_title"] == 1
+
+
+
+def test_common_stock_separates_trades_before_counting_buyers(data, tmp_path):
+    # 同一份里先卖出、再买入优先股和普通股。只有最后一笔计入，编号应与入库时一致。
+    for seq, owner in [(1, 1), (2, 2), (3, 2)]:
+        titled_form(tmp_path, seq, owner, "Common Stock" if seq == 1 else "Depositary Shares")
+    path = titled_form(tmp_path, 4, 3, "Common Stock")
+    raw = path.read_text()
+    left, right = "<nonDerivativeTransaction>", "</nonDerivativeTransaction>"
+    purchase = raw[raw.index(left):raw.index(right) + len(right)]
+    sale = purchase.replace(">P<", ">S<").replace(">A<", ">D<")
+    preferred = purchase.replace("Common Stock", "Preferred Stock").replace(">20<", ">2<")
+    path.write_text(raw.replace(purchase, sale + preferred + purchase))
+    radar.import_edgar_form4(TIME, path=path)
+    event, = replay.backtest_form4(**data)["events"]
+    assert float(event["reported_value"]) == 861
+    result = replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    row, = result["events"]
+    assert result["common_stock_filter"] == {
+        "filings": 4, "transactions": 5, "included": 2, "not_matched": 3, "missing_title": 0,
+    }
+    assert row["score"] == 2 and len(row["evidence"]) == 2 and float(row["reported_value"]) == 420
+    assert row["30d"]["excess_pp"] == pytest.approx(8)
+    assert row["90d"]["excess_pp"] == pytest.approx(-30)
+
+
+@pytest.mark.parametrize("substitute", [
+    "<value>Common Stock</value><value>Preferred Stock</value>",
+    "<value>Common Stock</value></securityTitle><securityTitle><value>Common Stock</value>",
+    "<value>Common Stock<note/> Warrant</value>", "<value>  </value>",
+    "<value>Common Stock</value> Equivalent", "Convertible into <value>Common Stock</value>",
+    "<value>Common Stock</value><word> Warrant</word>",
+])
+def test_common_stock_incomplete_or_repeated_title(data, tmp_path, substitute):
+    path = titled_form(tmp_path, 1, 1, "Common Stock")
+    path.write_text(path.read_text().replace("<value>Common Stock</value>", substitute))
+    titled_form(tmp_path, 2, 2, "Common Stock")
+    titled_form(tmp_path, 3, 2, "Common Stock")
+    result = replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    assert result["signals"] == 0 and result["common_stock_filter"]["missing_title"] == 1
+
+
+def test_common_stock_checks_warmup_but_not_future_filings(data, tmp_path):
+    save(paper(4, 3, "2024-01-05T20:00:00Z"), paper(5, 4, "2024-01-11T20:00:00Z", "2024-01-10"))
+    data["start"] = DAY + timedelta(days=1)
+    for seq, owner in [(1, 1), (2, 2), (3, 2), (4, 3)]:
+        titled_form(tmp_path, seq, owner, "Common Stock")
+    warm = replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    assert warm["events"] == [] and warm["common_stock_filter"]["filings"] == 4
+    titled_form(tmp_path, 1, 1, "Depositary Shares")
+    changed = replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    assert [e["signal_day"] for e in changed["events"]] == ["2024-01-05"]
+
+
+def test_common_stock_preserves_footnote_reference(data, tmp_path):
+    path = titled_form(tmp_path, 1, 1, "Common Stock")
+    path.write_text(path.read_text().replace("</securityTitle>", '<footnoteId id="F1"/></securityTitle>'))
+    titled_form(tmp_path, 2, 2, "Common Stock")
+    titled_form(tmp_path, 3, 2, "Common Stock")
+    result = replay.backtest_form4(**data, common_stock_originals=tmp_path)
+    assert result["common_stock_filter"]["included"] == 3
+    assert result["events"] == replay.backtest_form4(**data)["events"]
+
+
+def test_common_stock_requires_directory(data, tmp_path):
+    with pytest.raises(ValueError, match="原件目录"):
+        replay.backtest_form4(**data, common_stock_originals=tmp_path / "missing")
+
+
+def test_common_stock_respects_index_opt_in_and_amendments(indexed, tmp_path):
+    from tests.test_discovery_radar import submission
+
+    # 严格模式下，索引回执不会触发原件读取。
+    strict = replay.backtest_form4(**indexed, common_stock_originals=tmp_path)
+    assert strict["status"] == "no_eligible_timestamps" and strict["common_stock_filter"]["filings"] == 0
+    for seq, owner in enumerate((1, 2, 2, 3), 1):
+        day = "2024-01-06" if owner == 3 else "2024-01-04"
+        stamp = day.replace("-", "")
+        xml = submission(seq, owner, day=stamp, accepted=stamp + "161501", date=day, shares="2", price="6")
+        title = "Preferred Stock" if seq == 2 else "Common Stock"
+        xml = xml.replace("<transactionDate>", f"<securityTitle><value>{title}</value></securityTitle><transactionDate>")
+        key = f"0000000088-24-{seq:06}"
+        (tmp_path / (key + ".txt")).write_text(xml.replace(paper(seq, owner)["accession"], key))
+    args = amendment_files(tmp_path)
+    amended = replay.backtest_form4(**indexed, **args, common_stock_originals=tmp_path)
+    event, = amended["events"]
+    assert event["signal_day"] == "2024-01-06" and event["reported_value"] == "24"
+    assert amended["amendment_review"]["suspended_filings"] == 1
+    assert amended["common_stock_filter"]["included"] == 3

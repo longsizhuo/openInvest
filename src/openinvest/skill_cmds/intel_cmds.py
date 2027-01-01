@@ -244,6 +244,7 @@ def cmd_backtest_form4(args: argparse.Namespace) -> None:
             allow_index_times=args.allow_index_times, details=args.details,
             min_score=args.min_score, window_days=args.window_days,
             amendment_quarters=[Path(p) for p in args.amendment_quarters] if args.amendment_quarters else None,
+            common_stock_originals=Path(args.common_stock_originals) if args.common_stock_originals is not None else None,
             index_dir=Path(args.index_dir) if args.index_dir else None,
         )
         _print_json(report)
