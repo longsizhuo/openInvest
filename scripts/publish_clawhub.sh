@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 # 发布 openInvest 到 ClawHub——两个条目一次发齐：
-#   1. bundle-plugin（`clawhub package publish plugin`）：OpenClaw 用户
-#      `openclaw plugins install clawhub:openinvest` 装的东西（3 skills + MCP 声明）
-#   2. standalone skill（`clawhub skill publish`）：ClawHub 目录里单独的 skill 条目，
-#      发布前把 SKILL.md 的中文 description 换成下方固化的英文版（ClawHub 目录
-#      面向英文用户；repo 内 SKILL.md 保持中文不动）
+#   1. bundle-plugin 供 OpenClaw 用户安装，包含四个技能和 MCP 声明。
+#   2. 独立技能直接使用 plugin/skills/invest 的内容。
 #
 # 版本单一可信源 = plugin/skills/invest/SKILL.md frontmatter 的 version:
-# （release-please 管理）。幂等：远端 latest 已是该版本的条目自动跳过——CI 重跑安全。
+# （release-please 管理）。重试当前版本时，在各自最近的 100 个版本里查到就跳过。
 #
 # 用法：
 #   scripts/publish_clawhub.sh --dry-run   # 预览（会先真实盖章版本号）
@@ -53,16 +50,30 @@ if ! git merge-base --is-ancestor "$COMMIT" "$(git rev-parse origin/main 2>/dev/
   exit 1
 fi
 
-_remote_latest() {  # $1 = skill|package
-  if [ "$1" = skill ]; then
-    clawhub inspect openinvest --json 2>/dev/null | jq -r '.skill.tags.latest // empty'
-  else
-    clawhub package inspect openinvest --json 2>/dev/null | jq -r '.package.latestVersion // .latestVersion // empty'
-  fi
+# 同名 skill 和 bundle 的详情可能返回同一个 latest。分别核对两类条目的版本列表。
+# 两次查询都成功后再上传，避免把网络故障或损坏的清单当作缺版。
+_version_state() {
+  jq -esj --arg target "$VERSION" '
+    if length != 1 or (.[0].versions | type) != "array" then
+      error("无法读取 ClawHub 版本列表")
+    else
+      .[0].versions |
+      if any(.[]; (.version | type) != "string" or .version == "") then
+        error("ClawHub 版本记录不完整")
+      elif any(.[]; .version == $target) then "present"
+      else "missing" end
+    end'
 }
 
+package_state=preview
+skill_state=preview
+if [[ " $* " != *" --dry-run "* ]]; then
+  package_state=$(clawhub package inspect openinvest --versions --limit 100 --json | _version_state)
+  skill_state=$(clawhub inspect openinvest --versions --limit 100 --json | _version_state)
+fi
+
 # ---- 1. bundle-plugin ----
-if [ "$(_remote_latest package)" = "$VERSION" ] && [[ " $* " != *" --dry-run "* ]]; then
+if [[ "$package_state" == present ]]; then
   echo "⏭  bundle-plugin openinvest@$VERSION 已在远端，跳过"
 else
   clawhub package publish plugin \
@@ -81,7 +92,7 @@ fi
 # ---- 2. standalone skill ----
 # SKILL.md 源文件已是英文（2026-07-16 起，正文英文 + 双语触发短语），
 # 直接从 repo 原样发布，无需任何 description 替换。
-if [ "$(_remote_latest skill)" = "$VERSION" ] && [[ " $* " != *" --dry-run "* ]]; then
+if [[ "$skill_state" == present ]]; then
   echo "⏭  skill openinvest@$VERSION 已在远端，跳过"
 else
   clawhub skill publish plugin/skills/invest \

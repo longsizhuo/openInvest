@@ -1,0 +1,119 @@
+"""只用命令替身检查 ClawHub 双条目补发，不继承发布凭据。"""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PUBLISH = "scripts/publish_clawhub.sh"
+BASH = shutil.which("bash")
+pytestmark = pytest.mark.skipif(
+    not BASH or not shutil.which("jq") or (
+        os.name == "nt" and Path(BASH).parent.name.lower() == "system32"
+    ),
+    reason="补发脚本需要 Bash 和 jq",
+)
+
+# 同名包的详情可能来自独立技能。两个版本列表才分别对应各自的发布记录。
+COMMANDS = r"""
+git() {
+  case "$1" in
+    status|merge-base) ;;
+    rev-parse) echo 0123456789012345678901234567890123456789 ;;
+    *) exit 90 ;;
+  esac
+}
+clawhub() {
+  case "$1 ${2:-}" in
+    "--cli-version ") echo 0.28.3 ;;
+    "package inspect"|"inspect openinvest")
+      if [[ "$1" == package ]]; then
+        response="$PACKAGE_RESPONSE"
+      else
+        response="$SKILL_RESPONSE"
+      fi
+      [[ "$response" != fail ]] || return 42
+      if [[ " $* " == *" --versions "* ]]; then
+        printf '%s\n' "$response"
+      else
+        jq -j 'del(.versions)' <<< "$response"
+      fi ;;
+    "package publish"|"skill publish")
+      [[ " $* " == *" --version 1.2.3 "* ]] || exit 91
+      printf '%s\n' "$*" >> published
+      if [[ "$1" == skill && "$FAIL_SKILL" == 1 ]]; then return 43; fi ;;
+    *) exit 92 ;;
+  esac
+}
+source "$0"
+"""
+
+
+def response(channel, versions, skill_version="1.2.2"):
+    detail = ({"package": {"family": "skill", "latestVersion": skill_version}}
+              if channel == "package" else {"skill": {"tags": {"latest": versions[0]}}})
+    return json.dumps({**detail, "versions": [{"version": v} for v in versions]})
+
+
+def run_publish(tmp_path, package, skill, *args, fail_skill=False):
+    (tmp_path / "scripts").mkdir(exist_ok=True)
+    (tmp_path / PUBLISH).write_text((ROOT / PUBLISH).read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    folder = tmp_path / "plugin/skills/invest"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text("version: 1.2.3\n")
+    for filename in ("package.json", "openclaw.plugin.json"):
+        (tmp_path / "plugin" / filename).write_text('{"version":"1.2.3"}')
+    log = tmp_path / "published"
+    log.write_text("")
+    env = dict(PATH=os.environ["PATH"], HOME=str(tmp_path), LANG="C.UTF-8", LC_ALL="C.UTF-8",
+               PACKAGE_RESPONSE=package,
+               SKILL_RESPONSE=skill, FAIL_SKILL=str(int(fail_skill)))
+    if os.name == "nt":
+        env.update(SystemRoot=os.environ["SystemRoot"], TMP=str(tmp_path), TEMP=str(tmp_path))
+    result = subprocess.run(
+        [BASH, "-c", COMMANDS, PUBLISH, *args], cwd=tmp_path, env=env,
+        capture_output=True, timeout=15,
+    )
+    return result, log.read_text().splitlines()
+
+
+@pytest.mark.parametrize(("package", "skill", "expected"), [
+    (["1.2.2"], ["1.2.2"], ["package", "skill"]),
+    (["1.2.2"], ["1.2.3"], ["package"]),
+    (["1.2.3"], ["1.2.2"], ["skill"]),
+    (["1.2.3"], ["1.2.3"], []),
+    (["1.2.4", "1.2.3"], ["1.2.3"], []),
+])
+def test_publish_only_missing_versions(tmp_path, package, skill, expected):
+    result, calls = run_publish(tmp_path, response("package", package, skill[0]), response("skill", skill))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert [c.split()[0] for c in calls] == expected
+
+
+@pytest.mark.parametrize("channel", ["package", "skill"])
+@pytest.mark.parametrize("bad", [
+    "fail", "", "{}", "bad json", '{"versions":[{}]}', '{"versions":null}', '{"versions":[{"version":""}]}',
+])
+def test_inspection_failure_prevents_both_uploads(tmp_path, channel, bad):
+    inputs = {name: response(name, ["1.2.2"]) for name in ("package", "skill")}
+    inputs[channel] = bad
+    result, calls = run_publish(tmp_path, **inputs)
+    assert result.returncode != 0
+    assert not calls
+
+
+def test_retry_after_skill_failure_and_offline_preview(tmp_path):
+    package, skill = response("package", ["1.2.2"]), response("skill", ["1.2.2"])
+    result, calls = run_publish(tmp_path, package, skill, fail_skill=True)
+    assert result.returncode == 43
+    assert [c.split()[0] for c in calls] == ["package", "skill"]
+    result, calls = run_publish(tmp_path, response("package", ["1.2.3"]), skill)
+    assert result.returncode == 0 and len(calls) == 1 and calls[0].startswith("skill publish ")
+    result, calls = run_publish(tmp_path, "fail", "fail", "--dry-run")
+    assert result.returncode == 0 and len(calls) == 2
+    assert all("--dry-run" in c.split() for c in calls)
