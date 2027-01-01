@@ -1452,7 +1452,7 @@ wheels = [
 
 [[package]]
 name = "openinvest"
-version = "0.79.0"
+version = "0.79.1"
 source = { editable = "." }
 dependencies = [
     { name = "akshare" },
