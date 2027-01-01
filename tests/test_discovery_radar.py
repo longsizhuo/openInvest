@@ -153,6 +153,35 @@ def test_excluded_transactions(fields):
     assert load(filing(**fields))["skipped_filings"] == 1
 
 
+@pytest.mark.parametrize(("flag", "included"), [
+    ("", False), ("<equitySwapInvolved/>", False), ("<equitySwapInvolved>true</equitySwapInvolved>", False),
+    ("<equitySwapInvolved>false</equitySwapInvolved>", True), ("<equitySwapInvolved>0</equitySwapInvolved>", True),
+])
+def test_xml_swap_must_be_explicit_for_json_and_native(tmp_path, flag, included):
+    # 同一份申报先用 JSONL 再用原件核对，缺失标志不能让第二名买家入选。
+    previous = "<equitySwapInvolved>0</equitySwapInvolved>"
+    other = filing(2, 2)
+    other["xml"] = other["xml"].replace(previous, flag)
+    assert load(filing(), other)["inserted_filings"] == 1 + int(included)
+    path = tmp_path / "other.txt"
+    path.write_text(submission(2, 2).replace(previous, flag), encoding="utf-8")
+    result = radar.import_edgar_form4(STAMP, path=path)
+    assert result["duplicate_filings" if included else "skipped_filings"] == 1
+    assert len(radar.get_discovery_radar(as_of=STAMP)["candidates"]) == int(included)
+
+
+def test_xml_swap_is_checked_per_transaction():
+    # 没写是否涉及互换的行不能借用另一行的标志，同一申报中明确合格的买入仍然有效。
+    row = filing()
+    start, end = "<nonDerivativeTransaction>", "</nonDerivativeTransaction>"
+    tx = start + row["xml"].split(start)[1].split(end)[0] + end
+    unknown = tx.replace("<equitySwapInvolved>0</equitySwapInvolved>", "")
+    row["xml"] = row["xml"].replace(tx, unknown + tx)
+    load(row, filing(2, 2))
+    event, = radar.get_discovery_radar(as_of=STAMP)["candidates"]
+    assert event["score"] == 2 and event["reported_value"] == "420.00"
+
+
 def test_omitted_leading_zero_preserves_original_precision():
     load(filing(shares="50000", price=".4254"), filing(2, 2, shares=".5", price="3.03"))
     row, = radar.get_discovery_radar(as_of=STAMP)["candidates"]
@@ -186,6 +215,59 @@ def test_mixed_outcomes_in_one_file_roll_back():
     with pytest.raises(ValueError, match="已有回执"):
         load(filing(code="M"), filing())
     assert load(filing())["inserted_filings"] == 1
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("</documentType>", "</documentType><documentType>4/A</documentType>"),
+    ("</issuerCik>", "</issuerCik><issuerCik>44</issuerCik>"),
+    ("</issuerTradingSymbol>", "</issuerTradingSymbol><issuerTradingSymbol>XYZ</issuerTradingSymbol>"),
+    ("</rptOwnerCik>", "</rptOwnerCik><rptOwnerCik>1</rptOwnerCik>"),
+    ("</reportingOwnerId>", "</reportingOwnerId><reportingOwnerId/>"),
+    ("</isOfficer>", "</isOfficer><isOfficer>false</isOfficer>"),
+    ("</isOfficer>", "</isOfficer><isDirector>1</isDirector><isOfficer>1</isOfficer>"),
+    ("</reportingOwnerRelationship>", "</reportingOwnerRelationship><reportingOwnerRelationship/>"),
+    ("</nonDerivativeTable>", "</nonDerivativeTable><nonDerivativeTable/>"),
+    ("</transactionCoding>", "</transactionCoding><transactionCoding/>"),
+    ("</transactionCode>", "</transactionCode><transactionCode>S</transactionCode>"),
+    ("</equitySwapInvolved>", "</equitySwapInvolved><equitySwapInvolved>1</equitySwapInvolved>"),
+    ("</transactionAmounts>", "</transactionAmounts><transactionAmounts/>"),
+    ("</transactionAcquiredDisposedCode>", "</transactionAcquiredDisposedCode><transactionAcquiredDisposedCode/>"),
+    ("</transactionDate>", "</transactionDate><transactionDate><value>2026-12-31</value></transactionDate>"),
+    ("<value>20</value>", "<value>20</value><value>0</value>"),
+    ("</transactionPricePerShare>", "</transactionPricePerShare><transactionPricePerShare/>"),
+    ("<value>10.50</value>", "<value>10.50<other/>0</value>"),
+])
+def test_xml_singletons_cannot_manufacture_another_buyer(tmp_path, before, after):
+    # 错误行不能凑足人数，也不能在原件入口留下有效或排除回执。
+    row = filing(2, 2)
+    assert row["xml"].count(before) == 1
+    row["xml"] = row["xml"].replace(before, after)
+    path = tmp_path / "original.txt"
+    path.write_text(submission(2, 2).replace(before, after), encoding="utf-8")
+    with pytest.raises(ValueError, match="XML"):
+        radar.import_edgar_form4(STAMP, path=path)
+    assert not radar._database().exists()
+    with pytest.raises(ValueError, match="第 2 行"):
+        load(filing(), row)
+    with closing(sqlite3.connect(radar._database())) as db:
+        assert db.execute("SELECT COUNT(*) FROM form4_scans").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM discovery_candidates").fetchone() == (0,)
+
+
+def test_xml_singletons_allow_multiple_purchases_footnotes_and_split_text():
+    row = filing()
+    start, end = "<nonDerivativeTransaction>", "</nonDerivativeTransaction>"
+    tx = start + row["xml"].split(start)[1].split(end)[0] + end
+    # XML 注释不是文本结尾，合法脚注与另一笔交易也不属于同一数值。
+    extra = tx.replace("10.50", "1<!--备注-->2.50").replace(
+        "</transactionShares>", '<footnoteId id="F1"/><footnoteId id="F2"/></transactionShares>',
+    )
+    row["xml"] = row["xml"].replace(tx, tx + extra)
+    assert load(row)["inserted_filings"] == 1
+    with closing(sqlite3.connect(radar._database())) as db:
+        assert db.execute("SELECT seq,amount FROM discovery_candidates ORDER BY seq").fetchall() == [
+            (0, "210.00"), (1, "250.00"),
+        ]
 
 
 def test_missing_owner_cannot_reserve_a_filing():

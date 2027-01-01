@@ -580,7 +580,8 @@ def test_future_trade_excludes_whole_filing_once(archive, tmp_path, verified):
     body(1).replace("2025-12-22", "2025-02-30"),
     body(2).replace("2025-12-22", "2025-12-24"),
     add_purchase(add_purchase(body(1), "2025-12-24"), "2025-02-30"),
-], ids=["invalid-date", "mismatched-accession", "malformed-after-future"])
+    body(1).replace("</transactionCode>", "</transactionCode><transactionCode>S</transactionCode>"),
+], ids=["invalid-date", "mismatched-accession", "malformed-after-future", "xml_singletons"])
 def test_invalid_date_or_identity_still_requires_retry(archive, tmp_path, bad):
     path = tmp_path / (accession(1) + ".txt")
     path.write_text(bad, encoding="utf-8")

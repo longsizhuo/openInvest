@@ -338,6 +338,17 @@ def test_large_graphic_in_compressed_backfill(tmp_path, source):
         backfill_form4([source], DAY, DAY, index_dir=tmp_path, filings_dir=tmp_path)
 
 
+def test_xml_singletons_reject_ambiguous_original_during_quarter_backfill(tmp_path, source):
+    times = clocks(tmp_path, (1, PUBLIC), (2, PUBLIC))
+    (tmp_path / (acc(1) + ".txt")).write_bytes(original(1))
+    (tmp_path / (acc(2) + ".txt")).write_bytes(original(2).replace(
+        b"</transactionCode>", b"</transactionCode><transactionCode>S</transactionCode>",
+    ))
+    with pytest.raises(ValueError, match="原件校验失败"):
+        backfill_form4([source], DAY, DAY, filed_times=times, filings_dir=tmp_path)
+    assert not radar._database().exists()
+
+
 def test_missing_original_never_falls_back_to_quarter(tmp_path, source):
     (tmp_path / (acc(1) + ".txt")).write_bytes(original(1))
     report = backfill_form4([source], DAY, DAY, index_dir=tmp_path, filings_dir=tmp_path)

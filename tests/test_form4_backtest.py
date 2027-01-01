@@ -501,7 +501,7 @@ def test_common_stock_ambiguous_does_not_vote(data, tmp_path, title):
     assert review["included"] == 2
 
 
-@pytest.mark.parametrize("failure", ["missing", "duplicate", "changed", "other", "wrong_key"])
+@pytest.mark.parametrize("failure", ["missing", "duplicate", "changed", "other", "wrong_key", "xml_singletons"])
 def test_common_stock_fails_closed_without_matching_originals(data, tmp_path, failure):
     original = radar._database().read_bytes()
     for seq, owner in [(1, 1), (2, 2), (3, 2)]:
@@ -514,9 +514,14 @@ def test_common_stock_fails_closed_without_matching_originals(data, tmp_path, fa
         titled_form(tmp_path, 3, 2, "Common Stock", price="1.00")
     elif failure == "other":
         titled_form(tmp_path, 3, 9, "Common Stock")
+    elif failure == "xml_singletons":
+        path.write_bytes(path.read_bytes().replace(
+            b"</transactionCode>", b"</transactionCode><transactionCode>S</transactionCode>",
+        ))
     else:
         path.write_bytes(titled_form(tmp_path, 4, 2, "Common Stock").read_bytes())
-    with pytest.raises(ValueError, match="原件|编号|不符|冲突"):
+    reason = "XML.*重复" if failure == "xml_singletons" else "原件|编号|不符|冲突"
+    with pytest.raises(ValueError, match=reason):
         replay.backtest_form4(**data, common_stock_originals=tmp_path)
     assert radar._database().read_bytes() == original
 

@@ -163,6 +163,29 @@ def _security_title(tx: etree._Element) -> str:
     return (values[0].text or "").strip()
 
 
+def _xml_child(parent: etree._Element, name: str) -> etree._Element | None:
+    # 只在同一个父节点下检查单值字段。不同交易各有自己的日期、数量与价格。
+    found = parent.findall(name)
+    if len(found) > 1:
+        raise ValueError(f"Form 4 XML 单值字段重复（{name}）")
+    return found[0] if found else None
+
+
+def _xml_text(parent: etree._Element, path: str) -> str:
+    # 从外到内核对每层，避免重复的外层元素被第一个匹配值掩盖。
+    for name in path.split("/"):
+        child = _xml_child(parent, name)
+        if child is None:
+            return ""
+        parent = child
+    if not len(parent):
+        return (parent.text or "").strip()
+    if any(isinstance(child.tag, str) for child in parent):
+        raise ValueError(f"Form 4 XML 单值字段包含其他元素（{path}）")
+    # 注释和处理指令不属于字段内容，仍要保留其后的文字，避免读到被截断的数量或价格。
+    return "".join(parent.itertext()).strip()
+
+
 def _parse(record: dict, *, identity: tuple[str, str] | None = None,
            accepted: datetime | None = None, titles: list[str] | None = None) -> tuple[str, list[tuple]]:
     if not isinstance(record, dict):
@@ -179,23 +202,23 @@ def _parse(record: dict, *, identity: tuple[str, str] | None = None,
     root = etree.fromstring(xml.encode("utf-8"), parser=etree.XMLParser(
         no_network=True, resolve_entities=False, load_dtd=False, encoding="utf-8",
     ))
-    if root.tag != "ownershipDocument" or root.findtext("documentType", "").strip() != "4":
+    if root.tag != "ownershipDocument" or _xml_text(root, "documentType") != "4":
         raise ValueError("首版仅支持原始 Form 4，修订版需单独核对")
     # 多申报人可能共用一笔交易，不能把同一笔钱当成多位独立买家。
     owners = root.findall("reportingOwner")
     if not owners or len(root.findall("issuer")) != 1 or (identity is not None and len(owners) != 1):
         raise ValueError("SEC 文件头与 XML 的申报人数或发行人数不一致")
-    issuer = _cik(root.findtext("issuer/issuerCik", "").strip())
+    issuer = _cik(_xml_text(root, "issuer/issuerCik"))
     if len(owners) != 1:
         return issuer, []
     owner = owners[0]
-    buyer = _cik(owner.findtext("reportingOwnerId/rptOwnerCik", "").strip())
+    buyer = _cik(_xml_text(owner, "reportingOwnerId/rptOwnerCik"))
     if identity is not None and identity != (issuer, buyer):
         raise ValueError("SEC 文件头与 XML 中的发行人或申报人不匹配")
-    if not any(owner.findtext("reportingOwnerRelationship/" + key, "").strip().lower() in {"1", "true"}
-               for key in ("isDirector", "isOfficer")):
+    roles = {_xml_text(owner, "reportingOwnerRelationship/" + key).lower() for key in ("isDirector", "isOfficer")}
+    if not roles.intersection({"1", "true"}):
         return issuer, []
-    symbol = root.findtext("issuer/issuerTradingSymbol", "").strip().upper()
+    symbol = _xml_text(root, "issuer/issuerTradingSymbol").upper()
     if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", symbol) or symbol in {"N/A", "NONE"}:
         return issuer, []
 
@@ -204,17 +227,20 @@ def _parse(record: dict, *, identity: tuple[str, str] | None = None,
     last_trade = filed.astimezone(EASTERN).date()
     if accepted is not None:
         last_trade = min(last_trade, accepted.astimezone(EASTERN).date())
-    for tx in root.findall("nonDerivativeTable/nonDerivativeTransaction"):
-        # 仅表一的 P 类买入。排除行权、赠与、衍生品、互换以及卖出。
-        if (tx.findtext("transactionCoding/transactionCode", "").strip() != "P"
-                or tx.findtext("transactionAmounts/transactionAcquiredDisposedCode/value", "").strip() != "A"
-                or tx.findtext("transactionCoding/equitySwapInvolved", "0").strip().lower() not in {"0", "false"}):
+    table = _xml_child(root, "nonDerivativeTable")
+    if table is None:
+        return issuer, []
+    for tx in table.findall("nonDerivativeTransaction"):
+        # 只计表一的 P 类买入。和季度表一致，必须明确不涉及权益互换，缺失不能当作否。
+        if (_xml_text(tx, "transactionCoding/transactionCode") != "P"
+                or _xml_text(tx, "transactionAmounts/transactionAcquiredDisposedCode/value") != "A"
+                or _xml_text(tx, "transactionCoding/equitySwapInvolved").lower() not in {"0", "false"}):
             continue
-        price = _positive(tx.findtext("transactionAmounts/transactionPricePerShare/value", "").strip())
-        shares = _positive(tx.findtext("transactionAmounts/transactionShares/value", "").strip())
+        price = _positive(_xml_text(tx, "transactionAmounts/transactionPricePerShare/value"))
+        shares = _positive(_xml_text(tx, "transactionAmounts/transactionShares/value"))
         if price is None or shares is None:
             continue
-        traded = _trade_date(tx.findtext("transactionDate/value", "").strip())
+        traded = _trade_date(_xml_text(tx, "transactionDate/value"))
         if traded > last_trade:
             # 继续核对剩余交易。若另有无法解析的日期，不得为损坏的文件写入排除回执。
             future = True
