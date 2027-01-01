@@ -636,13 +636,24 @@ def test_timeout_during_optional_market_lookup_keeps_sec_evidence(sec, monkeypat
         finally:
             exited.set()
 
+    # 只计可选行情阶段，排除前面的 SEC 目录缓存和后面的审计落盘时间。
+    attach = discovery._attach_context
+    durations = []
+
+    def timed_context(*args, **kwargs):
+        started = monotonic()
+        result = attach(*args, **kwargs)
+        durations.append(monotonic() - started)
+        assert not exited.is_set()
+        return result
+
+    monkeypatch.setattr(discovery, "_attach_context", timed_context)
     monkeypatch.setattr(discovery, "_market_quote", stalled)
     monkeypatch.setattr(discovery, "_CONTEXT_BUDGET", 0.12)
-    started = monotonic()
     try:
         result = discovery.discover_supply_chain(THEME, exclude_watchlist=False)
         assert entered.is_set()
-        assert monotonic() - started < 2
+        assert len(durations) == 1 and durations[0] < 2
         assert result["status"] == "degraded" and result["count"] == 1
         assert result["candidates"][0]["liquidity_screen"] == "unknown"
         assert result["audit_snapshot_status"] == "stored"
