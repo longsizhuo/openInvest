@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 # 发布 openInvest 到 ClawHub——两个条目一次发齐：
-#   1. bundle-plugin（`clawhub package publish plugin`）：OpenClaw 用户
-#      `openclaw plugins install clawhub:openinvest` 装的东西（3 skills + MCP 声明）
-#   2. standalone skill（`clawhub skill publish`）：ClawHub 目录里单独的 skill 条目，
-#      发布前把 SKILL.md 的中文 description 换成下方固化的英文版（ClawHub 目录
-#      面向英文用户；repo 内 SKILL.md 保持中文不动）
+#   1. bundle-plugin 供 OpenClaw 用户安装，包含四个技能和 MCP 声明。
+#   2. 独立技能直接使用 plugin/skills/invest 的内容。
 #
 # 版本单一可信源 = plugin/skills/invest/SKILL.md frontmatter 的 version:
-# （release-please 管理）。幂等：远端 latest 已是该版本的条目自动跳过——CI 重跑安全。
+# （release-please 管理）。按公开官方注册表的精确版本核对；列表缺项不得视为缺版。
 #
 # 用法：
 #   scripts/publish_clawhub.sh --dry-run   # 预览（会先真实盖章版本号）
@@ -53,19 +50,78 @@ if ! git merge-base --is-ancestor "$COMMIT" "$(git rev-parse origin/main 2>/dev/
   exit 1
 fi
 
-_remote_latest() {  # $1 = skill|package
-  if [ "$1" = skill ]; then
-    clawhub inspect openinvest --json 2>/dev/null | jq -r '.skill.tags.latest // empty'
+# Use the official registry for both publisher-scoped discovery and actual publication.
+REGISTRY=https://clawhub.ai
+dry_run=false
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) dry_run=true ;;
+    --registry|--registry=*|--site|--site=*) echo "Only the official ClawHub registry is supported." >&2; exit 1 ;;
+  esac
+done
+
+# Same-name metadata can point to the standalone skill. Verify the scoped identity before inspecting its versions.
+_version_state() {
+  local channel=$1
+  jq -esj --arg target "$VERSION" --arg channel "$channel" '
+    if length != 1 or (.[0].versions | type) != "array"
+       or .[0].owner.handle != "longsizhuo"
+       or (if $channel == "package"
+           then (.[0].package.name != "openinvest" or .[0].package.family != "bundle-plugin")
+           else .[0].skill.slug != "openinvest" end) then
+      error("ClawHub identity or version list invalid")
+    else
+      .[0].versions |
+      if any(.[]; (.version | type) != "string" or .version == "") then
+        error("ClawHub version record invalid")
+      elif any(.[]; .version == $target) then "present"
+      else "check_exact" end
+    end'
+}
+
+# The CLI discards pagination metadata (skill inspect additionally clamps limit to 25).
+# Only a verified exact-version 404 is missing. All other failures abort both uploads.
+_exact_state() {
+  local channel=$1 encoded response status body endpoint
+  encoded=$(jq -nr --arg version "$VERSION" '$version|@uri')
+  if [[ $channel == package ]]; then
+    endpoint="$REGISTRY/api/v1/packages/openinvest/versions/$encoded"
   else
-    clawhub package inspect openinvest --json 2>/dev/null | jq -r '.package.latestVersion // .latestVersion // empty'
+    endpoint="$REGISTRY/api/v1/skills/openinvest/versions/$encoded?ownerHandle=longsizhuo"
+  fi
+  response=$(curl --silent --show-error --max-time 30 --write-out $'\n%{http_code}' -- "$endpoint") || return 1
+  status="${response##*$'\n'}"
+  body="${response%$'\n'*}"
+  if [[ "$status" == 404 && "$body" == "Version not found" ]]; then
+    printf missing
+  elif [[ "$status" == 200 ]]; then
+    jq -esj --arg target "$VERSION" --arg channel "$channel" '
+      if length == 1 and .[0].version.version == $target
+         and (if $channel == "package"
+              then (.[0].package.name == "openinvest" and .[0].package.family == "bundle-plugin")
+              else .[0].skill.slug == "openinvest" end)
+      then "present" else error("ClawHub exact version identity invalid") end' <<< "$body"
+  else
+    echo "ClawHub exact-version check failed ($channel, HTTP $status)" >&2
+    return 1
   fi
 }
 
+package_state=preview
+skill_state=preview
+if [[ "$dry_run" == false ]]; then
+  command -v curl >/dev/null || { echo "curl is required for exact ClawHub checks." >&2; exit 1; }
+  package_state=$(clawhub --registry "$REGISTRY" package inspect @longsizhuo/openinvest --versions --limit 100 --json | _version_state package)
+  skill_state=$(clawhub --registry "$REGISTRY" inspect @longsizhuo/openinvest --versions --limit 100 --json | _version_state skill)
+  if [[ "$package_state" == check_exact ]]; then package_state=$(_exact_state package); fi
+  if [[ "$skill_state" == check_exact ]]; then skill_state=$(_exact_state skill); fi
+fi
+
 # ---- 1. bundle-plugin ----
-if [ "$(_remote_latest package)" = "$VERSION" ] && [[ " $* " != *" --dry-run "* ]]; then
+if [[ "$package_state" == present ]]; then
   echo "⏭  bundle-plugin openinvest@$VERSION 已在远端，跳过"
 else
-  clawhub package publish plugin \
+  clawhub --registry "$REGISTRY" package publish plugin \
     --family bundle-plugin \
     --name openinvest \
     --display-name "openInvest" \
@@ -81,10 +137,10 @@ fi
 # ---- 2. standalone skill ----
 # SKILL.md 源文件已是英文（2026-07-16 起，正文英文 + 双语触发短语），
 # 直接从 repo 原样发布，无需任何 description 替换。
-if [ "$(_remote_latest skill)" = "$VERSION" ] && [[ " $* " != *" --dry-run "* ]]; then
+if [[ "$skill_state" == present ]]; then
   echo "⏭  skill openinvest@$VERSION 已在远端，跳过"
 else
-  clawhub skill publish plugin/skills/invest \
+  clawhub --registry "$REGISTRY" skill publish plugin/skills/invest \
     --slug openinvest \
     --name "openInvest" \
     --version "$VERSION" \
