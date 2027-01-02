@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.79.2](https://github.com/longsizhuo/openInvest/compare/v0.79.1...v0.79.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **cache:** 修复 Windows 深目录下行情回补无法加锁的问题 ([#721](https://github.com/longsizhuo/openInvest/issues/721)) ([9ddc4d1](https://github.com/longsizhuo/openInvest/commit/9ddc4d1514a8293bbd2e4fff8f082e7399242d5a))
+* **deps:** 更新冷静期演示的 Vite 与 semver 补丁版本 ([#717](https://github.com/longsizhuo/openInvest/issues/717)) ([3100e19](https://github.com/longsizhuo/openInvest/commit/3100e19077d270bf2662d549f62011b247a96bc3))
+* **install:** 指定 ClawHub 发布者和 MCP 发行包，修复首次配置路径 ([#724](https://github.com/longsizhuo/openInvest/issues/724)) ([24675ef](https://github.com/longsizhuo/openInvest/commit/24675ef6319f7ebc8f6abfe5e6f5e9ae52d3761b))
+
 ## [0.79.1](https://github.com/longsizhuo/openInvest/compare/v0.79.0...v0.79.1) (2027-01-01)
 
 
