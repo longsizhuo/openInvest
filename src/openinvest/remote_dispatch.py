@@ -3,7 +3,7 @@
 设计：
 - 表驱动路由：command → handler；输出与本地模式同形状的 JSON（agent / SKILL.md
   协议零感知），错误也映射回 CLI 同款 {"status": "error", "error", "hint"}
-- 本地白名单：live_prices / correlate 纯 yfinance、不碰 memory → 返回 False 继续本地跑
+- 本地白名单：live_prices / correlate 使用本地行情配置，不读账本，返回 False 继续本地跑
 - 远端禁用：init（数据在 hub）/ event_check --recall|--live → 结构化 error + hint
 - 命令既不在路由表也不在白名单 → 显式报错。**默认拒绝**：新加的子命令必须显式
   归类，避免远端模式下意外读写客户端本地 memory/

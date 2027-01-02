@@ -224,6 +224,7 @@ Instead of simulating a debate in a single prompt, `core/committee/` enforces an
 ## Acknowledgments
 
 - **Jawz** & **Tencent Cloud** — Supporting openInvest's continued development.
+- [Jawz](https://jawz.ai/) supplies optional daily macro classifications. Set `OPENINVEST_JAWZ_ENABLED=1` to share the UTC-day summary across `live_prices` and both committee paths. Reconstructed reads are excluded from backtests.
 - [Equibles](https://equibles.com) — Optional data provider for A-share/HK financial statements and daily price fallback (`EQUIBLES_API_KEY`).
 - [Xiaomi MiMo](https://mimo.mi.com/) — Sponsoring high-performance LLM inference (`mimo-v2.5-pro`) for long-horizon backtest sweeps.
 - [OpenClaw Dreaming Guide](https://dev.to/czmilo/openclaw-dreaming-guide-2026-background-memory-consolidation-for-ai-agents-585e) — Theoretical basis for the three-phase memory consolidation framework.

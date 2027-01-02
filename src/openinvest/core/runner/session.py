@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from contextvars import copy_context
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
@@ -9,7 +10,7 @@ from openinvest.core.committee import (
     run_committee,
     run_macro_view,
 )
-from openinvest.core.committee.evidence import research_for_symbol
+from openinvest.core.committee.evidence import jawz_context, research_for_symbol
 from openinvest.core.portfolio_manager import PortfolioManager
 from openinvest.core.regime import classify_regime, format_regime_brief
 from openinvest.core.regime_probability import (
@@ -18,6 +19,7 @@ from openinvest.core.regime_probability import (
     get_regime_probability,
 )
 from openinvest.utils.advisory import is_advisory_mode
+from openinvest.utils.live_sources import is_replay, isolate_replay
 from openinvest.utils.base_currency import single_invest_cap
 from openinvest.utils.symbols import symbol_format_hint
 from openinvest.utils.exchange_fee import (
@@ -77,6 +79,21 @@ def no_data_error(symbol: str, *, requested_symbol: Optional[str] = None) -> str
     return f"无 {symbol} 行情数据" + symbol_format_hint(requested_symbol or symbol)
 
 
+def _macro_role_input(macro_data, health: dict, *, live: bool) -> str:
+    """Keep native checks/citations independent of optional role evidence."""
+    from openinvest.services.jawz import current_macro_summary
+    from openinvest.utils.exchange_fee import macro_input_health
+
+    health["macro_input_health"] = macro_input_health(macro_data)
+    health["macro_input_snapshot"] = str(macro_data)
+    health["macro_data_empty"] = health["macro_input_health"]["valid"] is False
+    dashboard = current_macro_summary() if live else None
+    if dashboard is not None:
+        health["jawz_dashboard"] = dashboard
+    return str(macro_data) + jawz_context(dashboard)
+
+
+@isolate_replay
 def run_committee_for_symbol(
     symbol: str,
     *,
@@ -237,6 +254,8 @@ def run_committee_for_symbol(
 
     # 4. Macro view —— 共享版优先（多资产 orchestrator 已经跑过一次）
     input_health: Dict[str, Any] = dict(shared_input_health or {})
+    if shared_macro_view is None or is_replay():
+        input_health.pop("jawz_dashboard", None)
     input_health["intel_mode"] = intel_bundle["mode"]
     input_health["kb_doc_ids"] = list(intel_bundle["kb_doc_ids"])
     input_health["radar_topic_ids"] = list(intel_bundle["radar_topic_ids"])
@@ -255,15 +274,12 @@ def run_committee_for_symbol(
         except Exception as e:  # noqa: BLE001
             log.warning(f"get_macro_data 失败: {e}")
             macro_data = {}
-        from openinvest.utils.exchange_fee import macro_input_health
-        input_health["macro_input_health"] = macro_input_health(macro_data)
-        input_health["macro_input_snapshot"] = str(macro_data)
-        input_health["macro_data_empty"] = input_health["macro_input_health"]["valid"] is False
+        role_input = _macro_role_input(macro_data, input_health, live=_event_as_of is None)
         if before_model is not None:
             before_model()
         macro_intel = intel_bundle["roles"].get("macro", "")
         macro_view = run_macro_view(
-            str(macro_data),
+            role_input,
             event_brief=effective_event_brief,
             analysis_as_of=datetime.now(timezone.utc).isoformat(),
             **({"intel_brief": macro_intel} if macro_intel else {}),
@@ -574,6 +590,7 @@ def run_committee_for_symbol(
 # 测试: tests/test_committee_contract.py:test_run_committee_session_* 守护
 # ============================================================================
 
+@isolate_replay
 def run_committee_session(
     symbols: Optional[List[str]] = None,
     *,
@@ -754,14 +771,12 @@ def run_committee_session(
         except Exception as e:  # noqa: BLE001
             log.warning(f"get_macro_data 失败 graceful 退化空 dict: {e}")
             macro_data = {}
-        from openinvest.utils.exchange_fee import macro_input_health
-        shared_health["macro_input_health"] = macro_input_health(macro_data)
-        shared_health["macro_input_snapshot"] = str(macro_data)
-        shared_health["macro_data_empty"] = shared_health["macro_input_health"]["valid"] is False
+        role_input = _macro_role_input(macro_data, shared_health,
+                                       live=event_as_of is None and research_as_of is None)
         if before_model is not None:
             before_model()
         macro_view = run_macro_view(
-            str(macro_data),
+            role_input,
             event_brief=event_brief,
             analysis_as_of=datetime.now(timezone.utc).isoformat(),
             **({"intel_brief": shared_macro_intel} if shared_macro_intel else {}),
@@ -807,7 +822,7 @@ def run_committee_session(
             if before_model is not None:
                 before_model()
             asset_macro = run_macro_view(
-                shared_health["macro_input_snapshot"],
+                role_input,
                 event_brief=asset_events,
                 analysis_as_of=datetime.now(timezone.utc).isoformat(),
                 **({"intel_brief": shared_macro_intel} if shared_macro_intel else {}),
@@ -857,7 +872,7 @@ def run_committee_session(
         # 真并行：多资产用 ThreadPoolExecutor 提速
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=effective_workers) as pool:
-            futures = {pool.submit(_run_one, sym): sym for sym in symbols}
+            futures = {pool.submit(copy_context().run, _run_one, sym): sym for sym in symbols}
             for fut in futures:
                 sym = futures[fut]
                 try:

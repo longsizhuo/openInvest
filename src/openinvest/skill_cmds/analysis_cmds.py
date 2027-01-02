@@ -16,10 +16,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime
 from pathlib import Path
 
-from openinvest.skill_cmds._helpers import _print_json, _read_json_object, _safe_close
+from openinvest.skill_cmds._helpers import _print_json, _read_json_object
 from openinvest.paths import INVEST_ROOT
 
 # 本模块需自有 ROOT 以承接 test_onboarding 对 cmd_status 的 ROOT patch（no-op 但需符号存在）
@@ -196,20 +195,9 @@ def cmd_brief(args: argparse.Namespace) -> None:
 
 # ---------- live_prices ----------
 
-def cmd_live_prices(_: argparse.Namespace) -> None:
-    from openinvest.utils.gold_price import get_gold_snapshot
-    snap = get_gold_snapshot(offset_pct=0.0)
-    out = {
-        "as_of": datetime.now().isoformat(timespec="seconds"),
-        "GC_F_usd_per_oz": snap.gold_usd_per_oz if snap else None,
-        "gold_cny_per_gram_spot": round(snap.spot_cny_per_gram, 2) if snap else None,
-        "USDCNY": snap.usdcny_rate if snap else None,
-        "AUDCNY": _safe_close("AUDCNY=X"),
-        "NDQ_AX": _safe_close("NDQ.AX"),
-        "VIX": _safe_close("^VIX"),
-        "TNX": _safe_close("^TNX"),
-    }
-    _print_json(out)
+def cmd_live_prices(args: argparse.Namespace) -> None:
+    from openinvest.services.skill_views import build_live_prices_view
+    _print_json(build_live_prices_view(getattr(args, "symbol", None)))
 
 
 def cmd_discipline(_: argparse.Namespace) -> None:

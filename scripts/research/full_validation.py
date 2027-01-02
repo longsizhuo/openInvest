@@ -28,6 +28,7 @@
      sweep_runner，没动 get_history_data，所以这个 patch 仍然必要。）
     get_macro_data() 同模块调 get_history_data → 自动一并钉到 D。
 隔离副作用 / 未来泄漏:
+  • 禁用 Jawz、Equibles，改用临时缓存目录。重算的历史数据不代表当时可见。
   • core.committee.debate._persist → no-op：**绝不写 memory/.committee/**（零污染，也不会
     回流进 get_recent_committee_verdicts）。
   • core.runner.session.load_prior_insights → ""：不读今天的 Dreaming insights。
@@ -80,6 +81,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import patch
 
@@ -87,8 +89,8 @@ ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
 from dotenv import load_dotenv  # noqa: E402
-
-load_dotenv(ROOT / ".env")  # 让后端 DeepSeek 拿到 DEEPSEEK_API_KEY
+from scripts.backtest_market import cutoff  # noqa: E402
+from scripts.backtest_runner import live_source_keys  # noqa: E402
 
 # ============================================================================
 # 可调常量（顶部单点维护）
@@ -129,23 +131,32 @@ _VERDICT_RAW_RE = re.compile(r"VERDICT:\s*(BUY|ACCUMULATE|HOLD|TRIM|SELL)", re.I
 
 log = logging.getLogger("full_validation")
 
-# ---- 只读 import：OHLC 源（regime + forward return）、hit 定义、生产委员会入口 ----
-from openinvest.core.regime_probability import compute_regime_return_frame  # noqa: E402
-from openinvest.db.market_store import MarketStore  # noqa: E402
-from openinvest.jobs.verdict_review import (  # noqa: E402  口径一致的 hit 定义，直接复用
-    EXPECTED_DIRECTION,
-    _atr_pct_cached,
-    _flat_band,
-    _is_hit,
-)
-
-
 # ============================================================================
 # 历史钉日 + 副作用隔离
 # ============================================================================
 @contextmanager
+def _without_live_sources():
+    # This legacy study reads its existing OHLC database. It has no managed
+    # backtest workspace, so keep even the default cache out of that database.
+    with TemporaryDirectory(prefix="invest-validation-") as cache, patch.dict(
+        os.environ, PYTHON_DOTENV_DISABLED="1", OPENINVEST_SHARED_CACHE_DIR=cache,
+    ):
+        for key in live_source_keys():
+            del os.environ[key]
+        from openinvest.services.equibles_snapshot import use_summary
+        with use_summary(None):
+            yield
+
+
+@contextmanager
 def _pin_to_date_and_isolate(decision_date: str):
     """把生产委员会路径钉到历史日 D + 隔离所有副作用/未来泄漏。详见模块 docstring。"""
+    with _without_live_sources(), _pin_tools(decision_date):
+        yield
+
+
+@contextmanager
+def _pin_tools(decision_date: str):
     import pandas as pd
 
     import openinvest.capabilities.tools as tools
@@ -212,6 +223,7 @@ def _pin_to_date_and_isolate(decision_date: str):
 # ============================================================================
 # OHLC 源：regime_at_decision + forward_return_30d（与 main 概率表同源）
 # ============================================================================
+@_without_live_sources()
 def build_asset_context(assets: List[str]) -> Dict[str, Dict[str, Any]]:
     """每个资产预算一次：OHLC frame（regime + fwd_30d 全序列）+ HOLD 波动带。
 
@@ -220,6 +232,10 @@ def build_asset_context(assets: List[str]) -> Dict[str, Dict[str, Any]]:
     与概率表完全一致。flat_band 用 verdict_review 同款 _flat_band(_atr_pct, 30)，
     在任何 as-of-D patch **之外**预算（= 当前波动，跟 verdict_review 口径一致）。
     """
+    from openinvest.core.regime_probability import compute_regime_return_frame
+    from openinvest.db.market_store import MarketStore
+    from openinvest.jobs.verdict_review import _atr_pct_cached, _flat_band
+
     ctx: Dict[str, Dict[str, Any]] = {}
     store = MarketStore()
     for sym in assets:
@@ -266,11 +282,12 @@ def lookup_regime_and_fwd(frame, D: str) -> Tuple[Optional[str], Optional[float]
 # ============================================================================
 def run_committee_at_date(symbol: str, D: str) -> Dict[str, Any]:
     """钉到 D 跑 run_committee_session（与 skill.py 同款），返回 parse_cio_memo dict + 元信息。"""
-    from openinvest.core.committee_runner import run_committee_session
-
     with _pin_to_date_and_isolate(D):
+        from openinvest.core.committee_runner import run_committee_session
+
         session = run_committee_session(
             symbols=[symbol],
+            event_as_of=cutoff(D),
             max_debate_rounds=MAX_DEBATE_ROUNDS,
             event_brief_override="",  # 不注入今天的事件
             portfolio_summary_override=NEUTRAL_PORTFOLIO_SUMMARY,
@@ -371,6 +388,8 @@ def run(
     only_from: Optional[str] = None,
     only_to: Optional[str] = None,
 ) -> None:
+    from openinvest.jobs.review_calc import _is_hit
+
     if not os.getenv("DEEPSEEK_API_KEY"):
         log.error("缺 DEEPSEEK_API_KEY —— Direct 路径跑不了 4 角色辩论。退出。")
         sys.exit(2)
@@ -620,4 +639,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    load_dotenv(ROOT / ".env")  # DEEPSEEK_API_KEY for Direct mode
     main()

@@ -20,6 +20,8 @@ def bind_workspace(monkeypatch, tmp_path):
     ):
         monkeypatch.delenv(key, raising=False)
         monkeypatch.setenv(key, "")
+    # conftest creates a live-cache path below tmp_path for ordinary tests.
+    monkeypatch.delenv("OPENINVEST_SHARED_CACHE_DIR", raising=False)
     for module in (paths, memory_store, market_store, trades_db, insights_db):
         monkeypatch.setattr(module, "INVEST_ROOT", tmp_path)
     monkeypatch.setattr(memory_store, "MEMORY_ROOT", tmp_path / "memory")

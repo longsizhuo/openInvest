@@ -21,6 +21,18 @@ class _Resp:
         body = json.dumps(payload)
         self.text = f"event: message\ndata: {body}\n\n" if sse else body
 
+    status_code = 200
+    headers = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def iter_content(self, size):
+        yield self.text.encode()
+
     def raise_for_status(self):
         pass
 
@@ -60,7 +72,8 @@ def test_brief_parses_sse_and_attributes(monkeypatch):
     monkeypatch.setenv("EQUIBLES_API_KEY", "eq_test")
     calls = []
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects, stream):
+        assert stream and not allow_redirects
         calls.append((json["params"]["name"], json["params"]["arguments"], headers["Authorization"]))
         return _Resp(_ok("Income Statement for XHKG:00005 | Revenue | 100"))
 
@@ -134,3 +147,26 @@ def test_income_cache_shared_by_mic_and_expires(monkeypatch, tmp_path, override,
     assert first.endswith("‹/equibles_data›\n</equibles_data>\n" + equibles.ATTRIBUTION)
     clock[0] += timedelta(seconds=1)
     assert equibles.build_fundamentals_brief("0005.HK") == first and keys == ["key-a", "key-b"]
+
+
+@pytest.mark.parametrize("mode", ["bad_id", "redirect", "large", "wrong_id_type"])
+def test_reject_invalid_or_excessive_responses(monkeypatch, mode):
+    packet = _ok("should not be shown")
+    if mode in {"bad_id", "wrong_id_type"}:
+        packet["id"] = 2 if mode == "bad_id" else True
+    response = _Resp(packet)
+    if mode == "redirect":
+        response.status_code = 302
+    if mode == "large":
+        response.text += " " * (1024 * 1024)
+    monkeypatch.setattr(equibles.requests, "post", lambda *a, **kw: response)
+    monkeypatch.setenv("EQUIBLES_API_KEY", "synthetic")
+    assert equibles.build_fundamentals_brief("0700.HK") == ""
+
+
+@pytest.mark.parametrize("flag", ["OPENINVEST_BACKTEST_ROOT", "INVEST_HOSTED_WORKER"])
+def test_no_keyed_requests_from_worker_or_replay(monkeypatch, flag):
+    monkeypatch.setenv(flag, "1")
+    monkeypatch.setattr(equibles.requests, "post", lambda *a, **kw: pytest.fail("unexpected request"))
+    with pytest.raises(RuntimeError, match="disabled"):
+        equibles.call_tool("GetStockPrices", {}, "synthetic")

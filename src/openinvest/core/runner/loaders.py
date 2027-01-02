@@ -495,19 +495,24 @@ def load_valuation_brief(
     """估值 shared loader（确定性：trailing PE + 价格分位，仅权益类，per-asset）。
 
     黄金/商品类返回 ""（它们的"基本面"=货币因素走 Macro）。任何失败 graceful 退化 ""。
-    A 股 / 港股且配了 EQUIBLES_API_KEY 时追加 Equibles 最近一期利润表；它不依赖
-    yfinance，Yahoo 429 时照样能出。
+    A 股 / 港股可追加个人版利润表或托管用户授权的 Equibles 摘要。
+    两个数据源独立降级。
     """
     if symbol.upper() == _BANK_GOLD_SYMBOL:
         return ""
     try:
-        from openinvest.utils.equibles import build_fundamentals_brief
         from openinvest.utils.valuation import build_valuation_brief
-        parts = (build_valuation_brief(symbol, price_quantile_2y), build_fundamentals_brief(symbol))
-        return "\n".join(p for p in parts if p)
+        valuation = build_valuation_brief(symbol, price_quantile_2y)
     except Exception as e:  # noqa: BLE001
-        log.warning(f"load_valuation_brief graceful 退化 '': {type(e).__name__}: {e}")
-        return ""
+        log.warning("Valuation unavailable (%s)", type(e).__name__)
+        valuation = ""
+    try:
+        from openinvest.utils.equibles import build_fundamentals_brief
+        fundamentals = build_fundamentals_brief(symbol)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Equibles unavailable (%s)", type(e).__name__)
+        fundamentals = ""
+    return "\n".join(p for p in (valuation, fundamentals) if p)
 
 
 def _build_default_portfolio_summary(pm: PortfolioManager) -> str:
