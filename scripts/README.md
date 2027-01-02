@@ -68,6 +68,8 @@ python -m scripts.backtest_runner --workspace /tmp/invest-study --skip-warmup \
 
 历史回测中，`get_macro_snapshot` 按决议日 UTC 日末判断数据是否过期，保留每条行情原有的观测时间和来源校验。缺少日线来源证据时，美元指数和 TIP 回报仍不可用。前瞻模式（`--prospective`）和常规调用继续使用实时采集时钟。
 
+历史回测、训练和留出验证在绑定工作区时移除 Jawz 和 Equibles 的凭据和开关，将市场缓存定位到工作区的 `db/`。工作区不得与线上共享缓存重叠。单独运行 `research/full_validation.py` 时，委员会和评分使用临时缓存。今天取得的重算宏观状态和最新财报无法证明决策日已经可见，这些流程均不自动引入它们。
+
 ## research/（离线研究 / 验证，standalone）
 
 | 脚本 | 用途 |

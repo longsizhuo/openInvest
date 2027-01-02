@@ -217,6 +217,7 @@ openInvest 不在单个 Prompt 里模拟多角色对话，而是在 `core/commit
 ## 致谢
 
 - **Jawz**、**Tencent Cloud**：感谢对 openInvest 持续发展的支持。
+- [Jawz](https://jawz.ai/) 提供可选宏观分类。设置 `OPENINVEST_JAWZ_ENABLED=1` 后，`live_prices` 和两种委员会路径按 UTC 日共享摘要。指定日期重算的资料不参与回测。
 - [Equibles](https://equibles.com)：可选数据源，提供 A 股 / 港股财报及 Yahoo Finance 缺失时的日线补全（配置 `EQUIBLES_API_KEY` 启用）。
 - [Xiaomi MiMo](https://mimo.mi.com/)：感谢 MiMo 量化实验室提供高性能推理算力赞助（支持 `mimo-v2.5-pro` 长周期回测）。
 - [OpenClaw Dreaming Guide](https://dev.to/czmilo/openclaw-dreaming-guide-2026-background-memory-consolidation-for-ai-agents-585e)：三阶段记忆固化框架的理论来源。

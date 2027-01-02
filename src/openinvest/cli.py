@@ -16,7 +16,7 @@
   history [-n N]        近期交易 + 近期辩论
   what_if [...]         P&L 情景模拟
   rebalance_plan [...]  再平衡清单（目标配置 → 该买/卖多少，按整手，只出清单不下单）
-  live_prices           ^VIX, ^TNX, USDCNY, AUDCNY, NDQ, GC=F 一次拉齐
+  live_prices           ^VIX, ^TNX, USDCNY, AUDCNY, NDQ, GC=F，可选 --symbol 查询个人 Equibles 摘要
   prepare_debate SYM    输出辩论 brief（含项目原生 bull/bear/judge prompt）
   save_debate SYM       把 stdin 上来的 transcript 落到 memory/.debate/
 
@@ -156,7 +156,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("brief", help="给宿主 Agent 的离线账本摘要（持仓 / 关注 / 今日裁决 / 待办 / 调度器），插件钩子注入用；不联网")
     p.add_argument("--text", action="store_true", help="输出一段纯文本（钩子直接当上下文），默认 JSON")
     p.set_defaults(func=cmd_brief)
-    sub.add_parser("live_prices").set_defaults(func=cmd_live_prices)
+    p = sub.add_parser("live_prices")
+    p.add_argument("--symbol", help="A 股或港股代码，如 0700.HK。使用个人 EQUIBLES_API_KEY 查询，最多 2 次请求")
+    p.set_defaults(func=cmd_live_prices)
     sub.add_parser("discipline", help="委员会纪律台账(不作为率+拦冲动+反事实损益)").set_defaults(func=cmd_discipline)
     p = sub.add_parser("user_action_plan", help="查看当前建议、整手数量、费用、交易前后风险和阻塞原因")
     p.add_argument("--research-bundle-ref", type=Path, help="本机 research_bundle get 输出的 JSON 引用文件")

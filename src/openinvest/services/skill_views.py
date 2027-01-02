@@ -45,6 +45,30 @@ def _safe_close(symbol: str) -> Optional[float]:
     return v if math.isfinite(v) else None
 
 
+def build_live_prices_view(symbol: str | None = None) -> dict:
+    """One read path for local CLI, MCP and the hosted agent."""
+    from datetime import datetime
+    from openinvest.services.jawz import current_macro_summary
+    from openinvest.services.equibles_snapshot import live_summary
+    from openinvest.utils.gold_price import get_gold_snapshot
+    snap = get_gold_snapshot(offset_pct=0.0)
+    out = {
+        "as_of": datetime.now().isoformat(timespec="seconds"),
+        "GC_F_usd_per_oz": snap.gold_usd_per_oz if snap else None,
+        "gold_cny_per_gram_spot": round(snap.spot_cny_per_gram, 2) if snap else None,
+        "USDCNY": snap.usdcny_rate if snap else None,
+        "AUDCNY": _safe_close("AUDCNY=X"),
+        "NDQ_AX": _safe_close("NDQ.AX"),
+        "VIX": _safe_close("^VIX"),
+        "TNX": _safe_close("^TNX"),
+    }
+    if macro := current_macro_summary():
+        out["jawz"] = macro
+    if symbol is not None:
+        out["equibles"] = live_summary(symbol) or {"status": "unavailable"}
+    return out
+
+
 def _is_gold_gram(h: Dict[str, Any]) -> bool:
     """黄金克价口径（CNY/克，get_quote 的 gold_cny_per_gram 反推）：按 proxy_kind 认，不按 symbol 名。
 

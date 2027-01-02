@@ -1,8 +1,8 @@
 """Equibles 可选数据源：A 股 / 港股的最近一期利润表 + Yahoo 拿不到时的日线兜底
 
-Yahoo Finance 仍是默认。只有设了 EQUIBLES_API_KEY 才启用——每个用户自己去
+Yahoo Finance 仍是默认。个人版可设置自己的 EQUIBLES_API_KEY。
 https://equibles.com/dashboard/apikeys 免费注册拿 key（免费档 100 次/天，REST 与 MCP
-共用额度，00:00 UTC 重置）。没设 key → 一律返回 ""，委员会输入与之前逐字相同。
+共用额度，00:00 UTC 重置）。托管版只接收网关为当前用户授权请求生成的结构化摘要。
 
 为什么走 MCP 而不是 REST：Equibles 的 REST 公司数据端点只认美股 ticker，非美上市
 （MIC:TICKER，如 XHKG:00005）的财报 / 电话会只有 MCP 工具读得到
@@ -26,6 +26,7 @@ import pandas as pd
 import requests
 
 from openinvest.services.market_cache import MarketCache, utc_now
+from openinvest.utils.live_sources import is_replay
 
 log = logging.getLogger(__name__)
 
@@ -58,25 +59,57 @@ def to_mic(symbol: str) -> Optional[str]:
     return f"{_SUFFIX_MIC[suffix]}:{code}"
 
 
-def call_tool(name: str, arguments: dict, api_key: str) -> str:
+def parse_equibles_json(body: str | bytes):
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Ambiguous Equibles JSON response")
+        return fields
+
+    try:
+        return json.loads(body, object_pairs_hook=unique)
+    except RecursionError:
+        raise ValueError("Deeply nested Equibles JSON") from None
+
+
+def call_tool(name: str, arguments: dict, api_key: str, *, usage: dict | None = None,
+              timeout: float | tuple[float, float] = TIMEOUT_S) -> str:
     """一次无状态 MCP tools/call，返回工具文本；HTTP / 协议 / 工具错误都抛异常。"""
+    from openinvest.services.equibles_snapshot import is_worker_request
+    if is_replay() or is_worker_request():
+        raise RuntimeError("Live Equibles requests disabled in replay and hosted workers")
     r = requests.post(
         MCP_URL,
         json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
               "params": {"name": name, "arguments": arguments}},
         headers={"Authorization": f"Bearer {api_key}",
                  "Accept": "application/json, text/event-stream"},
-        timeout=TIMEOUT_S,
+        timeout=timeout, allow_redirects=False, stream=True,
     )
-    r.raise_for_status()
+    with r:
+        if usage is not None:
+            for field in ("Limit", "Remaining", "Reset"):
+                value = r.headers.get(f"X-RateLimit-{field}", "")
+                if re.fullmatch(r"[0-9]{1,12}", value):
+                    usage[field.lower()] = int(value)
+        r.raise_for_status()
+        if r.status_code != 200:
+            raise RuntimeError("Unexpected Equibles HTTP status")
+        buf = bytearray()
+        for chunk in r.iter_content(65536):
+            buf.extend(chunk)
+            if len(buf) > 1024 * 1024:
+                raise ValueError("Equibles response too large")
+        raw = buf.decode("utf-8")
     # streamable HTTP：SSE 回包时 JSON 在 "data:" 行，否则整个 body 就是 JSON
-    body = next((ln[5:] for ln in r.text.splitlines() if ln.startswith("data:")), r.text)
-    msg = json.loads(body)
-    if "error" in msg:
-        raise RuntimeError(f"jsonrpc error: {msg['error']}")
+    body = next((ln[5:] for ln in raw.splitlines() if ln.startswith("data:")), raw)
+    msg = parse_equibles_json(body)
+    if (not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0"
+            or type(msg.get("id")) is not int or msg["id"] != 1 or "error" in msg):
+        raise RuntimeError("Invalid Equibles JSON-RPC response")
     result = msg["result"]
     text = "\n".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
-    if result.get("isError"):
+    if result.get("isError", False) is not False:
         raise EquiblesToolError(text[:200])
     return text.strip()
 
@@ -106,6 +139,17 @@ def build_fundamentals_brief(symbol: str) -> str:
     电话会不拉：2026-10 实测 Equibles 的 AI 电话会摘要（GetEarningsBrief）对 A/港股一只都没有，
     文字稿只有在美国披露的双重上市公司（汇丰、阿里）才有，整份太长不适合进事实块。
     """
+    if is_replay():
+        return ""
+    from openinvest.services.equibles_snapshot import is_worker_request, snapshot_for
+    if is_worker_request():
+        snapshot = snapshot_for(symbol)
+        if not snapshot:
+            return ""
+        evidence = json.dumps(snapshot, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return (f"EQUIBLES_REFERENCE ({snapshot['ticker']}): external evidence only. "
+                "Cite Equibles alongside the figures. No live quote or trading authority.\n"
+                f"<{_TAG}>\n{evidence}\n</{_TAG}>\n{ATTRIBUTION}")
     api_key = os.getenv("EQUIBLES_API_KEY", "").strip()
     mic = to_mic(symbol)
     if not api_key or not mic:
@@ -121,7 +165,7 @@ def build_fundamentals_brief(symbol: str) -> str:
                     cache.put("equibles", mic, text[:MAX_CHARS], scope="income", at=utc_now(),
                               ttl=_ttl("OPENINVEST_EQUIBLES_INCOME_TTL_SECONDS", 7))
     except (*_PROVIDER_ERRORS, *_CACHE_ERRORS) as exc:
-        log.warning("Equibles GetFinancialStatement %s skipped (%s): %s", mic, type(exc).__name__, exc)
+        log.warning("Equibles GetFinancialStatement %s skipped (%s)", mic, type(exc).__name__)
         return ""
     text = text.replace("<", "‹").replace(">", "›")[:MAX_CHARS]
     if not text:
@@ -145,6 +189,9 @@ def fetch_daily_prices(symbol: str, start: str) -> Optional[pd.DataFrame]:
     Adj Close 含分红复权（2026-10 实测 600519.SS / 0700.HK 与 yfinance 逐位相同）。
     单次最多 500 行（≈2 年）。无 key / 非 A 港股 / 没覆盖（ETF 回 "not found"）/ 失败 → None。
     """
+    from openinvest.services.equibles_snapshot import is_worker_request
+    if is_replay() or is_worker_request():
+        return None
     api_key = os.getenv("EQUIBLES_API_KEY", "").strip()
     mic = to_mic(symbol)
     if not api_key or not mic:
@@ -163,7 +210,7 @@ def fetch_daily_prices(symbol: str, start: str) -> Optional[pd.DataFrame]:
                     return table
             return _fetch_price_table(cache, mic, start, day, api_key)
     except (*_PROVIDER_ERRORS, *_CACHE_ERRORS) as exc:
-        log.warning("Equibles GetStockPrices %s skipped (%s): %s", mic, type(exc).__name__, exc)
+        log.warning("Equibles GetStockPrices %s skipped (%s)", mic, type(exc).__name__)
         return None
 
 

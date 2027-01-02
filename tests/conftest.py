@@ -68,7 +68,7 @@ def _isolate_invest_env(monkeypatch):
     """
     from openinvest.core.config import reset_config
     keep = {"INVEST_HOME", "INVEST_TEST_ISOLATED"} if _ISOLATED_RUN else set()
-    prefixes = ("INVEST_", "OPENINVEST_CHRONOS_", "OPENINVEST_EQUIBLES_")
+    prefixes = ("INVEST_", "OPENINVEST_CHRONOS_", "OPENINVEST_JAWZ_", "OPENINVEST_EQUIBLES_")
     keys = {key for key in os.environ if key.startswith(prefixes)} - keep
     for key in keys.union(OUTBOUND_KEYS, {"EQUIBLES_API_KEY"}):
         monkeypatch.delenv(key, raising=False)

@@ -88,6 +88,114 @@ def test_guard_rejects_bound_store_before_writing(tmp_path):
     assert "already bound" in result.stderr and not pending.exists()
 
 
+def test_replay_discards_live_provider_secrets_and_cache_before_import(tmp_path):
+    shared = tmp_path / "shared"
+    child(
+        tmp_path / "live",
+        """
+        import os, subprocess, sys
+        from pathlib import Path
+        from scripts.backtest_runner import prepare_workspace, require_workspace, WorkspaceError
+        inherited = dict(EQUIBLES_API_KEY="synthetic", OPENINVEST_JAWZ_ENABLED="1",
+                         JAWZ_API_KEY="synthetic", OPENINVEST_EQUIBLES_INCOME_TTL_SECONDS="30",
+                         OPENINVEST_SHARED_CACHE_DIR=sys.argv[2])
+        os.environ.update(inherited)
+        root = prepare_workspace(Path(sys.argv[1]))
+        assert 'openinvest.paths' not in sys.modules
+        assert not (set(inherited) - {"OPENINVEST_SHARED_CACHE_DIR"}) & os.environ.keys()
+        from openinvest.services.market_cache import MarketCache
+        cache = MarketCache()
+        assert cache.path == root / "db/market-cache.sqlite3"
+        cache.put("test", "dummy", {"test": 1})
+        subprocess.run([sys.executable, '-B', '-c',
+            'from scripts.backtest_runner import require_workspace; from openinvest.services.market_cache import MarketCache; assert require_workspace() / "db" == MarketCache().path.parent'], check=True)
+        for name, value in inherited.items():
+            os.environ[name] = value
+            try:
+                require_workspace()
+            except WorkspaceError:
+                pass
+            else:
+                raise AssertionError(name)
+            prepare_workspace(root)
+        # Even if a provider is re-enabled after validation, source adapters
+        # must reject access before touching caches, snapshots or the network.
+        from unittest.mock import patch
+        from openinvest.services import jawz, equibles_snapshot
+        from openinvest.utils import equibles
+        os.environ.update(inherited)
+        with patch.object(MarketCache, 'fill_lock') as lock, patch.object(equibles, 'call_tool') as request:
+            assert jawz.current_macro_summary() is None
+            try:
+                jawz.read_macro_context('2026-01-05')
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('Explicit historical dashboard allowed in a backtest')
+            assert equibles_snapshot.snapshot_for('0700.HK') is None
+            assert equibles.build_fundamentals_brief('0700.HK') == ''
+            assert equibles_snapshot.fetch_summary('0700.HK', 'synthetic', usage={}) is None
+            assert equibles.fetch_daily_prices('0700.HK', '2026-01-05') is None
+            lock.assert_not_called()
+            request.assert_not_called()
+        """,
+        tmp_path / "trial",
+        shared,
+    )
+    assert not shared.exists()
+
+
+def test_cache_cannot_become_replay_workspace(tmp_path):
+    shared = tmp_path / "shared"
+    child(
+        tmp_path / "live",
+        """
+        import os, sys
+        from pathlib import Path
+        from scripts.backtest_runner import prepare_workspace, WorkspaceError
+        shared = Path(sys.argv[1])
+        os.environ["OPENINVEST_SHARED_CACHE_DIR"] = str(shared / "provider")
+        for candidate in (shared, shared / "provider", shared / "provider" / "study"):
+            try:
+                prepare_workspace(candidate, reset=True)
+            except WorkspaceError:
+                continue
+            raise AssertionError(candidate)
+        """,
+        shared,
+    )
+    assert not shared.exists()
+
+
+def test_full_validation_blocks_live_sources_and_restores_environment(tmp_path, monkeypatch):
+    from scripts.research.full_validation import run_committee_at_date
+    from openinvest.core import committee_runner
+    from openinvest.services.market_cache import MarketCache
+
+    shared = tmp_path / "shared"
+    inherited = {"OPENINVEST_SHARED_CACHE_DIR": str(shared), "EQUIBLES_API_KEY": "synthetic",
+                 "OPENINVEST_EQUIBLES_INCOME_TTL_SECONDS": "30", "OPENINVEST_JAWZ_ENABLED": "1"}
+    for name, value in inherited.items():
+        monkeypatch.setenv(name, value)
+
+    def assert_isolated(**kwargs):
+        assert kwargs["event_as_of"].isoformat() == "2026-01-05T23:59:59.999999+00:00"
+        assert os.environ["PYTHON_DOTENV_DISABLED"] == "1"
+        assert "OPENINVEST_JAWZ_ENABLED" not in os.environ
+        assert "OPENINVEST_EQUIBLES_INCOME_TTL_SECONDS" not in os.environ
+        assert "EQUIBLES_API_KEY" not in os.environ
+        cache = MarketCache()
+        assert cache.path.parent != shared
+        cache.put("test", "dummy", {"test": 1})
+        raise RuntimeError("simulated failure")
+
+    monkeypatch.setattr(committee_runner, "run_committee_session", assert_isolated)
+    with pytest.raises(RuntimeError, match="simulated failure"):
+        run_committee_at_date("0700.HK", "2026-01-05")
+    assert all(os.environ[name] == value for name, value in inherited.items())
+    assert not shared.exists()
+
+
 @pytest.mark.parametrize("failure", ["open", "write", "publish", "validate"])
 def test_boot_failure_preserves_environment_and_rejects_partial_workspace(tmp_path, failure):
     source, target = tmp_path / "source", tmp_path / "trial"
@@ -101,6 +209,8 @@ def test_boot_failure_preserves_environment_and_rejects_partial_workspace(tmp_pa
 
         root, failure = Path(sys.argv[1]), sys.argv[2]
         os.environ["INVEST_EMBEDDED_SCHEDULER"] = ""
+        os.environ.update(EQUIBLES_API_KEY="synthetic", OPENINVEST_JAWZ_ENABLED="1",
+                          OPENINVEST_EQUIBLES_INCOME_TTL_SECONDS="30")
         os.environ.pop("PYTHON_DOTENV_DISABLED", None)
         before = os.environ.copy()
         failed = root / "memory" / ("user.md" if failure == "write" else "portfolio.md")
@@ -149,8 +259,11 @@ def test_boot_failure_preserves_environment_and_rejects_partial_workspace(tmp_pa
             raise AssertionError("failed boot remained bound")
         if failure in ("open", "write"):
             assert not failed.exists()
+            for key in runner.live_source_keys():
+                del os.environ[key]
             os.environ.update(INVEST_HOME=str(root), OPENINVEST_BACKTEST_ROOT=str(root),
-                              PYTHON_DOTENV_DISABLED="1", INVEST_EMBEDDED_SCHEDULER="0")
+                              PYTHON_DOTENV_DISABLED="1", INVEST_EMBEDDED_SCHEDULER="0",
+                              OPENINVEST_SHARED_CACHE_DIR=str(root / "db"))
             try:
                 runner.require_workspace()
             except runner.WorkspaceError:

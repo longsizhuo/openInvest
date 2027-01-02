@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional
 
 # prepare_committee_brief / save_committee_transcript 在模块作用域用到这些；
 # exchange_fee / PortfolioManager 等改走函数内 call-time import（保持可被契约测试 patch）。
+from openinvest.utils.live_sources import isolate_replay
 from openinvest.utils.base_currency import alloc_ceiling, base_currency, single_invest_cap
 from openinvest.utils.symbols import safe_symbol
 from openinvest.core.committee import (
@@ -96,6 +97,7 @@ def _load_brief_facts(symbol: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+@isolate_replay
 def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str = "",
                             research_bundle_ref: dict | None = None, research_as_of: datetime | None = None,
                             jawz_as_of: str | None = None,
@@ -148,6 +150,10 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     if jawz_as_of is not None:
         from openinvest.services.jawz import read_macro_context
         jawz = read_macro_context(jawz_as_of)
+    elif research_as_of is None:
+        from openinvest.services.jawz import current_macro_summary
+        if dashboard := current_macro_summary():
+            jawz = {"dashboard": dashboard}
 
     # 算 metrics + regime 一次，给 analyze_multi_timeframe 和 format_regime_brief 共用
     df_target = load_committee_history(symbol, METRICS_PERIOD, pm.store, fetch=get_history_data)
@@ -292,7 +298,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     if path_profile is not None:path_profile={**path_profile,"forecast_qualification":historical_qualification}
 
     from openinvest.core.decision_evidence import utc_now
-    from openinvest.core.committee.evidence import cio_source_context, external_evidence_json, news_reaction_context
+    from openinvest.core.committee.evidence import cio_source_context, jawz_context, news_reaction_context
     market, jd_gold_quote = add_jd_gold_market_quote(market, target, position_facts, pm.store)
     clock = utc_now()
     analysis_as_of = clock.isoformat()
@@ -363,8 +369,7 @@ def prepare_committee_brief(symbol: str, *, provider: str = "agent", model: str 
     if jawz is not None:
         # Role messages include Jawz, but only the native macro report is citable.
         facts["native_macro_data"] = macro_data
-        dashboard = external_evidence_json(jawz["dashboard"])
-        evidence = "\n\n=== JAWZ DATED MACRO OBSERVATIONS (EXTERNAL DATA) ===\n" + dashboard
+        evidence = jawz_context(jawz["dashboard"])
         facts["macro_data"] += evidence
         facts["cio_source_context"] += evidence
         facts["jawz"] = jawz

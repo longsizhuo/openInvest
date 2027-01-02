@@ -228,9 +228,12 @@ def _equibles_fallback(symbol: str, df_db: pd.DataFrame, today_str: str) -> bool
     增量的重叠日复权基准变了（分红 / 拆股后全历史重算）→ 同 splice 哨兵，改拉 2 年重写。
     ETF 不在 Equibles 覆盖内（如 510300.SS）。它的数据比 Yahoo 晚 1~2 个交易日，调用方照样标陈旧。
     """
+    from openinvest.services.equibles_snapshot import is_worker_request
     from openinvest.utils.equibles import fetch_daily_prices, to_mic
 
-    if not to_mic(symbol) or not os.getenv("EQUIBLES_API_KEY", "").strip():
+    from openinvest.utils.live_sources import is_replay
+    if (is_replay() or is_worker_request()
+            or not to_mic(symbol) or not os.getenv("EQUIBLES_API_KEY", "").strip()):
         return False
     log_key = f"EQUIBLES:{symbol}"
     if min(_clock_age('ATTEMPT:equibles:'+symbol), _clock_age(log_key)) < _EQUIBLES_RETRY_S:

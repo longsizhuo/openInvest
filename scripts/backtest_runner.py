@@ -19,6 +19,9 @@ DEFAULT_WORKSPACE = REPO_ROOT.parent / ".backtest_workspace"
 _MARKER = ".openinvest-backtest-v1"
 _BINDING = "OPENINVEST_BACKTEST_ROOT"
 _BOOT_LOCK = RLock()
+# A cached financial statement or regenerated macro dashboard is still live
+# input. Remove the whole provider configuration, including live read switches.
+_LIVE_PREFIXES = ("EQUIBLES_", "JAWZ_", "OPENINVEST_EQUIBLES_", "OPENINVEST_JAWZ_")
 _PAPER_SEED = {
     "portfolio.md": "---\nschema_version: 2\ncash:\n  CNY: 100000.00\nholdings: []\n---\n\n# Paper account\n",
     "user.md": "---\nname: paper\n---\n",
@@ -30,6 +33,10 @@ _PAPER_SEED = {
 
 class WorkspaceError(ValueError):
     """The prospective research data root is unsafe or has already been bound."""
+
+
+def live_source_keys() -> set[str]:
+    return {key for key in os.environ if key.startswith(_LIVE_PREFIXES)}
 
 
 def _absolute(path: Path) -> Path:
@@ -80,6 +87,10 @@ def _validate_location(root: Path) -> None:
     home = os.environ.get("INVEST_HOME")
     if home and os.environ.get(_BINDING) != str(Path(home).expanduser().resolve()):
         protected.append(Path(home).expanduser().resolve())
+    shared = os.environ.get("OPENINVEST_SHARED_CACHE_DIR", "").strip()
+    bound_cache = os.environ.get(_BINDING) == str(root) and shared == str(root / "db")
+    if shared and not bound_cache:
+        protected.append(Path(shared).expanduser().resolve())
     if (
         root == root.parent
         or Path.cwd().resolve().is_relative_to(root)
@@ -119,6 +130,8 @@ def require_workspace() -> Path:
         raise WorkspaceError("Missing or mismatched backtest workspace marker")
     if os.environ.get("PYTHON_DOTENV_DISABLED") != "1":
         raise WorkspaceError("Workspace may not load a production dotenv file")
+    if live_source_keys() or os.environ.get("OPENINVEST_SHARED_CACHE_DIR") != str(root / "db"):
+        raise WorkspaceError("Historical replay cannot use live market sources or a shared cache")
     for sub in ("memory", "db"):
         child = root / sub
         if child.is_symlink() or child.is_mount() or not child.is_dir():
@@ -164,11 +177,15 @@ def _prepare(workspace: Path, *, reset: bool) -> Path:
     binding = dict(
         PYTHON_DOTENV_DISABLED="1",
         INVEST_EMBEDDED_SCHEDULER="0",
+        OPENINVEST_SHARED_CACHE_DIR=str(root / "db"),
         INVEST_HOME=str(root),
         OPENINVEST_BACKTEST_ROOT=str(root),
     )
-    previous = {key: os.environ.get(key) for key in binding}
+    live_keys = live_source_keys()
+    previous = {key: os.environ.get(key) for key in binding.keys() | live_keys}
     try:
+        for key in live_keys:
+            del os.environ[key]
         os.environ.update(binding)
         return require_workspace()
     except BaseException:

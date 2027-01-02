@@ -76,11 +76,12 @@ class CommitteeReport:
     research_view: dict | None = None
     news_reaction: dict | None = None
     intel_context: Dict[str, str] = field(default_factory=dict)
+    jawz_dashboard: dict | None = None
 
     def to_cio_brief(self) -> str:
         """组装给 CIO 看的输入 - 含 cross-challenge round 后的调整"""
         from openinvest.core.committee.evidence import (
-            cio_source_context, descriptive_risk_context, news_reaction_context, research_context,
+            cio_source_context, descriptive_risk_context, jawz_context, news_reaction_context, research_context,
         )
         from openinvest.services.position_facts import (
             market_reference_context, position_facts_context, position_inputs_at, position_scenario_context,
@@ -92,7 +93,8 @@ class CommitteeReport:
                                macro_data=self.source_macro_data, event_brief=self.source_event_brief,
                                valuation_brief=self.valuation_brief, sentiment_brief=self.sentiment_brief,
                                historical_qualification=self.historical_qualification) + research_context(self.research_view)
-            + descriptive_risk_context(self.research_view) + news_reaction_context(self.news_reaction),
+            + descriptive_risk_context(self.research_view) + news_reaction_context(self.news_reaction)
+            + jawz_context(self.jawz_dashboard),
             f"\n=== MACRO STRATEGIST (跨资产共享) ===\n{self.macro_view}",
         ]
         if position:
@@ -212,6 +214,7 @@ def run_committee(
         analysis_as_of=cutoff,
         intel_context=dict(intel_context or {}),
         source_macro_data=source_macro_data,
+        jawz_dashboard=(input_health or {}).get("jawz_dashboard"),
         source_event_brief=source_event_brief,
         historical_qualification=historical_qualification or {},
         position_facts=position_facts or {},

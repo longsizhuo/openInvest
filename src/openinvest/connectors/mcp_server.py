@@ -356,36 +356,19 @@ def history(
 
 
 @_tool(annotations=_RO)
-def live_prices() -> Dict[str, Any]:
-    """Fetch a one-shot market backdrop: spot gold (USD/oz and CNY/gram),
-    USDCNY and AUDCNY FX rates, the NDQ.AX ETF price, the VIX volatility
-    index, and the 10-year US Treasury yield (TNX). A fixed set of reference
-    instruments, independent of what the user holds (use `status` for the
-    user's own positions).
+def live_prices(
+    symbol: Annotated[str | None, Field(max_length=12, description="Optional mainland or HK listing, e.g. 600519.SS or 0700.HK.")] = None,
+) -> Dict[str, Any]:
+    """Get reference gold, FX, NDQ.AX, VIX and US 10-year yield. Unavailable quotes are null.
 
-    Use for quick market context before analysis or when the user asks
-    "how is the market / what's the gold price". Read-only; single batch,
-    no arguments.
-
-    Returns:
-        Object keyed by instrument (GC_F_usd_per_oz, gold_cny_per_gram_spot,
-        USDCNY, AUDCNY, NDQ_AX, VIX, TNX) plus `as_of` ISO timestamp. A field
-        is null when its upstream quote is unavailable.
+    Includes current Jawz macro badges when enabled. held_since_is_floor means
+    'at least since', never an exact change date. Optional symbol requests an
+    Equibles research summary for one covered listing. Cite Equibles by name
+    with https://equibles.com alongside any figures. A delayed close is never
+    a live or executable price. No portfolio input or trading authority.
     """
-    from datetime import datetime
-    from openinvest.services.skill_views import _safe_close
-    from openinvest.utils.gold_price import get_gold_snapshot
-    snap = get_gold_snapshot(offset_pct=0.0)
-    return {
-        "as_of": datetime.now().isoformat(timespec="seconds"),
-        "GC_F_usd_per_oz": snap.gold_usd_per_oz if snap else None,
-        "gold_cny_per_gram_spot": round(snap.spot_cny_per_gram, 2) if snap else None,
-        "USDCNY": snap.usdcny_rate if snap else None,
-        "AUDCNY": _safe_close("AUDCNY=X"),
-        "NDQ_AX": _safe_close("NDQ.AX"),
-        "VIX": _safe_close("^VIX"),
-        "TNX": _safe_close("^TNX"),
-    }
+    from openinvest.services.skill_views import build_live_prices_view
+    return build_live_prices_view(symbol)
 
 
 @_tool(annotations=_RO)

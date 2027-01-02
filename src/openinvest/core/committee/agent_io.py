@@ -12,6 +12,7 @@ import os
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from typing import List, Optional, Tuple
 
 from openinvest.capabilities.sdk_agent import SDKAgent
@@ -204,7 +205,7 @@ def _parallel_ask(pairs: List[Tuple[Optional[SDKAgent], str]]) -> List[str]:
         agent, inp = pairs[0]
         return [_ask(agent, inp)]
     with ThreadPoolExecutor(max_workers=len(pairs)) as pool:
-        futures = [pool.submit(_ask, agent, inp) for agent, inp in pairs]
+        futures = [pool.submit(copy_context().run, _ask, agent, inp) for agent, inp in pairs]
         return [f.result() for f in futures]
 
 
