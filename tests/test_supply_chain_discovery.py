@@ -550,17 +550,19 @@ def test_audit_database_and_sidecars_are_private(tmp_path, monkeypatch, preexist
     assert all(S_IMODE(file.stat().st_mode) == 0o600 for file in [path, *sidecars])
 
 
-def test_gitignore_covers_account_audit_db_and_exact_sidecars(tmp_path):
+@pytest.mark.parametrize("database", ["supply-chain-discovery", "form4-radar"])
+def test_gitignore_covers_account_audit_db_and_exact_sidecars(tmp_path, database):
     gitignore = Path(__file__).resolve().parents[1] / ".gitignore"
     (tmp_path / ".gitignore").write_bytes(gitignore.read_bytes())
     subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
-    paths = [f"db/supply-chain-discovery.sqlite3{suffix}" for suffix in ("", "-wal", "-shm", "-journal")]
+    paths = [f"db/{database}.sqlite3{suffix}" for suffix in ("", "-wal", "-shm", "-journal")]
+    # 使用 NUL 分隔文件名，避免 Windows 的 CRLF 被 Git 当成路径的一部分。
     result = subprocess.run(
-        ["git", "-C", str(tmp_path), "check-ignore", "--no-index", "--stdin"],
-        input="\n".join([*paths, "db/supply-chain-discovery.sqlite3-backup", "other/audit.sqlite3"]) + "\n",
+        ["git", "-C", str(tmp_path), "check-ignore", "--no-index", "--stdin", "-z"],
+        input="\0".join([*paths, f"db/{database}.sqlite3-backup", "other/audit.sqlite3", ""]),
         text=True, capture_output=True, check=True,
     )
-    assert result.stdout.splitlines() == paths
+    assert result.stdout.split("\0") == [*paths, ""]
 
 
 def test_deadline_bounds_even_a_stalled_http_transport(monkeypatch):
@@ -634,13 +636,24 @@ def test_timeout_during_optional_market_lookup_keeps_sec_evidence(sec, monkeypat
         finally:
             exited.set()
 
+    # 只计可选行情阶段，排除前面的 SEC 目录缓存和后面的审计落盘时间。
+    attach = discovery._attach_context
+    durations = []
+
+    def timed_context(*args, **kwargs):
+        started = monotonic()
+        result = attach(*args, **kwargs)
+        durations.append(monotonic() - started)
+        assert not exited.is_set()
+        return result
+
+    monkeypatch.setattr(discovery, "_attach_context", timed_context)
     monkeypatch.setattr(discovery, "_market_quote", stalled)
     monkeypatch.setattr(discovery, "_CONTEXT_BUDGET", 0.12)
-    started = monotonic()
     try:
         result = discovery.discover_supply_chain(THEME, exclude_watchlist=False)
         assert entered.is_set()
-        assert monotonic() - started < 2
+        assert len(durations) == 1 and durations[0] < 2
         assert result["status"] == "degraded" and result["count"] == 1
         assert result["candidates"][0]["liquidity_screen"] == "unknown"
         assert result["audit_snapshot_status"] == "stored"
@@ -779,6 +792,24 @@ def test_market_quote_preserves_cache_read_error(sec, monkeypatch, quote_availab
     assert result["candidates"][0]["symbol"] == "OPT"
     assert {"source": "market_cache", "code": "read_failed", "symbol": "OPT"} in result["errors"]
     assert second_issue in result["errors"]
+
+
+def test_market_rate_limit_is_distinct_from_missing_quote(sec, monkeypatch):
+    from yfinance.exceptions import YFRateLimitError
+
+    responses, _ = sec
+    responses[discovery._EFTS_URL].append(_search_page(_hit(11)))
+    responses[discovery._TICKERS_URL].append(_directory((11, "OPT", "Optics Corp")))
+
+    def limited(_ticker):
+        raise YFRateLimitError()
+
+    monkeypatch.setattr(yfinance.Ticker, "get_info", limited)
+    result = discovery.discover_supply_chain(THEME, exclude_watchlist=False)
+    assert result["status"] == "degraded" and result["count"] == 1
+    assert result["candidates"][0]["liquidity_screen"] == "unknown"
+    assert discovery._error("market", "rate_limited", symbol="OPT") in result["errors"]
+    assert not any(err["code"] == "quote_unavailable" for err in result["errors"])
 
 
 def test_malformed_market_provider_response_does_not_lose_candidate(sec, monkeypatch):

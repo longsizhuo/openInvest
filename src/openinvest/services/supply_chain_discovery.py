@@ -12,7 +12,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from email.utils import parsedate_to_datetime
 from html import unescape
 from pathlib import Path
-from threading import BoundedSemaphore, Lock, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic, sleep
 from typing import Any, NamedTuple
 from uuid import uuid4
@@ -145,9 +145,11 @@ class _SecPacer:
         self._lock = Lock()
         self._next = 0.0
 
-    def wait(self, deadline: float) -> bool:
+    def wait(self, deadline: float, cancelled: Event | None = None) -> bool:
         while True:
             with self._lock:
+                if cancelled is not None and cancelled.is_set():
+                    return False
                 now = monotonic()
                 if max(now, self._next) >= deadline:
                     return False
@@ -155,7 +157,10 @@ class _SecPacer:
                 if delay <= 0:
                     self._next = now + 0.25
                     return True
-            sleep(delay)
+            if cancelled is None:
+                sleep(delay)
+            elif cancelled.wait(delay):
+                return False
 
     def defer(self, delay: float) -> None:
         with self._lock:
@@ -179,10 +184,16 @@ def _retry_after(value: str) -> float:
     return 0.0
 
 
-def _sec_json(session: requests.Session, url: str, source: str, deadline: float, *, params=None):
+def _sec_request(session: requests.Session, url: str, source: str, deadline: float, *,
+                 params=None, raw_limit: int | None = None, cancelled: Event | None = None):
+    """检索和原始申报共用进程限速、重试与超时。只在指定上限时返回原始字节。"""
+    limit = _MAX_RESPONSE_BYTES if raw_limit is None else min(raw_limit, 16 * 1024 * 1024)
     failure = _SourceFailure(source, "deadline_exceeded")
     for attempt in (1, 2):
-        if not _SEC_PACER.wait(deadline):
+        allowed = _SEC_PACER.wait(deadline, cancelled)
+        if cancelled is not None and cancelled.is_set():
+            raise _SourceFailure(source, "batch_cancelled")
+        if not allowed:
             raise failure
         remaining = deadline - monotonic()
         if remaining <= 0:
@@ -197,14 +208,22 @@ def _sec_json(session: requests.Session, url: str, source: str, deadline: float,
                         if monotonic() >= deadline:
                             raise _SourceFailure(source, "deadline_exceeded", attempts=attempt)
                         body.extend(chunk)
-                        if len(body) > _MAX_RESPONSE_BYTES:
+                        if len(body) > limit:
                             raise _SourceFailure(source, "response_too_large", attempts=attempt)
+                    if raw_limit is not None:
+                        return bytes(body)
                     try:
                         return json.loads(body)
                     except (ValueError, RecursionError) as exc:
                         raise _SourceFailure(source, "invalid_json", attempts=attempt) from exc
                 failure = _SourceFailure(source, "rate_limited" if status == 429 else "http_error",
                                          http_status=status, attempts=attempt)
+                if raw_limit is not None and status in (403, 429):
+                    # 原件和主索引遇限流即停。先唤醒仍在排队的同批预取，保留整个进程的退避时间。
+                    if cancelled is not None:
+                        cancelled.set()
+                    _SEC_PACER.defer(max(1.0, _retry_after(response.headers.get("Retry-After", ""))))
+                    raise failure
                 if status != 429 and not 500 <= status < 600:
                     raise failure
                 backoff = max(float(attempt), _retry_after(response.headers.get("Retry-After", "")))
@@ -213,6 +232,47 @@ def _sec_json(session: requests.Session, url: str, source: str, deadline: float,
             raise _SourceFailure(source, "transport_error", attempts=attempt) from exc
         _SEC_PACER.defer(backoff)
     raise failure
+
+
+def fetch_sec_submission(issuer: str, accession: str, *, max_bytes: int, cancelled: Event | None = None) -> bytes:
+    """只获取指定发行人的单份 SEC 申报。下载线程只返回字节，超时后不会写入数据库。"""
+    if not re.fullmatch(r"[0-9]{1,10}", issuer) or not int(issuer) or not _ACCESSION.fullmatch(accession):
+        raise ValueError("需要发行人 CIK 和带连字符的 SEC 申报编号")
+    url = f"{_ARCHIVE}/{int(issuer)}/{accession.replace('-', '')}/{accession}.txt"
+    return _fetch_archive(url, min(max_bytes, _MAX_RESPONSE_BYTES), cancelled)
+
+
+class SecArchiveError(ValueError):
+    """单份申报不可用时可继续，限流、认证或全局服务异常应停止本轮。"""
+
+    def __init__(self, code: str | int, message: str):
+        self.code = code
+        super().__init__(message)
+
+
+def fetch_sec_master(day: date) -> bytes:
+    """每日总索引采用固定路径，不跟随重定向或接受用户指定的主机。"""
+    quarter = (day.month - 1) // 3 + 1
+    url = f"https://www.sec.gov/Archives/edgar/daily-index/{day.year}/QTR{quarter}/master.{day:%Y%m%d}.idx"
+    return _fetch_archive(url, 16 * 1024 * 1024)
+
+
+def _fetch_archive(url: str, max_bytes: int, cancelled: Event | None = None) -> bytes:
+    deadline = monotonic() + _SEC_BUDGET
+
+    def download(agent: str) -> bytes:
+        with requests.Session() as session:
+            session.trust_env = False
+            session.headers.update({"Accept": "text/plain", "User-Agent": agent})
+            return _sec_request(session, url, "sec_filing", deadline, raw_limit=max_bytes, cancelled=cancelled)
+
+    try:
+        return _result(_submit(download, _sec_user_agent()), deadline, "sec_filing")
+    except _SourceFailure as exc:
+        if "hint" in exc.error:
+            raise SecArchiveError(exc.error["code"], "请先配置 OPENINVEST_SEC_USER_AGENT，包含应用名称及有效联系邮箱") from exc
+        code = exc.error.get("http_status", exc.error["code"])
+        raise SecArchiveError(code, f"SEC 申报下载失败（{code}）") from exc
 
 
 class _Cutoff(NamedTuple):
@@ -341,7 +401,7 @@ def _load_directory(session, cache: MarketCache, deadline: float, errors: list[d
     if cached is not None and stamp - cached[1] < _DIRECTORY_FRESHNESS:
         return *cached, "cached"
     try:
-        payload = _sec_json(session, _TICKERS_URL, "sec_tickers", deadline)
+        payload = _sec_request(session, _TICKERS_URL, "sec_tickers", deadline)
         try:
             index = _ticker_index(payload)
         except ValueError as exc:
@@ -487,7 +547,7 @@ def _search(theme: str, cutoff: _Cutoff, exclude: bool, maximum: int, deadline: 
         with requests.Session() as session:
             session.headers.update({"Accept": "application/json", "User-Agent": agent})
             for _ in range(_MAX_PAGES):
-                payload = _sec_json(session, _EFTS_URL, "sec_efts", deadline, params={**params, "from": offset})
+                payload = _sec_request(session, _EFTS_URL, "sec_efts", deadline, params={**params, "from": offset})
                 hits, total, incomplete = _page(payload)
                 result["pages_searched"] += 1
                 if incomplete:
@@ -558,13 +618,15 @@ def _quote_values(info: dict, symbol: str) -> dict:
             "avg_dollar_volume": _positive(price * volume) if price is not None and volume is not None else None}
 
 
-def _market_quote(symbol: str, anchor: datetime, live: bool, deadline: float) -> tuple[dict, list[dict]]:
+def _market_quote(symbol: str, anchor: datetime, live: bool, deadline: float,
+                  issuer_cik: str | None = None) -> tuple[dict, list[dict]]:
     cache = MarketCache()
     issues: list[dict] = []
     lookup_at = utc_now() if live else anchor
+    # Form 4 的调用方已按 SEC 目录核对主体。以 CIK 隔离复用代码及来源不明的旧快照。
+    revision = f"cik:{issuer_cik}" if issuer_cik is not None else ""
     try:
-        # Retain visibility of snapshots written by earlier versions with a TTL.
-        row = cache.latest(_QUOTE_SOURCE, symbol, "", at=lookup_at, include_expired=True)
+        row = cache.latest(_QUOTE_SOURCE, symbol, revision, at=lookup_at, include_expired=True)
         if (row is not None and isinstance(row.value, dict)
                 and (not live or lookup_at - datetime.fromtimestamp(row.stored_at, UTC) <= _QUOTE_FRESHNESS)):
             return row.value, issues
@@ -574,7 +636,7 @@ def _market_quote(symbol: str, anchor: datetime, live: bool, deadline: float) ->
         return {}, issues
 
     import yfinance as yf
-    from yfinance.exceptions import YFException
+    from yfinance.exceptions import YFException, YFRateLimitError
     from openinvest.utils.market_transport import MARKET_TRANSPORT_ERRORS
 
     if monotonic() >= deadline:
@@ -582,10 +644,20 @@ def _market_quote(symbol: str, anchor: datetime, live: bool, deadline: float) ->
         return {}, issues
     try:
         info = yf.Ticker(symbol).get_info()
-    except (*MARKET_TRANSPORT_ERRORS, YFException, OSError, ValueError, TypeError, AttributeError, KeyError):
-        # The SDK can raise while unpacking malformed quote responses.
-        issues.append(_error("market", "quote_unavailable", symbol=symbol))
+    except (*MARKET_TRANSPORT_ERRORS, YFException, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        # 数据源限制与单只股票缺价要分开。只传递结构化原因，不暴露原始请求或响应。
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        code = "quote_unavailable"
+        if isinstance(exc, YFRateLimitError) or status == 429:
+            code = "rate_limited"
+        elif status == 403:
+            code = "access_denied"
+        issues.append(_error("market", code, symbol=symbol))
         return {}, issues
+    if issuer_cik is not None:
+        returned = info.get("symbol") if isinstance(info, dict) else None
+        if not isinstance(returned, str) or normalize_symbol(returned) != symbol:
+            return {}, issues
     quote = _quote_values(info, symbol) if isinstance(info, dict) else {}
     if not any(quote.values()):
         return {}, issues
@@ -595,10 +667,16 @@ def _market_quote(symbol: str, anchor: datetime, live: bool, deadline: float) ->
         if monotonic() < deadline:
             _create_local_db_dir(cache)
             cache.put(_QUOTE_SOURCE, symbol, quote, scope=received.isoformat(timespec="microseconds"),
-                      ttl=None, at=received)
+                      revision=revision, ttl=None, at=received)
     except _CACHE_ERRORS:
         issues.append(_error("market_cache", "write_failed", symbol=symbol))
     return quote, issues
+
+
+def market_cap_band(cap: int | float | None) -> str:
+    """美元总市值，分段采用左闭右开区间，供应链和 Form 4 使用同一口径。"""
+    return ("unknown" if cap is None else "micro" if cap < 300_000_000
+            else "small" if cap < 2_000_000_000 else "mid" if cap < 10_000_000_000 else "large")
 
 
 def _screen(quote: dict) -> dict:
@@ -608,8 +686,7 @@ def _screen(quote: dict) -> dict:
         "price": _positive(quote.get("price")), "market_cap": cap, "avg_dollar_volume": volume,
         "market_currency": "USD" if quote else None, "market_observed_at": quote.get("market_observed_at"),
         "liquidity_basis": "quote_price_times_average_share_volume" if volume is not None else None,
-        "market_cap_band": ("unknown" if cap is None else "micro" if cap < 300_000_000
-                            else "small" if cap < 2_000_000_000 else "mid" if cap < 10_000_000_000 else "large"),
+        "market_cap_band": market_cap_band(cap),
         "liquidity_screen": ("unknown" if volume is None else "liquid" if volume >= _MIN_DOLLAR_VOLUME
                              else "thin"),
     }
