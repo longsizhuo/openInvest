@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.40.3](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.40.2...invest-skill-v0.40.3) (2027-01-02)
+
+
+### Bug Fixes
+
+* **hermes:** 用官方 SDK 注册目录插件，隔离不同配置的本地摘要 ([#719](https://github.com/longsizhuo/openInvest/issues/719)) ([bf31b5e](https://github.com/longsizhuo/openInvest/commit/bf31b5ee3f75f73fd731ef7d96b1427d5c2f855c))
+
 ## [0.40.2](https://github.com/longsizhuo/openInvest/compare/invest-skill-v0.40.1...invest-skill-v0.40.2) (2027-01-02)
 
 
