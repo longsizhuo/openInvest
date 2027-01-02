@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.79.3](https://github.com/longsizhuo/openInvest/compare/v0.79.2...v0.79.3) (2027-01-02)
+
+
+### Bug Fixes
+
+* **clawhub:** 分别核对插件包和独立技能的版本再补发 ([#723](https://github.com/longsizhuo/openInvest/issues/723)) ([4315423](https://github.com/longsizhuo/openInvest/commit/43154238170769957de4dca8f78e1d9a842554a3))
+* **hermes:** 用官方 SDK 注册目录插件，隔离不同配置的本地摘要 ([#719](https://github.com/longsizhuo/openInvest/issues/719)) ([bf31b5e](https://github.com/longsizhuo/openInvest/commit/bf31b5ee3f75f73fd731ef7d96b1427d5c2f855c))
+
+
+### Docs
+
+* **mcp:** 补齐 Cline 远程接入和只读状态核对步骤 ([#718](https://github.com/longsizhuo/openInvest/issues/718)) ([1621b84](https://github.com/longsizhuo/openInvest/commit/1621b84ed423bb48ec93275524c33f95bc67c7fc))
+
 ## [0.79.2](https://github.com/longsizhuo/openInvest/compare/v0.79.1...v0.79.2) (2027-01-02)
 
 
