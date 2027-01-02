@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(
     reason="补发脚本需要 Bash 和 jq",
 )
 
-# 同名包的详情可能来自独立技能。两个版本列表才分别对应各自的发布记录。
+# scoped metadata and exact public endpoint mocks; no real network or publishing.
 COMMANDS = r"""
 git() {
   case "$1" in
@@ -29,15 +29,28 @@ git() {
   esac
 }
 clawhub() {
+  if [[ "$1" == --registry ]]; then
+    [[ "$2" == https://clawhub.ai ]] || exit 93
+    shift 2
+  fi
   case "$1 ${2:-}" in
     "--cli-version ") echo 0.28.3 ;;
-    "package inspect"|"inspect openinvest")
+    "package inspect"|"inspect @longsizhuo/openinvest")
       if [[ "$1" == package ]]; then
+        [[ "$3" == @longsizhuo/openinvest ]] || exit 94
         response="$PACKAGE_RESPONSE"
       else
         response="$SKILL_RESPONSE"
       fi
       [[ "$response" != fail ]] || return 42
+      if [[ "$response" == fail_with_json ]]; then
+        if [[ "$1" == package ]]; then
+          printf '%s\n' '{"package":{"name":"openinvest","family":"bundle-plugin"},"owner":{"handle":"longsizhuo"},"versions":[{"version":"1.2.3"}]}'
+        else
+          printf '%s\n' '{"skill":{"slug":"openinvest"},"owner":{"handle":"longsizhuo"},"versions":[{"version":"1.2.3"}]}'
+        fi
+        return 42
+      fi
       if [[ " $* " == *" --versions "* ]]; then
         printf '%s\n' "$response"
       else
@@ -50,17 +63,25 @@ clawhub() {
     *) exit 92 ;;
   esac
 }
+curl() {
+  case "${@: -1}" in
+    "https://clawhub.ai/api/v1/packages/openinvest/versions/1.2.3") printf '%s' "$PACKAGE_EXACT" ;;
+    "https://clawhub.ai/api/v1/skills/openinvest/versions/1.2.3?ownerHandle=longsizhuo") printf '%s' "$SKILL_EXACT" ;;
+    *) exit 95 ;;
+  esac
+}
 source "$0"
 """
 
 
 def response(channel, versions, skill_version="1.2.2"):
-    detail = ({"package": {"family": "skill", "latestVersion": skill_version}}
-              if channel == "package" else {"skill": {"tags": {"latest": versions[0]}}})
-    return json.dumps({**detail, "versions": [{"version": v} for v in versions]})
+    detail = ({"package": {"family": "bundle-plugin", "name": "openinvest", "latestVersion": skill_version}}
+              if channel == "package" else {"skill": {"slug": "openinvest", "tags": {"latest": versions[0]}}})
+    return json.dumps({**detail, "owner": {"handle": "longsizhuo"}, "versions": [{"version": v} for v in versions]})
 
 
-def run_publish(tmp_path, package, skill, *args, fail_skill=False):
+def run_publish(tmp_path, package, skill, *args, fail_skill=False, package_exact="Version not found\n404",
+                skill_exact="Version not found\n404"):
     (tmp_path / "scripts").mkdir(exist_ok=True)
     (tmp_path / PUBLISH).write_text((ROOT / PUBLISH).read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
     folder = tmp_path / "plugin/skills/invest"
@@ -72,7 +93,8 @@ def run_publish(tmp_path, package, skill, *args, fail_skill=False):
     log.write_text("")
     env = dict(PATH=os.environ["PATH"], HOME=str(tmp_path), LANG="C.UTF-8", LC_ALL="C.UTF-8",
                PACKAGE_RESPONSE=package,
-               SKILL_RESPONSE=skill, FAIL_SKILL=str(int(fail_skill)))
+               SKILL_RESPONSE=skill, FAIL_SKILL=str(int(fail_skill)),
+               PACKAGE_EXACT=package_exact, SKILL_EXACT=skill_exact)
     if os.name == "nt":
         env.update(SystemRoot=os.environ["SystemRoot"], TMP=str(tmp_path), TEMP=str(tmp_path))
     result = subprocess.run(
@@ -97,7 +119,7 @@ def test_publish_only_missing_versions(tmp_path, package, skill, expected):
 
 @pytest.mark.parametrize("channel", ["package", "skill"])
 @pytest.mark.parametrize("bad", [
-    "fail", "", "{}", "bad json", '{"versions":[{}]}', '{"versions":null}', '{"versions":[{"version":""}]}',
+    "fail", "fail_with_json", "", "{}", "bad json", '{"versions":[{}]}', '{"versions":null}', '{"versions":[{"version":""}]}',
 ])
 def test_inspection_failure_prevents_both_uploads(tmp_path, channel, bad):
     inputs = {name: response(name, ["1.2.2"]) for name in ("package", "skill")}
@@ -117,3 +139,30 @@ def test_retry_after_skill_failure_and_offline_preview(tmp_path):
     result, calls = run_publish(tmp_path, "fail", "fail", "--dry-run")
     assert result.returncode == 0 and len(calls) == 2
     assert all("--dry-run" in c.split() for c in calls)
+
+def test_exact_check_does_not_republish_when_version_absent_from_list(tmp_path):
+    package = response("package", ["1.2.2"])
+    skill = response("skill", ["1.2.2"])
+    version = {"version": {"version": "1.2.3"}}
+    package_exact = json.dumps({**version, "package": {"name": "openinvest", "family": "bundle-plugin"}}) + "\n200"
+    skill_exact = json.dumps({**version, "skill": {"slug": "openinvest"}}) + "\n200"
+    result, calls = run_publish(tmp_path, package, skill, package_exact=package_exact, skill_exact=skill_exact)
+    assert result.returncode == 0 and not calls
+
+
+@pytest.mark.parametrize("bad", ["Unauthorized\n401", "Not found\n404", "bad json\n200",
+                                  '{"package":{"family":"skill"},"version":{"version":"1.2.3"}}\n200'])
+def test_exact_check_must_fail_closed(tmp_path, bad):
+    result, calls = run_publish(tmp_path, response("package", ["1.2.2"]), response("skill", ["1.2.2"]),
+                                package_exact=bad)
+    assert result.returncode != 0 and not calls
+
+
+def test_wrong_owner_or_family_and_fake_dry_run_text_fail_closed(tmp_path):
+    skill = response("skill", ["1.2.2"])
+    for bad in (response("package", ["1.2.2"]).replace("bundle-plugin", "skill"),
+                response("package", ["1.2.2"]).replace("longsizhuo", "other")):
+        result, calls = run_publish(tmp_path, bad, skill)
+        assert result.returncode != 0 and not calls
+    result, calls = run_publish(tmp_path, "fail", "fail", "--changelog", "text --dry-run text")
+    assert result.returncode != 0 and not calls
