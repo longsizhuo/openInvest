@@ -41,7 +41,18 @@ claude mcp add --transport http openinvest https://openinvest.involutionhell.com
 
 # Codex（按浏览器提示完成 OAuth 授权）
 codex mcp add openinvest --url https://openinvest.involutionhell.com/mcp
+
+# Cline CLI（仅新连接使用）
+cline mcp add openinvest https://openinvest.involutionhell.com/mcp --transport http --yes
 ```
+
+[Cline](https://docs.cline.bot/mcp/mcp-overview) 用户可以保留已有的 openInvest 连接。首次接入可用上面的命令，或在
+**Remote Servers** 中选择 **Streamable HTTP**，填入同一网址。
+添加服务后，运行 `cline mcp`，选择该服务并按提示在浏览器完成 OAuth 授权。
+若授权失败，请在已有连接上重新授权。
+
+只读验证时，让 Cline 只调用 `doctor` 并停止。返回 `ready` 表示账本已初始化。
+返回 `needs_setup` 表示连接正常，账本尚未初始化。
 
 <details>
 <summary>Cursor、ChatGPT、Hermes 及 Bearer Token 客户端配置</summary>
