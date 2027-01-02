@@ -610,6 +610,37 @@ def test_attachment_is_not_an_extra_purchase(attachment, archive, tmp_path):
         radar.import_edgar_form4(AT, path=file)
 
 
+@pytest.mark.parametrize("change_owner", [False, True])
+def test_joint_form_with_incomplete_index_is_excluded_only_after_identity_check(archive, tmp_path, change_owner):
+    # Index lists issuer plus first owner only; primary and header establish a second owner.
+    raw = body(1)
+    second = raw.split("<reportingOwner>", 1)[1].split("</reportingOwner>", 1)[0]
+    second = second.replace("<rptOwnerCik>1</rptOwnerCik>", "<rptOwnerCik>77</rptOwnerCik>")
+    assert "<rptOwnerCik>77</rptOwnerCik>" in second
+    raw = raw.replace("ISSUER:\n", "REPORTING-OWNER:\n    CENTRAL INDEX KEY: 0000000077\nISSUER:\n")
+    raw = raw.replace("</reportingOwner>", "</reportingOwner><reportingOwner>" + second + "</reportingOwner>", 1)
+    if change_owner:
+        raw = raw.replace("<rptOwnerCik>77</rptOwnerCik>", "<rptOwnerCik>78</rptOwnerCik>")
+    path = tmp_path / (accession(1) + ".txt")
+    path.write_text(raw, encoding="utf-8")
+    counts = scan.scan_form4(DAY, **archive)["collection"]
+    if change_owner:
+        assert counts["failed"] == counts["remaining"] == 1
+        assert counts["joint_excluded"] == 1  # only prefiltered index joint filing
+        return
+    assert counts["failed"] == counts["remaining"] == 0 and counts["joint_excluded"] == 2
+    assert counts["inserted"] == counts["no_purchase"] == 1
+    assert counts["original_filings"] == sum(counts[k] for k in (
+        "joint_excluded", "already_processed", "inserted", "no_purchase", "remaining",
+    ))
+    with sqlite3.connect(radar._database()) as db:
+        assert db.execute("SELECT outcome FROM form4_scans WHERE accession=?", (accession(1),)).fetchone() == ("excluded",)
+        assert not db.execute("SELECT 1 FROM discovery_candidates WHERE accession=?", (accession(1),)).fetchone()
+    path.unlink()
+    again = scan.scan_form4(DAY, **archive)["collection"]
+    assert again["remaining"] == again["failed"] == 0 and again["already_processed"] == 3
+
+
 def test_repeated_exhibit_type_does_not_block_excluded_receipt(archive, tmp_path):
     # 有的申报仅含 F 类交易，授权书的扩展名重复类型编号，另带两幅图片。
     raw = body(1, "F").replace("COUNT:\t1", "COUNT:\t4")

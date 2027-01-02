@@ -84,6 +84,7 @@ def _quarter(archive: zipfile.ZipFile, start: date, end: date, stats: Counter, *
             continue
         eligible[key] = _Purchase(filed, issuer, symbol, radar._cik(buyer))
     nominated = set()
+    future_filings = set()
     for key, code, direction, swap, stamp, price, quantity in _table(
         archive, "NONDERIV_TRANS", "TRANS_CODE", "TRANS_ACQUIRED_DISP_CD", "EQUITY_SWAP_INVOLVED",
         "TRANS_DATE", "TRANS_PRICEPERSHARE", "TRANS_SHARES",
@@ -104,8 +105,15 @@ def _quarter(archive: zipfile.ZipFile, start: date, end: date, stats: Counter, *
             continue
         if traded > eligible[key].filed:
             stats["invalid_trade_date_rows"] += 1
+            future_filings.add(key)
             continue
         eligible[key].trades.append((traded, str(cost * size)))
+    # Quarter-only data cannot rehabilitate the valid half of a filing containing a future purchase.
+    # When originals are requested, retain the nomination and let the original decide.
+    if not with_originals:
+        stats["future_trade_filings_excluded"] += len(future_filings)
+        for key in future_filings:
+            eligible.pop(key, None)
     return {k: row for k, row in eligible.items() if row.trades or k in nominated}
 
 

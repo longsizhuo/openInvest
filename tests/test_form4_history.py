@@ -89,6 +89,27 @@ def source(tmp_path):
     return q
 
 
+def test_quarter_mixed_valid_and_future_purchase_never_emits_partial_filing(source, tmp_path):
+    from collections import Counter
+    from openinvest.services.form4_history import _quarter
+
+    changed = tmp_path / "mixed.zip"
+    with zipfile.ZipFile(source) as old, zipfile.ZipFile(changed, "w") as new:
+        for name in old.namelist():
+            value = old.read(name)
+            if name == "NONDERIV_TRANS.tsv":
+                value += f"{acc(1)}\t05-JAN-2024\tP\t0\tA\t10\t20\n".encode()
+            new.writestr(name, value)
+    with zipfile.ZipFile(changed) as z:
+        stats = Counter()
+        filtered = _quarter(z, DAY, DAY, stats)
+        assert acc(1) not in filtered and acc(2) in filtered
+        assert stats["future_trade_filings_excluded"] == 2
+    with zipfile.ZipFile(changed) as z:
+        planned = _quarter(z, DAY, DAY, Counter(), with_originals=True)
+        assert acc(1) in planned  # original can independently adjudicate the quarter discrepancy
+
+
 def clocks(tmp_path, *pairs):
     path = tmp_path / "times.jsonl"
     path.write_text("".join(json.dumps({"accession": acc(n), "filed_at": t}) + "\n" for n, t in pairs))

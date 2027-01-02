@@ -314,10 +314,12 @@ def _collect(entries: dict, directory: Path | None, times: dict[str, radar._Publ
             else:
                 visible, basis = datetime.now(UTC), "observed"
             future = False
+            joint_verified = False
             try:
-                _, rows, accepted, issuer = radar._edgar_record(
-                    payload, visible, None, indexed=(item.filed, accession, ids),
+                record, rows, accepted, issuer = radar._edgar_record(
+                    payload, visible, None, indexed=(item.filed, accession, ids), allow_joint=True,
                 )
+                joint_verified = record.get("joint_excluded", False)
             except radar.FutureTradeDate as exc:
                 # 仅核过身份和原件时间的异常交易日可与历史回填一样整份排除，不反复下载。
                 if exc.accepted is None:
@@ -349,7 +351,10 @@ def _collect(entries: dict, directory: Path | None, times: dict[str, radar._Publ
         else:
             report["inserted"] += saved["inserted_filings"]
             report["already_processed"] += saved["duplicate_filings"]
-            report["no_purchase"] += saved["skipped_filings"]
+            if joint_verified:
+                report["joint_excluded"] += saved["skipped_filings"]
+            else:
+                report["no_purchase"] += saved["skipped_filings"]
             if future:
                 report["excluded_future"] += 1
                 if len(report["excluded_future_examples"]) < 10:

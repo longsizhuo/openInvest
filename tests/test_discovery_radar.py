@@ -392,6 +392,29 @@ def test_native_replay_completes_missing_header_once(tmp_path, code):
         radar.import_edgar_form4(STAMP, path=path)
 
 
+def test_non_utf8_ignored_edgar_exhibit_does_not_discard_primary_or_digest(tmp_path):
+    path = tmp_path / "filing.txt"
+    original = submission().encode("utf-8")
+    extra = b"<DOCUMENT>\n<TYPE>EX-24\n<TEXT>Signer \x92\xa0\n</TEXT>\n</DOCUMENT>\n"
+    data = original.replace(b"COUNT:\t1", b"COUNT:\t2").replace(b"</SEC-DOCUMENT>", extra + b"</SEC-DOCUMENT>")
+    path.write_bytes(data)
+    assert radar.import_edgar_form4(STAMP, path=path)["inserted_filings"] == 1
+    assert radar.import_edgar_form4(STAMP, path=path)["duplicate_filings"] == 1
+    path.write_bytes(data.replace(b"Signer \x92", b"Signer \x93"))
+    with pytest.raises(ValueError):
+        radar.import_edgar_form4(STAMP, path=path)
+
+
+def test_non_utf8_in_primary_edgar_xml_still_rejected(tmp_path):
+    path = tmp_path / "filing.txt"
+    data = submission().encode("utf-8").replace(b"<issuerTradingSymbol>DEMO", b"<issuerTradingSymbol>DEMO\x92")
+    assert b"\x92" in data
+    path.write_bytes(data)
+    with pytest.raises(ValueError):
+        radar.import_edgar_form4(STAMP, path=path)
+    assert not radar._database().exists()
+
+
 def test_native_file_replay_and_cross_format_identity(tmp_path):
     source = tmp_path / "filing.txt"
     source.write_bytes(submission().replace("\n", "\r\n").encode("utf-8-sig"))

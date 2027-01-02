@@ -138,6 +138,10 @@ def test_signal_event_return_and_calendar_alignment(data):
     for key in ("30d", "90d"):
         assert result["horizons"][key]["n"] == 1
         assert result["horizons"][key]["positive_excess_pct"] is None
+        assert result["horizons"][key]["estimate_scope"] == "event_weighted_complete_cases"
+        assert result["horizons"][key]["independence_assumed"] is False
+        assert result["horizons"][key]["matured_price_coverage_pct"] == 100
+    assert result["calendar_validation"] == "supplied_sessions_structural_only"
 
 
 def test_lookahead_warmup_and_multiple_episodes(data):
@@ -181,6 +185,9 @@ def test_missing_endpoint_is_not_shifted_to_next_trading_day(data, day, label, f
     result = replay.backtest_form4(**data)
     source = "asset" if field == "DEMO" else "benchmark"
     assert result["horizons"]["30d"]["status_counts"] == {f"missing_{source}_{label}": 1}
+    assert result["horizons"]["30d"]["matured_events"] == 1
+    assert result["horizons"]["30d"]["missing_price_events"] == 1
+    assert result["horizons"]["30d"]["matured_price_coverage_pct"] == 0
     assert result["horizons"]["90d"]["n"] == int(label == "exit")
 
 

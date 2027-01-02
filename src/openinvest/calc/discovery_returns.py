@@ -62,8 +62,13 @@ def distribution(events: list[dict], days: int) -> dict:
     counts = Counter(row[key]["status"] for row in events)
     valid = [row for row in events if row[key]["status"] == "ok"]
     n = len(valid)
+    matured = len(events) - counts["not_mature"]
     result = {"events": len(events), "n": n, "issuers": len({row["issuer_cik"] for row in valid}),
-              "status_counts": dict(sorted(counts.items())), "small_sample": n < 30}
+              "status_counts": dict(sorted(counts.items())), "small_sample": n < 30,
+              "matured_events": matured, "missing_price_events": matured - n,
+              "matured_price_coverage_pct": 100 * n / matured if matured else None,
+              "estimate_scope": "event_weighted_complete_cases",
+              "independence_assumed": False}
     if not valid:
         return result
     values = sorted(row[key]["excess_pp"] for row in valid)

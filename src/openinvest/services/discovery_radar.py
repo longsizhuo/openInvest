@@ -314,11 +314,13 @@ def _original_sha256(payload: bytes) -> str:
 
 
 def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | None,
-                  *, indexed: tuple[date, str, set[str]] | None = None, titles: list[str] | None = None):
+                  *, indexed: tuple[date, str, set[str]] | None = None, titles: list[str] | None = None,
+                  allow_joint: bool = False):
     """接收时间只作下限。不能用提交、交易或签字时间推断文件何时公开。"""
     if len(payload) > MAX_SUBMISSION:
         raise ValueError("EDGAR 文件超过 4 MiB")
-    text = _submission_bytes(payload).decode("utf-8").strip()
+    # Keep non-UTF-8 bytes in ignored EDGAR header/exhibits reversible; validate primary XML strictly.
+    text = _submission_bytes(payload).decode("utf-8", errors="surrogateescape").strip()
     header, separator, body = text.partition("</SEC-HEADER>")
     if not separator or not header.startswith("<SEC-DOCUMENT>") or not body.endswith("</SEC-DOCUMENT>"):
         raise ValueError("需要完整的 EDGAR 申报 .txt 文件")
@@ -338,18 +340,24 @@ def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | N
     if field(header, "CONFORMED SUBMISSION TYPE:") != "4":
         raise ValueError("不接受 Form 4 修订版")
     xml = _primary_xml(body, field(header, "PUBLIC DOCUMENT COUNT:"))
+    xml = xml.encode("utf-8", errors="surrogateescape").decode("utf-8")
     if len(xml.encode("utf-8")) > MAX_LINE:
         raise ValueError("Form 4 主文档 XML 超过 2 MiB")
 
     identities = {}
-    for part in re.split(r"(?m)(?=^(?:ISSUER|REPORTING-OWNER):[ \t]*$)", header):
+    owners = []
+    for part in re.split(r"(?m)(?=^(?:ISSUER|REPORTING-OWNER):[ 	]*$)", header):
         role = part.partition(":")[0]
-        if role in {"ISSUER", "REPORTING-OWNER"}:
+        if role == "REPORTING-OWNER":
+            owners.append(_cik(field(part, "CENTRAL INDEX KEY:")))
+        elif role == "ISSUER":
             if role in identities:
-                raise ValueError("暂不支持多个发行人或申报人")
+                raise ValueError("暂不支持多个发行人")
             identities[role] = _cik(field(part, "CENTRAL INDEX KEY:"))
-    if set(identities) != {"ISSUER", "REPORTING-OWNER"}:
-        raise ValueError("缺少 EDGAR 发行人或申报人标识")
+    if "ISSUER" not in identities or not owners or len(set(owners)) != len(owners):
+        raise ValueError("缺少或重复 EDGAR 发行人或申报人标识")
+    if len(owners) != 1 and not allow_joint:
+        raise ValueError("暂不支持多个申报人")
     issuer = identities["ISSUER"]
     if expected and (_cik(expected[0]) != issuer or expected[1] != accession):
         raise ValueError("下载的申报与指定发行人或编号不符")
@@ -361,7 +369,8 @@ def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | N
     if indexed is not None:
         day, requested, ids = indexed
         # 日索引可能把同一份文件列在申报人和发行人两个 CIK 下。
-        if (requested != accession or not ids or not ids.issubset(identities.values())
+        if (requested != accession or not ids or not ids.issubset({issuer, *owners})
+                or (len(ids) > 1 and issuer not in ids)
                 or day != date.fromisoformat(filing_day)):
             raise ValueError("日索引与申报文件的编号、主体或申报日不一致")
     accepted = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=EASTERN)
@@ -370,7 +379,24 @@ def _edgar_record(payload: bytes, filed: datetime, expected: tuple[str, str] | N
     record = {"accession": accession, "filed_at": filed.isoformat(), "xml": xml.strip(),
               "filing_day": date.fromisoformat(filing_day).isoformat()}
     try:
-        _, rows = _parse(record, identity=(issuer, identities["REPORTING-OWNER"]), accepted=accepted, titles=titles)
+        if len(owners) > 1:
+            # An incomplete daily index may omit an owner. Exclude only after header and primary XML match.
+            if "<!DOCTYPE" in xml or "\x00" in xml:
+                raise ValueError("仅接受不含 DTD 的 Form 4 XML")
+            root = etree.fromstring(xml.encode("utf-8"), parser=etree.XMLParser(
+                no_network=True, resolve_entities=False, load_dtd=False, encoding="utf-8",
+            ))
+            if (root.tag != "ownershipDocument" or _xml_text(root, "documentType") != "4"
+                    or len(root.findall("issuer")) != 1 or _cik(_xml_text(root, "issuer/issuerCik")) != issuer):
+                raise ValueError("EDGAR 联报发行人或表格类型不符")
+            xml_owners = [_cik(_xml_text(owner, "reportingOwnerId/rptOwnerCik"))
+                          for owner in root.findall("reportingOwner")]
+            if len(xml_owners) != len(owners) or set(xml_owners) != set(owners):
+                raise ValueError("EDGAR 联报申报人不符")
+            record["joint_excluded"] = True
+            rows = []
+        else:
+            _, rows = _parse(record, identity=(issuer, owners[0]), accepted=accepted, titles=titles)
     except etree.XMLSyntaxError as exc:
         raise ValueError("EDGAR 申报内的 XML 不完整") from exc
     return record, rows, accepted, issuer

@@ -253,6 +253,8 @@ def backtest_form4(start: date, end: date, as_of: date, *, sessions: Path, price
         "start": start.isoformat(), "end": end.isoformat(), "as_of": as_of.isoformat(),
         "benchmark": benchmark, "entry": "next_session_close", "exit": "first_session_on_or_after_calendar_target",
         "return_basis": "adjusted_close_usd_gross", "window_days": window_days, "min_score": min_score,
+        "calendar_validation": "supplied_sessions_structural_only",
+        "return_coverage_note": "Complete priced events only; missing exits may bias results; overlapping events are not independent.",
         "filing_clocks_including_warmup": clocks, "allow_index_times": allow_index_times,
         "signals": len(events), "selected": len(selected), "cap_status_counts": dict(sorted(coverage.items())),
         "cap_bounds": None if all_caps else {"min_inclusive": min_cap_usd, "max_exclusive": max_cap_usd,
