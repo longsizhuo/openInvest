@@ -48,8 +48,9 @@ pinned commit), and the backend version that `run.sh` pins comes with it — so 
 catalog install can lag `main` in both skills and MCP tools. For the newest commit
 on `main` instead, install by repo path:
 `hermes plugins install longsizhuo/openInvest/plugin --enable`.
-For the MCP tools, add this to `~/.hermes/config.yaml` (or run the commands Hermes shows right after
-install; onboarding offers to add missing entries with approval). It runs the plugin's own `run.sh`, which pins the backend
+For the MCP tools, first run `hermes mcp list`. See the [local setup guide](skills/invest-setup/references/local-onboarding.md)
+for native Windows paths and onboarding commands. On Linux, add only approved missing entries
+to `~/.hermes/config.yaml` using the example below. It runs the plugin's own `run.sh`, which pins the backend
 to the version this plugin release was built with (the plugin is installed in
 `$HERMES_HOME/plugins/openinvest`; replace `YOU`, and adjust the path if `HERMES_HOME` is not `~/.hermes`).
 The two scopes are registered separately. Both default to `trust: untrusted`.
@@ -74,8 +75,9 @@ onboarding (name, risk tolerance, current holdings) writes your config. On Herme
 two optional jobs (`openinvest-daily` and `openinvest-sentinel`) use your model quota.
 They are created only after you approve each job's schedule, time zone, estimated cost,
 provider/data and private destination. Use `hermes cron remove <id>` to turn either off.
-When `connection_mode: local` is explicitly selected, the plugin can inject a
-one-paragraph ledger digest at session start so questions about your tickers reach openInvest.
+When `connection_mode: local` is explicitly selected and `plugins.entries.openinvest.settings.invest_home`
+is set to this profile’s selected ledger, the SDK plugin can inject a one-paragraph ledger digest at session start.
+A missing ledger setting keeps only routing; the SDK does not inherit another profile’s ambient `INVEST_HOME`.
 Only local CLI sessions receive this digest. Gateways, group chats and unknown platforms skip it.
 `plugins.entries.openinvest.settings.inject_digest: false` keeps only the routing rule.
 While the host runs, the MCP server keeps a background scheduler alive (news queue, price sentinel,

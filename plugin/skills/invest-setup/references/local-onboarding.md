@@ -74,9 +74,38 @@ separate approval before changing it. Never elevate trust on the ledger scope fo
 
 For a local deployment explicitly chosen by the user, set `hermes config set plugins.entries.openinvest.settings.connection_mode local`. Keep any existing MCP configuration; do not replace a remote connection with the snippets below.
 
-Run `hermes mcp list`. Offer to add missing local entries only with the user's approval. Run only
-the commands for a missing entry; do not overwrite existing entries. These commands are
-non-interactive (`hermes mcp add` requires a TTY):
+Run `hermes mcp list`. Offer to add missing local entries only with the user's approval. Keep
+existing entries. Use the same local data directory for both scopes and the optional digest.
+The digest setting `plugins.entries.openinvest.settings.invest_home` does not set the MCP
+servers' `INVEST_HOME`. For the Hermes SDK local digest, set it explicitly to the selected ledger in the active profile (for example `hermes config set plugins.entries.openinvest.settings.invest_home /home/YOU/openInvest`). Without it, the SDK keeps only routing and does not fall back to the process-global ledger.
+
+#### Windows (native Hermes)
+
+In the active profile's `config.yaml`, merge only the approved missing entries under
+`mcp_servers`. Replace `YOU` and use the actual paths to Git for Windows, the installed
+`invest` skill and the selected ledger. Keep the forward slashes. A bare `bash` may launch
+WSL, and Windows checkouts can turn the setup skill's launcher symlink into a text file.
+Use the real script under `skills/invest` for local setup commands as well.
+
+```yaml
+mcp_servers:
+  openinvest:
+    command: "C:/Program Files/Git/bin/bash.exe"
+    args: ["C:/Users/YOU/.hermes/plugins/openinvest/skills/invest/scripts/run.sh", "mcp"]
+    env: {INVEST_MCP_SCOPE: agent, INVEST_HOME: "C:/Users/YOU/openInvest"}
+    trust: untrusted
+  openinvest_ledger:
+    command: "C:/Program Files/Git/bin/bash.exe"
+    args: ["C:/Users/YOU/.hermes/plugins/openinvest/skills/invest/scripts/run.sh", "mcp"]
+    env: {INVEST_MCP_SCOPE: ledger, INVEST_HOME: "C:/Users/YOU/openInvest"}
+    trust: untrusted
+```
+
+#### Linux, macOS or Hermes running inside WSL
+
+Run only the commands for each approved missing entry. These commands are
+non-interactive (`hermes mcp add` requires a TTY). For a custom ledger, set `INVEST_HOME`
+to its absolute path in the corresponding server's `env` as well.
 
 ```bash
 R="<skills-dir>/invest/scripts/run.sh"
@@ -90,7 +119,9 @@ hermes config set mcp_servers.openinvest_ledger.env.INVEST_MCP_SCOPE ledger
 hermes config set mcp_servers.openinvest_ledger.trust untrusted
 ```
 
-Check with `hermes mcp test openinvest` and `hermes mcp test openinvest_ledger`. The tools appear in the
+#### Check the connection
+
+Check configured entries with `hermes mcp test openinvest` and `hermes mcp test openinvest_ledger`. The tools appear in the
 next session; in this one keep using `run.sh`.
 
 ### 1. Run `doctor` first to confirm setup is really needed

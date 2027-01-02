@@ -1,5 +1,24 @@
 # Troubleshooting (read when doctor is all green but things still fail)
 
+## Hermes keeps an older openInvest plugin
+
+Check `hermes --version` and the plugin's `requires_hermes` field. The
+[SDK](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/sdk-guide/)
+entry needs Hermes 1.1.0 or later. Older hosts can keep their existing plugin.
+After upgrading Hermes, retry `hermes plugins update openinvest` if the catalog
+has a newer compatible release. Keep the existing connection and ledger.
+The MCP server can still be used independently of the plugin.
+
+## The local Hermes digest is missing on Windows
+
+The optional digest runs only in a local CLI session with local mode selected
+and digest injection enabled. Check that the Windows host can find `uvx.exe`
+and a native Bash on its PATH. A standard Git for Windows installation with
+its `cmd` directory on PATH also works. The hook skips the Windows Subsystem
+for Linux launchers in system directories because they use a different path
+format. If no native Bash is available, the session continues without the
+digest. Remote sessions never launch this local command.
+
 ## `status` succeeds but live prices are 0 or missing
 
 **Cause**: yfinance is rate-limited, or the asset's market is closed and the DB cache fallback
