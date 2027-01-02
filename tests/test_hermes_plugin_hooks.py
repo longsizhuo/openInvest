@@ -355,6 +355,7 @@ def test_brief_subprocess_receives_only_allowed_environment(plugin, monkeypatch,
         expected = {**allowed, "INVEST_HOME": home, "PYTHONIOENCODING": "utf-8"}
         if os.name == "nt":
             expected["USERPROFILE"] = parent_home
+            expected.update({k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "LOCALAPPDATA") if os.environ.get(k)})
         assert {k: v for k, v in actual.items() if k in expected} == expected
         assert all(k in expected or k.startswith("LC_") for k in actual)
 
@@ -400,3 +401,14 @@ def test_hermes_cron_is_explicit_opt_in():
     assert "Do not create either until" in cron
     assert "mcp_servers.openinvest.trust full" not in onboarding
     assert "without asking for confirmation" not in onboarding
+
+def test_brief_home_expansion_uses_child_home_not_parent_userprofile(plugin, monkeypatch, tmp_path):
+    home = tmp_path / "child-home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "other-home"))
+    def run(cmd, **kw):
+        assert kw["env"]["INVEST_HOME"] == str(home / "openInvest")
+        return subprocess.CompletedProcess(cmd, 0, b"[openInvest] fixture", b"")
+    monkeypatch.setattr(plugin._brief.subprocess, "run", run)
+    assert plugin._brief._fetch_brief("~/openInvest") == "[openInvest] fixture"
+    assert plugin._brief._fetch_brief("~//openInvest") is None

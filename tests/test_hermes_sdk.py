@@ -132,7 +132,7 @@ def test_sdk_mode_changes_and_non_cli_never_reuse_a_digest(sdk_entry, monkeypatc
 
 
 def test_sdk_unload_during_fetch_discards_result(sdk_entry, monkeypatch):
-    fire, close = _activate(sdk_entry, {"connection_mode": "local"})
+    fire, close = _activate(sdk_entry, {"connection_mode": "local", "invest_home": "/fixture"})
 
     def brief(home):
         close()
@@ -173,3 +173,31 @@ def test_sdk_settings_error_stops_injection(sdk_entry, monkeypatch):
     fire, close = _activate(sdk_entry, BrokenSettings())
     assert fire() is None
     close()
+
+def test_sdk_no_implicit_global_ledger_for_profile(sdk_entry, monkeypatch):
+    monkeypatch.setenv("INVEST_HOME", "/global-private")
+    monkeypatch.setattr(sdk_entry._brief, "_fetch_brief", lambda home: pytest.fail("implicit ledger"))
+    fire, close = _activate(sdk_entry, {"connection_mode": "local"})
+    assert fire() is None
+    close()
+
+
+def test_sdk_reactivation_invalidates_old_queued_refresh(sdk_entry, monkeypatch):
+    queued, homes = [], []
+    services = SimpleNamespace(settings={"invest_home": "/first"})
+    ctx = SimpleNamespace(services=services)
+    monkeypatch.setattr(sdk_entry._brief, "_fetch_brief", lambda home: homes.append(home) or "[openInvest] ok")
+    monkeypatch.setattr(sdk_entry._brief, "_spawn", queued.append)
+    monkeypatch.setattr(sdk_entry._brief, "BRIEF_TTL_SECONDS", 0)
+    fire = lambda sid: sdk_entry.plugin.hooks["pre_llm_call"](ctx, SimpleNamespace(platform="cli", session_id=sid))
+    old_close = sdk_entry.plugin.start(ctx)
+    assert fire("one").text == "[openInvest] ok"
+    fire("one")
+    assert len(queued) == 1
+    new_close = sdk_entry.plugin.start(ctx)
+    queued[0]()
+    assert homes == ["/first"]
+    old_close()
+    assert fire("two").text == "[openInvest] ok"
+    new_close()
+    assert fire("three") is None

@@ -1,8 +1,7 @@
 # Invest Setup Skill
 
-> `<skill-dir>` is this skill's own directory — the folder that holds this SKILL.md (Claude Code
-> shows it as the skill's base directory; Hermes / Codex / OpenClaw install it inside the plugin).
-> `run.sh` below always means `<skill-dir>/scripts/run.sh`.
+> `<skills-dir>` is the parent directory containing both the `invest` and `invest-setup` skills.
+> `run.sh` below always means `<skills-dir>/invest/scripts/run.sh`, the real launcher rather than a setup symlink.
 
 **Single responsibility**: turn an empty openInvest deployment into a working one.
 **Triggers only on the user's first-time setup** — run once, then step aside (the
@@ -76,7 +75,7 @@ For a local deployment explicitly chosen by the user, set `hermes config set plu
 Run `hermes mcp list`. Offer to add missing local entries only with the user's approval. Keep
 existing entries. Use the same local data directory for both scopes and the optional digest.
 The digest setting `plugins.entries.openinvest.settings.invest_home` does not set the MCP
-servers' `INVEST_HOME`.
+servers' `INVEST_HOME`. For the Hermes SDK local digest, set it explicitly to the selected ledger in the active profile (for example `hermes config set plugins.entries.openinvest.settings.invest_home /home/YOU/openInvest`). Without it, the SDK keeps only routing and does not fall back to the process-global ledger.
 
 #### Windows (native Hermes)
 
@@ -107,7 +106,7 @@ non-interactive (`hermes mcp add` requires a TTY). For a custom ledger, set `INV
 to its absolute path in the corresponding server's `env` as well.
 
 ```bash
-R="<skill-dir>/scripts/run.sh"   # absolute path
+R="<skills-dir>/invest/scripts/run.sh"   # absolute path
 hermes config set mcp_servers.openinvest.command bash
 hermes config set mcp_servers.openinvest.args "[\"$R\", \"mcp\"]"
 hermes config set mcp_servers.openinvest.env.INVEST_MCP_SCOPE agent
@@ -126,7 +125,7 @@ next session; in this one keep using `run.sh`.
 ### 1. Run `doctor` first to confirm setup is really needed
 
 ```bash
-<skill-dir>/scripts/run.sh doctor
+bash "<skills-dir>/invest/scripts/run.sh" doctor
 ```
 
 Returns `status: "ready"` -> do not reinitialize or add jobs automatically. Exit and use the
@@ -183,7 +182,7 @@ user answers into a shell command. Delete the temporary file after use.
 ```
 
 ```bash
-<skill-dir>/scripts/run.sh init --from-stdin < "/absolute/path/to/private-onboarding.json"
+bash "<skills-dir>/invest/scripts/run.sh" init --from-stdin < "/absolute/path/to/private-onboarding.json"
 ```
 
 If the user prefers `holdings_description`, the configured model service receives

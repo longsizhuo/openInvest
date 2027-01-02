@@ -70,12 +70,26 @@ def _fetch_brief(invest_home):
         except RuntimeError:
             return None
     if os.name == "nt":
+        # Native Git Bash/UV require the Windows installation and user-cache paths, not arbitrary credentials.
+        for key in ("SYSTEMROOT", "WINDIR", "LOCALAPPDATA"):
+            if value := os.environ.get(key):
+                env[key] = value
         # Windows 的 Python 用 USERPROFILE 解析 Path.home()，与传给 Bash 的目录保持一致。
         env["USERPROFILE"] = env["HOME"]
         if not env.get("TMPDIR"):
             env["TMPDIR"] = Path(tempfile.gettempdir()).as_posix()
     if invest_home:
-        env["INVEST_HOME"] = os.path.expanduser(str(invest_home))
+        path = str(invest_home)
+        if path == "~":
+            path = env["HOME"]
+        elif path.startswith(("~/", "~\\")):
+            suffix = path[2:]
+            if suffix.startswith(("/", "\\")) or Path(suffix).drive:
+                return None
+            path = str(Path(env["HOME"]) / suffix)
+        elif path.startswith("~"):
+            return None
+        env["INVEST_HOME"] = path
     # 固定子进程的标准流编码。Windows 的默认代码页可能无法表示证券名称。
     env["PYTHONIOENCODING"] = "utf-8"
     try:
@@ -117,7 +131,7 @@ def digest_enabled(get_setting):
         return False
 
 
-def make_pre_llm_call(get_setting):
+def make_pre_llm_call(get_setting, *, require_explicit_home=False):
     # 每次激活各自保留一份缓存，刷新结果只写回原来的账本。
     cache = None
     refreshing = threading.Lock()
@@ -126,7 +140,10 @@ def make_pre_llm_call(get_setting):
         if not selected_local(get_setting) or not digest_enabled(get_setting):
             return None
         try:
-            return get_setting("invest_home") or os.environ.get("INVEST_HOME") or ""
+            home = get_setting("invest_home")
+            if require_explicit_home:
+                return home.strip() if isinstance(home, str) and home.strip() else None
+            return home or os.environ.get("INVEST_HOME") or ""
         except Exception:
             return None
 

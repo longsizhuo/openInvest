@@ -74,8 +74,9 @@ onboarding (name, risk tolerance, current holdings) writes your config. On Herme
 two optional jobs (`openinvest-daily` and `openinvest-sentinel`) use your model quota.
 They are created only after you approve each job's schedule, time zone, estimated cost,
 provider/data and private destination. Use `hermes cron remove <id>` to turn either off.
-When `connection_mode: local` is explicitly selected, the plugin can inject a
-one-paragraph ledger digest at session start so questions about your tickers reach openInvest.
+When `connection_mode: local` is explicitly selected and `plugins.entries.openinvest.settings.invest_home`
+is set to this profile’s selected ledger, the SDK plugin can inject a one-paragraph ledger digest at session start.
+A missing ledger setting keeps only routing; the SDK does not inherit another profile’s ambient `INVEST_HOME`.
 Only local CLI sessions receive this digest. Gateways, group chats and unknown platforms skip it.
 `plugins.entries.openinvest.settings.inject_digest: false` keeps only the routing rule.
 While the host runs, the MCP server keeps a background scheduler alive (news queue, price sentinel,
