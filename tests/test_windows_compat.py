@@ -44,6 +44,25 @@ def test_windows_cache_lock_preserves_short_paths_and_expands_long_ones():
         assert _windows_fill_path(prefix + short) == prefix + short
 
 
+def test_windows_cache_lock_normalizes_extended_prefix_and_overlong_relative_path(monkeypatch):
+    import ntpath
+    from openinvest.services.market_cache import _windows_fill_path
+
+    for prefix in ("//?/", "//./"):
+        path = prefix + "C:/cache/" + "a" * 246
+        assert _windows_fill_path(path) == ntpath.abspath(path)
+
+    for prefix in ("\\\\?\\", "\\\\.\\"):
+        absolute = prefix + "C:\\cache\\" + "a" * 246
+        with monkeypatch.context() as patch:
+            patch.setattr(ntpath, "abspath", lambda _: absolute)
+            assert _windows_fill_path("relative") == absolute
+
+    path = "C:\\cache\\" + "tmp\\..\\" * 40 + "short"
+    assert len(path + ".lock") >= 260
+    assert _windows_fill_path(path) == ntpath.abspath(path)
+
+
 def test_long_windows_market_cache_key_keeps_mutual_exclusion(tmp_path, monkeypatch):
     if os.name != "nt":
         return

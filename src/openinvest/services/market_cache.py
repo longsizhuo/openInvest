@@ -32,8 +32,11 @@ def _windows_fill_path(path: str) -> str:
         return path
     # 扩展路径不解析相对目录。先正规化，计入 _file_lock 追加的后缀和末尾空字符。
     absolute = ntpath.abspath(path)
+    if absolute.startswith(("\\\\?\\", "\\\\.\\")):
+        return absolute
     if len((absolute + ".lock").encode("utf-16-le", "surrogatepass")) < 260 * 2:
-        return path
+        return (path if len((path + ".lock").encode("utf-16-le", "surrogatepass")) < 260 * 2
+                else absolute)
     if absolute.startswith("\\\\"):
         return "\\\\?\\UNC\\" + absolute[2:]
     return "\\\\?\\" + absolute
