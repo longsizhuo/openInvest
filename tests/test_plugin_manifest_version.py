@@ -11,6 +11,7 @@
 import json
 from pathlib import Path
 import struct
+import tomllib
 
 import yaml
 
@@ -64,3 +65,34 @@ def test_plugin_and_standalone_skill_share_mcp_icons():
         assert png.startswith(b"\x89PNG\r\n\x1a\n") and icon["mimeType"] == "image/png"
         width, height = struct.unpack(">II", png[16:24])
         assert width == height == 512 and icon["sizes"] == ["512x512"]
+
+
+def test_openclaw_install_uses_publisher_to_select_the_plugin():
+    """同名独立技能也叫 openinvest，安装示例需选中维护者的插件包并保留用户权限确认。"""
+    command = "openclaw plugins install clawhub:@longsizhuo/openinvest"
+    for name in ("README.md", "README_zh.md"):
+        lines = (ROOT / name).read_text(encoding="utf-8").splitlines()
+        assert [line for line in lines if line.startswith("openclaw plugins install ")] == [command]
+    for name in ("qmuse-app/src/logic.js", "scripts/index.html"):
+        source = (ROOT / "experiments/cooldown-demo" / name).read_text(encoding="utf-8")
+        assert f'cmds: ["{command}"]' in source
+        assert source.count("openclaw plugins install ") == 1
+
+
+def test_local_mcp_examples_resolve_the_installed_entry_point():
+    """可执行文件和发行包不同名，直接让 uvx 解析文件名会找错包。"""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["scripts"]["openinvest-mcp"] == "openinvest.connectors.mcp_server:main"
+    launcher = f"uvx --from {project['name']} openinvest-mcp"
+    for name in (
+        "README.md",
+        "README_zh.md",
+        "PYPI_README.md",
+        "docs/QUICK_START.md",
+        "plugin/README.md",
+        "experiments/cooldown-demo/qmuse-app/src/logic.js",
+        "experiments/cooldown-demo/scripts/index.html",
+    ):
+        example = (ROOT / name).read_text(encoding="utf-8")
+        assert launcher in example, name
+        assert "uvx openinvest-mcp" not in example, name

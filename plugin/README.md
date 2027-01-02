@@ -32,10 +32,11 @@ The plugin installation commands below remain the local deployment option. Exist
 codex plugin marketplace add longsizhuo/openInvest
 codex plugin add invest@openinvest
 ```
-Codex reads the same `SKILL.md` (agentskills.io). For the MCP tools, register
-the server once after the backend bootstraps:
+Codex reads the same `SKILL.md` (agentskills.io). Keep any working connection.
+To add a new local MCP server, use the `openinvest-mcp` executable from the `openinvest` package.
+
 ```
-codex mcp add openinvest --env INVEST_HOME=$HOME/openInvest -- uvx openinvest-mcp
+codex mcp add openinvest --env INVEST_HOME="$HOME/openInvest" -- uvx --from openinvest openinvest-mcp
 ```
 
 **Hermes Agent:**

@@ -1,8 +1,9 @@
 # Invest Setup Skill
 
-> `<skill-dir>` is this skill's own directory — the folder that holds this SKILL.md (Claude Code
-> shows it as the skill's base directory; Hermes / Codex / OpenClaw install it inside the plugin).
-> `run.sh` below always means `<skill-dir>/scripts/run.sh`.
+> Replace `<skills-dir>` with the absolute path to the folder containing both `invest`
+> and `invest-setup`. For local commands, use Bash with the launcher at
+> `<skills-dir>/invest/scripts/run.sh`. The ClawHub bundle omits the setup skill's
+> symbolic links. If the launcher is missing, check the plugin installation first.
 
 **Single responsibility**: turn an empty openInvest deployment into a working one.
 **Triggers only on the user's first-time setup** — run once, then step aside (the
@@ -78,7 +79,7 @@ the commands for a missing entry; do not overwrite existing entries. These comma
 non-interactive (`hermes mcp add` requires a TTY):
 
 ```bash
-R="<skill-dir>/scripts/run.sh"   # absolute path
+R="<skills-dir>/invest/scripts/run.sh"
 hermes config set mcp_servers.openinvest.command bash
 hermes config set mcp_servers.openinvest.args "[\"$R\", \"mcp\"]"
 hermes config set mcp_servers.openinvest.env.INVEST_MCP_SCOPE agent
@@ -95,7 +96,7 @@ next session; in this one keep using `run.sh`.
 ### 1. Run `doctor` first to confirm setup is really needed
 
 ```bash
-<skill-dir>/scripts/run.sh doctor
+bash "<skills-dir>/invest/scripts/run.sh" doctor
 ```
 
 Returns `status: "ready"` -> do not reinitialize or add jobs automatically. Exit and use the
@@ -152,7 +153,7 @@ user answers into a shell command. Delete the temporary file after use.
 ```
 
 ```bash
-<skill-dir>/scripts/run.sh init --from-stdin < "/absolute/path/to/private-onboarding.json"
+bash "<skills-dir>/invest/scripts/run.sh" init --from-stdin < "/absolute/path/to/private-onboarding.json"
 ```
 
 If the user prefers `holdings_description`, the configured model service receives
@@ -238,5 +239,4 @@ iterating quickly.
 
 ## References
 
-The detailed 5-step flow lives in the original `references/onboarding.md` (179 lines).
-This SKILL.md is the condensed agent-trigger guide.
+The [detailed local onboarding guide](../../invest/references/onboarding.md) lives alongside the launcher in the `invest` skill.

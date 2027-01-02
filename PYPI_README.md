@@ -58,7 +58,7 @@ Only needed if you want to keep the ledger fully on your own machine (`INVEST_HO
 
 ```bash
 # Local stdio MCP
-claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest-mcp
+claude mcp add --env INVEST_HOME="$HOME/openInvest" --transport stdio openinvest -- uvx --from openinvest openinvest-mcp
 
 # CLI usage
 uvx openinvest init
