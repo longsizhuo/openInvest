@@ -41,7 +41,18 @@ claude mcp add --transport http openinvest https://openinvest.involutionhell.com
 
 # Codex（按浏览器提示完成 OAuth 授权）
 codex mcp add openinvest --url https://openinvest.involutionhell.com/mcp
+
+# Cline CLI（仅新连接使用）
+cline mcp add openinvest https://openinvest.involutionhell.com/mcp --transport http --yes
 ```
+
+[Cline](https://docs.cline.bot/mcp/mcp-overview) 用户可以保留已有的 openInvest 连接。首次接入可用上面的命令，或在
+**Remote Servers** 中选择 **Streamable HTTP**，填入同一网址。
+添加服务后，运行 `cline mcp`，选择该服务并按提示在浏览器完成 OAuth 授权。
+若授权失败，请在已有连接上重新授权。
+
+只读验证时，让 Cline 只调用 `doctor` 并停止。返回 `ready` 表示账本已初始化。
+返回 `needs_setup` 表示连接正常，账本尚未初始化。
 
 <details>
 <summary>Cursor、ChatGPT、Hermes 及 Bearer Token 客户端配置</summary>
@@ -99,11 +110,13 @@ codex plugin add invest@openinvest
 hermes plugins install openinvest --enable
 
 # OpenClaw
-openclaw plugins install clawhub:openinvest
+openclaw plugins install clawhub:@longsizhuo/openinvest
 
-# 本地 stdio MCP
-claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest-mcp
+# Claude Code 本地 stdio MCP
+claude mcp add --env INVEST_HOME="$HOME/openInvest" --transport stdio openinvest -- uvx --from openinvest openinvest-mcp
 ```
+
+OpenClaw 安装命令中的 `@longsizhuo/` 指定了插件包。省略前缀可能选中同名独立技能。插件包包含托管 MCP 配置，请核对发布者和[所需权限](https://docs.openclaw.ai/cli/plugins/install)后再决定是否授权，并保留已有的本地连接。
 
 完整自托管部署及 LLM 配置（默认 DeepSeek，支持任意 OpenAI 兼容接口）见 [docs/QUICK_START.md](docs/QUICK_START.md) 与 [docs/wiki/22-configuration.md](https://github.com/longsizhuo/openInvest-docs/blob/main/wiki/22-configuration.md)。
 

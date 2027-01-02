@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import sqlite3
 from contextlib import closing, contextmanager
@@ -25,6 +26,22 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _windows_fill_path(path: str) -> str:
+    """只对会超过传统路径上限的行情填充锁使用扩展路径，保留原目录和完整键名。"""
+    if path.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    # 扩展路径不解析相对目录。先正规化，计入 _file_lock 追加的后缀和末尾空字符。
+    absolute = ntpath.abspath(path)
+    if absolute.startswith(("\\\\?\\", "\\\\.\\")):
+        return absolute
+    if len((absolute + ".lock").encode("utf-16-le", "surrogatepass")) < 260 * 2:
+        return (path if len((path + ".lock").encode("utf-16-le", "surrogatepass")) < 260 * 2
+                else absolute)
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute[2:]
+    return "\\\\?\\" + absolute
+
+
 class _CacheEntry(NamedTuple):
     value: Any
     stored_at: float
@@ -40,7 +57,10 @@ class MarketCache:
     def fill_lock(self, source: str, *key: str):
         """Serialize fills for one key across processes without holding a SQL write lock."""
         name = sha256(json.dumps((source, *key)).encode()).hexdigest()
-        return _file_lock(self.path.parent / "market-cache-locks" / name)
+        target = self.path.parent / "market-cache-locks" / name
+        if os.name == "nt":
+            target = Path(_windows_fill_path(str(target)))
+        return _file_lock(target)
 
     @contextmanager
     def _connect(self):

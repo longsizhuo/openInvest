@@ -235,10 +235,10 @@ uvx openinvest decisions     # 历史决议
 
 ## 5. 注册 MCP（给 agent 用，2 min）
 
-Claude Code / 任何 MCP 宿主一行注册：
+如需在 Claude Code 新增本地连接，请使用下方命令。若已有可用连接，请保留原配置。`openinvest-mcp` 是 `openinvest` 包提供的命令，因此需要用 `--from` 指定包名。
 
 ```bash
-claude mcp add openinvest -e INVEST_HOME=~/openInvest -- uvx openinvest-mcp
+claude mcp add --env INVEST_HOME="$HOME/openInvest" --transport stdio openinvest -- uvx --from openinvest openinvest-mcp
 ```
 
 之后在 Claude Code 里直接说"看看我的持仓"、"跑委员会分析 AAPL"即可，

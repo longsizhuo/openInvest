@@ -1,7 +1,9 @@
 # Invest Setup Skill
 
-> `<skills-dir>` is the parent directory containing both the `invest` and `invest-setup` skills.
-> `run.sh` below always means `<skills-dir>/invest/scripts/run.sh`, the real launcher rather than a setup symlink.
+> Replace `<skills-dir>` with the absolute path to the folder containing both `invest`
+> and `invest-setup`. For local commands, use Bash with the launcher at
+> `<skills-dir>/invest/scripts/run.sh`. The ClawHub bundle omits the setup skill's
+> symbolic links. If the launcher is missing, check the plugin installation first.
 
 **Single responsibility**: turn an empty openInvest deployment into a working one.
 **Triggers only on the user's first-time setup** — run once, then step aside (the
@@ -106,7 +108,7 @@ non-interactive (`hermes mcp add` requires a TTY). For a custom ledger, set `INV
 to its absolute path in the corresponding server's `env` as well.
 
 ```bash
-R="<skills-dir>/invest/scripts/run.sh"   # absolute path
+R="<skills-dir>/invest/scripts/run.sh"
 hermes config set mcp_servers.openinvest.command bash
 hermes config set mcp_servers.openinvest.args "[\"$R\", \"mcp\"]"
 hermes config set mcp_servers.openinvest.env.INVEST_MCP_SCOPE agent
@@ -268,5 +270,4 @@ iterating quickly.
 
 ## References
 
-The detailed 5-step flow lives in the original `references/onboarding.md` (179 lines).
-This SKILL.md is the condensed agent-trigger guide.
+The [detailed local onboarding guide](../../invest/references/onboarding.md) lives alongside the launcher in the `invest` skill.

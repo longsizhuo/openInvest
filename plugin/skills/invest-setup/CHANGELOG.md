@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.3](https://github.com/longsizhuo/openInvest/compare/invest-setup-skill-v0.7.2...invest-setup-skill-v0.7.3) (2027-01-02)
+
+
+### Bug Fixes
+
+* **install:** 指定 ClawHub 发布者和 MCP 发行包，修复首次配置路径 ([#724](https://github.com/longsizhuo/openInvest/issues/724)) ([24675ef](https://github.com/longsizhuo/openInvest/commit/24675ef6319f7ebc8f6abfe5e6f5e9ae52d3761b))
+
 ## [0.7.2](https://github.com/longsizhuo/openInvest/compare/invest-setup-skill-v0.7.1...invest-setup-skill-v0.7.2) (2026-12-31)
 
 
