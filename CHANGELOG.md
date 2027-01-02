@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.79.3](https://github.com/longsizhuo/openInvest/compare/v0.79.2...v0.79.3) (2027-01-02)
+
+
+### Bug Fixes
+
+* **clawhub:** 分别核对插件包和独立技能的版本再补发 ([#723](https://github.com/longsizhuo/openInvest/issues/723)) ([4315423](https://github.com/longsizhuo/openInvest/commit/43154238170769957de4dca8f78e1d9a842554a3))
+
+
+### Docs
+
+* **mcp:** 补齐 Cline 远程接入和只读状态核对步骤 ([#718](https://github.com/longsizhuo/openInvest/issues/718)) ([1621b84](https://github.com/longsizhuo/openInvest/commit/1621b84ed423bb48ec93275524c33f95bc67c7fc))
+
 ## [0.79.2](https://github.com/longsizhuo/openInvest/compare/v0.79.1...v0.79.2) (2027-01-02)
 
 
