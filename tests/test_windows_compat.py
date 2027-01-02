@@ -28,6 +28,76 @@ def test_nonblocking_lock_conflicts_across_handles(tmp_path):
         oslock.flock(b.fileno(), oslock.LOCK_EX | oslock.LOCK_NB)
 
 
+def test_windows_cache_lock_preserves_short_paths_and_expands_long_ones():
+    from openinvest.services.market_cache import _windows_fill_path
+
+    # 包含附加的 .lock，259 个 UTF-16 代码单元能用普通路径，260 个开始须用扩展路径。
+    short = "C:\\cache\\" + "a" * 245
+    assert len(short + ".lock") == 259
+    assert _windows_fill_path(short) == short
+    for path in (short + "a", short[:-1] + "😀"):
+        assert _windows_fill_path(path) == "\\\\?\\" + path
+    share = "\\\\server\\share\\" + "a" * 245
+    assert _windows_fill_path(share) == "\\\\?\\UNC\\" + share[2:]
+    assert _windows_fill_path("C:\\cache\\temp\\..\\" + "a" * 246) == "\\\\?\\" + short + "a"
+    for prefix in ("\\\\?\\", "\\\\.\\"):
+        assert _windows_fill_path(prefix + short) == prefix + short
+
+
+def test_windows_cache_lock_normalizes_extended_prefix_and_overlong_relative_path(monkeypatch):
+    import ntpath
+    from openinvest.services.market_cache import _windows_fill_path
+
+    for prefix in ("//?/", "//./"):
+        path = prefix + "C:/cache/" + "a" * 246
+        assert _windows_fill_path(path) == ntpath.abspath(path)
+
+    for prefix in ("\\\\?\\", "\\\\.\\"):
+        absolute = prefix + "C:\\cache\\" + "a" * 246
+        with monkeypatch.context() as patch:
+            patch.setattr(ntpath, "abspath", lambda _: absolute)
+            assert _windows_fill_path("relative") == absolute
+
+    path = "C:\\cache\\" + "tmp\\..\\" * 40 + "short"
+    assert len(path + ".lock") >= 260
+    assert _windows_fill_path(path) == ntpath.abspath(path)
+
+
+def test_long_windows_market_cache_key_keeps_mutual_exclusion(tmp_path, monkeypatch):
+    if os.name != "nt":
+        return
+    import json
+    from hashlib import sha256
+    from pathlib import Path
+
+    from openinvest.services.market_cache import MarketCache
+
+    # 让相对路径本身很短，补全绝对目录和锁文件名后才超过传统上限。
+    monkeypatch.chdir(tmp_path)
+    root = Path("样本") / ("x" * max(1, 184 - len(str(tmp_path))))
+    cache = MarketCache(path=root / "market-cache.sqlite3")
+    name = sha256(json.dumps(("example", "ABC")).encode()).hexdigest() + ".lock"
+    target = tmp_path / root / "market-cache-locks" / name
+    assert len(str(target)) >= 260
+    path = str(target)
+    lock = Path("\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path)
+    try:
+        with cache.fill_lock("example", "ABC"):
+            with lock.open("r+b") as other:
+                try:
+                    oslock.flock(other.fileno(), oslock.LOCK_EX | oslock.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError("同一键不应取得第二把锁")
+        with lock.open("r+b") as other:
+            oslock.flock(other.fileno(), oslock.LOCK_EX | oslock.LOCK_NB)
+            oslock.flock(other.fileno(), oslock.LOCK_UN)
+    finally:
+        # 测试临时目录的常规清理器可能无法处理这个长文件名。
+        lock.unlink(missing_ok=True)
+
+
 def test_pid_alive_does_not_kill():
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
