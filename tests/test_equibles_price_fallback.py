@@ -135,6 +135,9 @@ def test_no_key_or_unmapped_symbol_never_calls(yf_down, monkeypatch):
     ("2026-06-27", "2024-06-27"),
     ("2027-01-01", "2025-01-01"),
     ("2028-02-29", "2026-03-01"),
+    # 两个普通日期分别覆盖跨过闰日和回溯起点恰好落在闰日的情况。
+    ("2028-03-01", "2026-03-02"),
+    ("2030-02-28", "2028-02-29"),
 ])
 def test_deep_history_increments_and_refetches_on_basis_shift(yf_down, key, monkeypatch, today, full_start):
     """库里够深 → 只拉最后一根往前 7 天；重叠日整体偏移 >1%（分红后全历史重算）→ 改拉 2 年重写。"""
